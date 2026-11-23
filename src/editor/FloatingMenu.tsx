@@ -12,10 +12,10 @@ export interface FloatingMenuProps {
 }
 
 export function FloatingMenu({ stateManager, isScrolling }: FloatingMenuProps) {
-  // Sync with state manager's UI updates
-  useSyncExternalStore(stateManager.subscribeUI, () => stateManager.cachedFloatingMenuSnapshot);
-
-  const bounds = stateManager.cachedFloatingMenuBounds;
+  const menuState = useSyncExternalStore(
+    stateManager.subscribeUI,
+    () => stateManager.cachedFloatingMenuState,
+  );
 
   const handleCopy = async () => {
     const text = stateManager.copy();
@@ -44,16 +44,11 @@ export function FloatingMenu({ stateManager, isScrolling }: FloatingMenuProps) {
     };
   });
 
-  if (!bounds) {
+  if (!menuState) {
     return null;
   }
 
-  const selection = stateManager.selection;
-  if (!selection) {
-    return null;
-  }
-
-  const isSelectionEmpty = selection.startLine === selection.endLine && selection.startColumn === selection.endColumn;
+  const { bounds, isSelectionEmpty } = menuState;
 
   return (
     <Animated.View

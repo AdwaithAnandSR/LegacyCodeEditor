@@ -1,20 +1,3 @@
-/**
- * SkiaRenderer – pure Skia drawing logic, completely decoupled from React.
- *
- * This module provides a function that records all editor drawing commands
- * into an SkPicture. The Canvas renders this Picture on the GPU.
- *
- * Key design decisions:
- * 1. We use `createPicture()` to imperatively record draw commands, then
- *    render the result via the declarative `<Picture>` component. This
- *    gives us the best of both worlds: imperative drawing + Canvas GPU path.
- * 2. Only visible lines are drawn — the VisibleRange from the state manager
- *    controls this. This is the hook point for virtualisation.
- * 3. Skia Paragraphs are built per-line using ParagraphBuilder.
- *    In the future, syntax highlighting will push multiple styled runs.
- * 4. All Skia Paints are created once (module-level) and reused.
- */
-
 import {
   Skia,
   type SkCanvas,
@@ -29,33 +12,59 @@ import {
 } from "@shopify/react-native-skia";
 import type { EditorStateManager } from "./EditorStateManager";
 import {
-  columnToVisual,
   columnToCells,
   expandTabs,
   lineWidthCells,
   setEmojiCells,
   EMOJI_CELLS_MAX,
-  snapColumnInText,
+  snapToGraphemeBoundary,
+  TAB_SIZE,
+  LONG_LINE_THRESHOLD,
 } from "./EditorStateManager";
 import { EDITOR_THEME } from "./theme";
 import type { SyntaxToken } from "editor-engine";
 
-const HORIZONTAL_WINDOW_CAP = 400;
-
-function adjustTokensForTabs(rawLine: string, tokens: SyntaxToken[]): SyntaxToken[] {
-  if (!rawLine.includes('\t')) return tokens;
-
-  return tokens.map(token => ({
-    ...token,
-    startColumn: columnToVisual(rawLine, token.startColumn),
-    endColumn: columnToVisual(rawLine, token.endColumn),
-  }));
-}
+export const HORIZONTAL_OVERSCAN_COLS = 60;
+const HORIZONTAL_MIN_WINDOW_COLS = 220;
 
 /**
- * Compute a fast 32-bit FNV-1a numeric hash over a line's syntax tokens
- * so getCachedLineParagraph never allocates arrays or template strings via .map().join().
+ * Single-pass O(L + T) tab column adjustment for sorted line tokens.
  */
+function adjustTokensForTabs(rawLine: string, tokens: SyntaxToken[]): SyntaxToken[] {
+  if (!rawLine.includes("\t") || tokens.length === 0) return tokens;
+
+  const out: SyntaxToken[] = new Array(tokens.length);
+  let rawIdx = 0;
+  let visCol = 0;
+  const len = rawLine.length;
+
+  const advanceTo = (target: number): number => {
+    const clamped = Math.min(target, len);
+    while (rawIdx < clamped) {
+      if (rawLine.charCodeAt(rawIdx) === 9) {
+        visCol += TAB_SIZE - (visCol % TAB_SIZE);
+      } else {
+        visCol += 1;
+      }
+      rawIdx++;
+    }
+    return target > len ? visCol + (target - len) : visCol;
+  };
+
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    const startCol = advanceTo(t.startColumn);
+    const endCol = advanceTo(t.endColumn);
+    out[i] = {
+      line: t.line,
+      startColumn: startCol,
+      endColumn: endCol,
+      tokenType: t.tokenType,
+    };
+  }
+  return out;
+}
+
 function hashLineTokens(tokens: SyntaxToken[] | undefined, safeStart: number): number {
   if (!tokens || tokens.length === 0) return 0;
   let h = 2166136261;
@@ -71,7 +80,7 @@ function hashLineTokens(tokens: SyntaxToken[] | undefined, safeStart: number): n
   return h >>> 0;
 }
 
-// ── Cached Paints (allocated once at module load) ────────────────────────────
+// ── Cached Paints & Styles ───────────────────────────────────────────────────
 
 function makePaint(color: string, style: PaintStyle = PaintStyle.Fill): SkPaint {
   const p = Skia.Paint();
@@ -80,7 +89,6 @@ function makePaint(color: string, style: PaintStyle = PaintStyle.Fill): SkPaint 
   return p;
 }
 
-/** Pre-allocated paints — created once, reused every frame. */
 const PAINTS = {
   background: makePaint(EDITOR_THEME.background),
   gutterBg: makePaint(EDITOR_THEME.gutterBackground),
@@ -91,7 +99,9 @@ const PAINTS = {
   handle: makePaint(EDITOR_THEME.handleColor),
 };
 
-// Pre-computed Skia Color values for syntax tokens so Skia.Color() is not called in the inner loop
+const LINE_NUMBER_ACTIVE_COLOR = Skia.Color(EDITOR_THEME.lineNumberActiveColor);
+const LINE_NUMBER_INACTIVE_COLOR = Skia.Color(EDITOR_THEME.lineNumberColor);
+
 const SYNTAX_SK_COLORS: Record<string, ReturnType<typeof Skia.Color>> = {
   keyword: Skia.Color(EDITOR_THEME.syntaxColors.keyword),
   function: Skia.Color(EDITOR_THEME.syntaxColors.function),
@@ -103,85 +113,99 @@ const SYNTAX_SK_COLORS: Record<string, ReturnType<typeof Skia.Color>> = {
   default: Skia.Color(EDITOR_THEME.syntaxColors.default),
 };
 
-// A reusable teardrop shape pointing up, commonly used in mobile OS cursors.
-// Tip is at (0, -15), arc centers at (0, 0) with radius 10.
+const FONT_FAMILIES = [EDITOR_THEME.fontFamily];
+
+const SYNTAX_TEXT_STYLES: Record<
+  string,
+  { fontSize: number; fontFamilies: string[]; color: ReturnType<typeof Skia.Color> }
+> = {
+  keyword: { fontSize: EDITOR_THEME.fontSize, fontFamilies: FONT_FAMILIES, color: SYNTAX_SK_COLORS.keyword },
+  function: { fontSize: EDITOR_THEME.fontSize, fontFamilies: FONT_FAMILIES, color: SYNTAX_SK_COLORS.function },
+  string: { fontSize: EDITOR_THEME.fontSize, fontFamilies: FONT_FAMILIES, color: SYNTAX_SK_COLORS.string },
+  number: { fontSize: EDITOR_THEME.fontSize, fontFamilies: FONT_FAMILIES, color: SYNTAX_SK_COLORS.number },
+  comment: { fontSize: EDITOR_THEME.fontSize, fontFamilies: FONT_FAMILIES, color: SYNTAX_SK_COLORS.comment },
+  property: { fontSize: EDITOR_THEME.fontSize, fontFamilies: FONT_FAMILIES, color: SYNTAX_SK_COLORS.property },
+  variable: { fontSize: EDITOR_THEME.fontSize, fontFamilies: FONT_FAMILIES, color: SYNTAX_SK_COLORS.variable },
+  default: { fontSize: EDITOR_THEME.fontSize, fontFamilies: FONT_FAMILIES, color: SYNTAX_SK_COLORS.default },
+};
+
 const parsedWaterDropPath = Skia.Path.MakeFromSVGString(
-  "M 0 -15 L 7.45 -6.66 A 10 10 0 1 1 -7.45 -6.66 Z"
+  "M 0 -15 L 7.45 -6.66 A 10 10 0 1 1 -7.45 -6.66 Z",
 );
 if (!parsedWaterDropPath) throw new Error("Failed to parse WATER_DROP_PATH");
 const WATER_DROP_PATH: SkPath = parsedWaterDropPath;
 
 // ── Renderer Resources ──────────────────────────────────────────────────────
 
-/**
- * Resources that depend on the font provider.
- * Created once when fonts load and reused every frame.
- */
 export interface SkiaRendererResources {
   fontProvider: SkTypefaceFontProvider;
-  /** Monospace character width (all chars are the same width). */
   charWidth: number;
 }
 
-/**
- * Measure the width of a single monospace character using a Paragraph.
- */
 function measureCharWidth(fontProvider: SkTypefaceFontProvider): number {
   const para = Skia.ParagraphBuilder.Make(
-    {
-      textStyle: {
-        fontSize: EDITOR_THEME.fontSize,
-        fontFamilies: [EDITOR_THEME.fontFamily],
-        color: Skia.Color(EDITOR_THEME.textColor),
-      },
-    },
+    { textStyle: SYNTAX_TEXT_STYLES.default },
     fontProvider,
   )
     .addText("M")
     .build();
   para.layout(1e6);
-  return para.getMinIntrinsicWidth();
+  const w = para.getMinIntrinsicWidth();
+  (para as { dispose?: () => void }).dispose?.();
+  return w;
 }
 
-/** Width of one emoji in monospace cells, measured with the same text style as the editor. */
 function measureEmojiCells(fontProvider: SkTypefaceFontProvider, charWidth: number): number {
   if (!(charWidth > 0)) return 2;
   const para = Skia.ParagraphBuilder.Make(
-    {
-      textStyle: {
-        fontSize: EDITOR_THEME.fontSize,
-        fontFamilies: [EDITOR_THEME.fontFamily],
-        color: Skia.Color(EDITOR_THEME.textColor),
-      },
-    },
+    { textStyle: SYNTAX_TEXT_STYLES.default },
     fontProvider,
   )
     .addText("\u{1F600}")
     .build();
   para.layout(1e6);
-  return para.getMinIntrinsicWidth() / charWidth;
+  const w = para.getMinIntrinsicWidth();
+  (para as { dispose?: () => void }).dispose?.();
+  return w / charWidth;
 }
 
 export function createRendererResources(
   fontProvider: SkTypefaceFontProvider,
 ): SkiaRendererResources {
   const charWidth = measureCharWidth(fontProvider);
-  // setEmojiCells ignores nonsense values and falls back to 2.
   setEmojiCells(measureEmojiCells(fontProvider, charWidth));
-  return {
-    fontProvider,
-    charWidth,
-  };
+  return { fontProvider, charWidth };
 }
 
-// ── Paragraph Caching (Crucial for 120fps scrolling) ────────────────────────
+// ── True LRU Paragraph Caches (with native SkParagraph disposal) ────────────
 
+const MAX_PARAGRAPH_CACHE = 512;
 const lineParagraphCache = new Map<string, SkParagraph>();
 const lineNumberCache = new Map<string, SkParagraph>();
 
-// Cached gutter picture state: avoids re-recording 80 line number paragraphs on every keystroke
 let cachedGutterPicture: SkPicture | null = null;
 let cachedGutterKey = "";
+
+function lruGet(cache: Map<string, SkParagraph>, key: string): SkParagraph | undefined {
+  const existing = cache.get(key);
+  if (existing) {
+    cache.delete(key);
+    cache.set(key, existing);
+  }
+  return existing;
+}
+
+function lruSet(cache: Map<string, SkParagraph>, key: string, para: SkParagraph) {
+  cache.set(key, para);
+  if (cache.size > MAX_PARAGRAPH_CACHE) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      const oldest = cache.get(oldestKey);
+      cache.delete(oldestKey);
+      (oldest as { dispose?: () => void } | undefined)?.dispose?.();
+    }
+  }
+}
 
 function getCachedLineParagraph(
   text: string,
@@ -192,19 +216,11 @@ function getCachedLineParagraph(
   const tokenHash = hashLineTokens(tokens, safeStart);
   const cacheKey = tokenHash === 0 ? text : `${text}|${tokenHash}`;
 
-  const existing = lineParagraphCache.get(cacheKey);
-  if (existing) {
-    return existing;
-  }
+  const existing = lruGet(lineParagraphCache, cacheKey);
+  if (existing) return existing;
 
   const builder = Skia.ParagraphBuilder.Make(
-    {
-      textStyle: {
-        fontSize: EDITOR_THEME.fontSize,
-        fontFamilies: [EDITOR_THEME.fontFamily],
-        color: SYNTAX_SK_COLORS.default,
-      },
-    },
+    { textStyle: SYNTAX_TEXT_STYLES.default },
     fontProvider,
   );
 
@@ -214,154 +230,210 @@ function getCachedLineParagraph(
     builder.addText(text);
   } else {
     let currentIdx = 0;
-    for (const token of tokens) {
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
       const tStart = Math.max(0, token.startColumn - safeStart);
       const tEnd = Math.min(text.length, token.endColumn - safeStart);
-      
+
       if (tEnd <= tStart || tStart >= text.length) continue;
-      
+
       if (tStart > currentIdx) {
-        builder.pushStyle({
-          fontSize: EDITOR_THEME.fontSize,
-          fontFamilies: [EDITOR_THEME.fontFamily],
-          color: SYNTAX_SK_COLORS.default,
-        });
         builder.addText(text.substring(currentIdx, tStart));
-        builder.pop();
       }
-      
-      const skColor = SYNTAX_SK_COLORS[token.tokenType] ?? SYNTAX_SK_COLORS.default;
-      builder.pushStyle({
-        fontSize: EDITOR_THEME.fontSize,
-        fontFamilies: [EDITOR_THEME.fontFamily],
-        color: skColor,
-      });
+
+      const style = SYNTAX_TEXT_STYLES[token.tokenType] ?? SYNTAX_TEXT_STYLES.default;
+      builder.pushStyle(style);
       builder.addText(text.substring(tStart, tEnd));
       builder.pop();
-      
+
       currentIdx = tEnd;
     }
-    
+
     if (currentIdx < text.length) {
-      builder.pushStyle({
-        fontSize: EDITOR_THEME.fontSize,
-        fontFamilies: [EDITOR_THEME.fontFamily],
-        color: SYNTAX_SK_COLORS.default,
-      });
       builder.addText(text.substring(currentIdx));
-      builder.pop();
     }
   }
 
   const para = builder.build();
-  para.layout(1e6); // no wrapping
-  
-  lineParagraphCache.set(cacheKey, para);
-  if (lineParagraphCache.size > 600) {
-    const oldestKey = lineParagraphCache.keys().next().value;
-    if (oldestKey !== undefined) lineParagraphCache.delete(oldestKey);
-  }
+  para.layout(1e6);
+
+  lruSet(lineParagraphCache, cacheKey, para);
   return para;
 }
 
 function getCachedLineNumberParagraph(
   lineNum: number,
   isActive: boolean,
+  gutterWidth: number,
   fontProvider: SkTypefaceFontProvider,
 ): SkParagraph {
-  const cacheKey = `${lineNum}-${isActive}`;
-  const existing = lineNumberCache.get(cacheKey);
-  if (existing) {
-    return existing;
-  }
+  const cacheKey = `${lineNum}:${isActive ? 1 : 0}:${gutterWidth}`;
+  const existing = lruGet(lineNumberCache, cacheKey);
+  if (existing) return existing;
+
   const para = Skia.ParagraphBuilder.Make(
     {
       textAlign: TextAlign.Right,
       textStyle: {
         fontSize: EDITOR_THEME.fontSize,
-        fontFamilies: [EDITOR_THEME.fontFamily],
-        color: Skia.Color(
-          isActive
-            ? EDITOR_THEME.lineNumberActiveColor
-            : EDITOR_THEME.lineNumberColor,
-        ),
+        fontFamilies: FONT_FAMILIES,
+        color: isActive ? LINE_NUMBER_ACTIVE_COLOR : LINE_NUMBER_INACTIVE_COLOR,
       },
     },
     fontProvider,
   )
     .addText(String(lineNum))
     .build();
-  para.layout(EDITOR_THEME.gutterWidth - EDITOR_THEME.gutterPaddingRight);
-  
-  lineNumberCache.set(cacheKey, para);
-  if (lineNumberCache.size > 600) {
-    const oldestKey = lineNumberCache.keys().next().value;
-    if (oldestKey !== undefined) lineParagraphCache.delete(oldestKey);
-  }
+  para.layout(Math.max(20, gutterWidth - EDITOR_THEME.gutterPaddingRight));
+
+  lruSet(lineNumberCache, cacheKey, para);
   return para;
 }
 
-// ── Main Draw Functions (Window-Local Y Coordinates) ────────────────────────
+// ── Windowed Line Fetcher (Zero Multi-MB JSI Copies) ────────────────────────
 
-/**
- * Draw editor content (background, current line, selection, text, handles)
- * in window-local Y coordinates (relative to windowTopY) so the SkPicture height
- * stays bounded to the ~80-line window regardless of how deep the user scrolls.
- */
+interface FetchedLine {
+  isLong: boolean;
+  lineLen: number;
+  rawText: string;   // Full raw line for normal lines, or horizontal slice for long lines
+  sliceStart: number; // UTF-16 start offset of rawText inside the line
+}
+
+function fetchWindowedLines(
+  state: EditorStateManager,
+  firstLine: number,
+  lastLine: number,
+  windowStartCol: number,
+  windowColCount: number,
+): FetchedLine[] {
+  const count = Math.max(0, lastLine - firstLine + 1);
+  const result: FetchedLine[] = new Array(count);
+
+  // 1. Cheap O(pieces) length probe per visible line
+  const lengths: number[] = new Array(count);
+  for (let i = 0; i < count; i++) {
+    lengths[i] = state.engine.getLineLength(firstLine + i);
+  }
+
+  // 2. Batch-fetch contiguous runs of normal-length lines; slice long lines in C++
+  let i = 0;
+  while (i < count) {
+    if (lengths[i] > LONG_LINE_THRESHOLD) {
+      const lineNum = firstLine + i;
+      const lineLen = lengths[i];
+      const sCol = Math.min(windowStartCol, lineLen);
+      const eCol = Math.min(lineLen, sCol + windowColCount);
+      const slice =
+        eCol > sCol
+          ? state.engine.getTextInRange({
+              startLine: lineNum,
+              startColumn: sCol,
+              endLine: lineNum,
+              endColumn: eCol,
+            })
+          : "";
+      result[i] = { isLong: true, lineLen, rawText: slice, sliceStart: sCol };
+      i++;
+    } else {
+      const runStart = i;
+      while (i < count && lengths[i] <= LONG_LINE_THRESHOLD) {
+        i++;
+      }
+      const batch = state.engine.getLines(firstLine + runStart, firstLine + i - 1);
+      for (let k = 0; k < i - runStart; k++) {
+        const text = batch[k] ?? "";
+        result[runStart + k] = {
+          isLong: false,
+          lineLen: lengths[runStart + k],
+          rawText: text,
+          sliceStart: 0,
+        };
+      }
+    }
+  }
+
+  return result;
+}
+
+// ── Main Draw Functions (Window-Local X & Y Coordinates) ────────────────────
+
 function drawEditorContentToCanvas(
   canvas: SkCanvas,
   state: EditorStateManager,
   resources: SkiaRendererResources,
   firstLine: number,
   lastLine: number,
-  documentWidth: number,
+  windowLeftX: number,
   windowTopY: number,
+  windowWidth: number,
   windowHeight: number,
+  windowStartCol: number,
+  windowColCount: number,
+  gutterWidth: number,
 ) {
   const { fontProvider, charWidth } = resources;
-  const {
-    lineHeight,
-    gutterWidth,
-    contentPaddingLeft,
-    cursorWidth,
-  } = EDITOR_THEME;
+  const { lineHeight, contentPaddingLeft, cursorWidth } = EDITOR_THEME;
 
-  // 1. Clear only the bounded window rect
+  // 1. Clear bounded window rect
   canvas.drawRect(
-    Skia.XYWHRect(0, 0, documentWidth, windowHeight),
+    Skia.XYWHRect(0, 0, windowWidth, windowHeight),
     PAINTS.background,
   );
 
-  // 2. Query syntax tokens for the windowed line range
+  // 2. Query syntax tokens into a flat array indexed by (lineNum - firstLine)
+  const lineCountInWin = Math.max(0, lastLine - firstLine + 1);
   const syntaxTokens = state.engine.getSyntaxTokens(firstLine, lastLine);
-  const tokensByLine: Record<number, SyntaxToken[]> = {};
-  for (const token of syntaxTokens) {
-    if (!tokensByLine[token.line]) tokensByLine[token.line] = [];
-    tokensByLine[token.line].push(token);
+  const tokensByRow: (SyntaxToken[] | undefined)[] = new Array(lineCountInWin);
+  for (let i = 0; i < syntaxTokens.length; i++) {
+    const token = syntaxTokens[i];
+    const rowIdx = token.line - firstLine;
+    if (rowIdx >= 0 && rowIdx < lineCountInWin) {
+      let bucket = tokensByRow[rowIdx];
+      if (!bucket) {
+        bucket = [];
+        tokensByRow[rowIdx] = bucket;
+      }
+      bucket.push(token);
+    }
   }
 
-  // Batch-fetch all visible lines in one Nitro C++ call
-  const rawLines = state.engine.getLines(firstLine, lastLine);
-  const getRawLine = (lineNum: number): string => {
+  // 3. Fetch visible lines (normal lines batched; >4096-char lines sliced in C++)
+  const fetchedLines = fetchWindowedLines(
+    state,
+    firstLine,
+    lastLine,
+    windowStartCol,
+    windowColCount,
+  );
+
+  const getLineEntry = (lineNum: number): FetchedLine | null => {
     const idx = lineNum - firstLine;
-    return (idx >= 0 && idx < rawLines.length) ? rawLines[idx] : state.engine.getLine(lineNum);
+    return idx >= 0 && idx < fetchedLines.length ? fetchedLines[idx] : null;
   };
 
-  // Seed stateManager's single-line cache with the cursor line from our batch fetch
   if (state.cursorLine >= firstLine && state.cursorLine <= lastLine) {
-    state.primeCursorLineCache(state.cursorLine, getRawLine(state.cursorLine));
+    const cursorEntry = getLineEntry(state.cursorLine);
+    if (cursorEntry && !cursorEntry.isLong) {
+      state.primeCursorLineCache(state.cursorLine, cursorEntry.rawText);
+    }
   }
 
-  // 3. Current line highlight
+  const colToCellsFast = (entry: FetchedLine | null, lineNum: number, col: number): number => {
+    if (!entry) return state.getVisualColumn(lineNum, col);
+    if (entry.isLong) return Math.min(col, entry.lineLen);
+    return columnToCells(entry.rawText, col, TAB_SIZE);
+  };
+
+  // 4. Current line highlight (window-local X & Y)
   if (state.cursorLine >= firstLine && state.cursorLine <= lastLine) {
     const cursorLineLocalY = state.getLineY(state.cursorLine) - windowTopY;
     canvas.drawRect(
-      Skia.XYWHRect(gutterWidth, cursorLineLocalY, documentWidth, lineHeight),
+      Skia.XYWHRect(0, cursorLineLocalY, windowWidth, lineHeight),
       PAINTS.currentLineHighlight,
     );
   }
 
-  // 4. Selection background
+  // 5. Selection background (clamped to horizontal window bounds)
   if (
     state.selection &&
     charWidth > 0 &&
@@ -385,36 +457,57 @@ function drawEditorContentToCanvas(
       const localY = state.getLineY(lineNum) - windowTopY;
       const isFirst = lineNum === sLine;
       const isLast = lineNum === eLine;
+      const entry = getLineEntry(lineNum);
+      const lineLen = entry ? entry.lineLen : state.engine.getLineLength(lineNum);
 
-      const rawLine = getRawLine(lineNum);
       const colStart = isFirst ? sCol : 0;
-      const colEnd = isLast ? eCol : rawLine.length + 1;
+      const colEnd = isLast ? eCol : lineLen + 1;
 
       if (colEnd > colStart) {
-        const visualColStart = columnToCells(rawLine, colStart);
-        const visualColEnd = columnToCells(rawLine, colEnd);
-        const textXStart = gutterWidth + contentPaddingLeft + visualColStart * charWidth;
-        const width = (visualColEnd - visualColStart) * charWidth;
+        const visualColStart = colToCellsFast(entry, lineNum, colStart);
+        const visualColEnd = colToCellsFast(entry, lineNum, colEnd);
+        const rawStartX = gutterWidth + contentPaddingLeft + visualColStart * charWidth - windowLeftX;
+        const rawEndX = gutterWidth + contentPaddingLeft + visualColEnd * charWidth - windowLeftX;
+        const clampedStartX = Math.max(0, rawStartX);
+        const clampedEndX = Math.min(windowWidth, rawEndX);
 
-        canvas.drawRect(
-          Skia.XYWHRect(textXStart, localY, width, lineHeight),
-          PAINTS.selectionBg,
-        );
+        if (clampedEndX > clampedStartX) {
+          canvas.drawRect(
+            Skia.XYWHRect(clampedStartX, localY, clampedEndX - clampedStartX, lineHeight),
+            PAINTS.selectionBg,
+          );
+        }
       }
     }
   }
 
-  // 5. Visible lines text (with horizontal virtualization for ultra-long lines)
+  // 6. Visible lines text (both vertically and horizontally virtualized)
   let maxLenGrew = false;
-  const scrollX = state.scrollOffset.x;
-  const approxStartCol = charWidth > 0 ? Math.max(0, Math.floor(scrollX / charWidth) - 40) : 0;
 
-  for (let lineNum = firstLine; lineNum <= lastLine; lineNum++) {
+  for (let i = 0; i < fetchedLines.length; i++) {
+    const lineNum = firstLine + i;
+    const entry = fetchedLines[i];
     const localY = state.getLineY(lineNum) - windowTopY;
     const textY = localY + (lineHeight - EDITOR_THEME.fontSize) / 2;
 
-    const rawLine = getRawLine(lineNum);
-    const lineText = expandTabs(rawLine);
+    if (entry.isLong) {
+      if (entry.lineLen > state.maxRenderedLineLength) {
+        state.maxRenderedLineLength = entry.lineLen;
+        maxLenGrew = true;
+      }
+      if (entry.rawText.length === 0) continue;
+
+      const safeInnerStart = snapToGraphemeBoundary(entry.rawText, 0);
+      const renderText = expandTabs(entry.rawText.substring(safeInnerStart), TAB_SIZE);
+      const docX = gutterWidth + contentPaddingLeft + (entry.sliceStart + safeInnerStart) * charWidth;
+      const localX = docX - windowLeftX;
+      const para = getCachedLineParagraph(renderText, fontProvider);
+      para.paint(canvas, localX, textY);
+      continue;
+    }
+
+    const rawLine = entry.rawText;
+    const lineText = expandTabs(rawLine, TAB_SIZE);
 
     if (lineText.length * EMOJI_CELLS_MAX > state.maxRenderedLineLength) {
       const lineCells = lineWidthCells(lineText);
@@ -424,33 +517,34 @@ function drawEditorContentToCanvas(
       }
     }
 
-    let lineTokens = tokensByLine[lineNum] || [];
-    if (lineTokens.length > 0) {
+    let lineTokens = tokensByRow[i];
+    if (lineTokens && lineTokens.length > 0) {
       lineTokens = adjustTokensForTabs(rawLine, lineTokens);
     }
 
     let renderText = lineText;
     let safeStart = 0;
-    let textX = gutterWidth + contentPaddingLeft;
+    let docX = gutterWidth + contentPaddingLeft;
 
-    // Horizontal virtualization for long lines (> HORIZONTAL_WINDOW_CAP chars)
-    if (lineText.length > HORIZONTAL_WINDOW_CAP && charWidth > 0) {
-      safeStart = snapColumnInText(lineText, Math.min(approxStartCol, lineText.length));
-      const safeEnd = snapColumnInText(
+    if (lineText.length > windowColCount && charWidth > 0) {
+      safeStart = snapToGraphemeBoundary(lineText, Math.min(windowStartCol, lineText.length));
+      const safeEnd = snapToGraphemeBoundary(
         lineText,
-        Math.min(lineText.length, safeStart + HORIZONTAL_WINDOW_CAP),
+        Math.min(lineText.length, safeStart + windowColCount),
       );
       renderText = lineText.substring(safeStart, safeEnd);
-      const startCells = columnToCells(lineText, safeStart);
-      textX += startCells * charWidth;
+      const startCells = columnToCells(lineText, safeStart, TAB_SIZE);
+      docX += startCells * charWidth;
     }
 
+    const localX = docX - windowLeftX;
     const para = getCachedLineParagraph(renderText, fontProvider, lineTokens, safeStart);
-    para.paint(canvas, textX, textY);
+    para.paint(canvas, localX, textY);
   }
+
   if (maxLenGrew) state.updateMaxScrollShared();
 
-  // 6. Stationary Zero-Width Selection Handle (Teardrop)
+  // 7. Stationary Zero-Width Selection Handle (Teardrop)
   const hasRangeSelection =
     state.selection &&
     (state.selection.startLine !== state.selection.endLine ||
@@ -458,38 +552,40 @@ function drawEditorContentToCanvas(
   const isZeroWidthSelection = state.selection && !hasRangeSelection;
 
   if (isZeroWidthSelection && charWidth > 0 && state.cursorLine >= firstLine && state.cursorLine <= lastLine) {
+    const entry = getLineEntry(state.cursorLine);
     const cx =
       gutterWidth +
       contentPaddingLeft +
-      columnToCells(getRawLine(state.cursorLine), state.cursorColumn) * charWidth;
+      colToCellsFast(entry, state.cursorLine, state.cursorColumn) * charWidth -
+      windowLeftX;
     const cy = state.getLineY(state.cursorLine) - windowTopY;
 
-    canvas.drawRect(
-      Skia.XYWHRect(cx, cy, cursorWidth, lineHeight),
-      PAINTS.cursor,
-    );
-
-    canvas.save();
-    canvas.translate(cx + cursorWidth / 2, cy + lineHeight + 15);
-    canvas.drawPath(WATER_DROP_PATH, PAINTS.handle);
-    canvas.restore();
+    if (cx >= -20 && cx <= windowWidth + 20) {
+      canvas.drawRect(Skia.XYWHRect(cx, cy, cursorWidth, lineHeight), PAINTS.cursor);
+      canvas.save();
+      canvas.translate(cx + cursorWidth / 2, cy + lineHeight + 15);
+      canvas.drawPath(WATER_DROP_PATH, PAINTS.handle);
+      canvas.restore();
+    }
   }
 
-  // 7. Selection handles for range selection
+  // 8. Selection handles for range selection
   if (hasRangeSelection && charWidth > 0) {
     const { startLine, startColumn, endLine, endColumn } = state.selection!;
     const drawHandle = (line: number, col: number) => {
       if (line >= firstLine && line <= lastLine) {
-        const rawLine = getRawLine(line);
-        const visualCol = columnToCells(rawLine, col);
-        const x = gutterWidth + contentPaddingLeft + visualCol * charWidth;
+        const entry = getLineEntry(line);
+        const visualCol = colToCellsFast(entry, line, col);
+        const x = gutterWidth + contentPaddingLeft + visualCol * charWidth - windowLeftX;
         const y = state.getLineY(line) - windowTopY;
 
-        canvas.drawRect(Skia.XYWHRect(x, y, cursorWidth, lineHeight), PAINTS.handle);
-        canvas.save();
-        canvas.translate(x + cursorWidth / 2, y + lineHeight + 15);
-        canvas.drawPath(WATER_DROP_PATH, PAINTS.handle);
-        canvas.restore();
+        if (x >= -20 && x <= windowWidth + 20) {
+          canvas.drawRect(Skia.XYWHRect(x, y, cursorWidth, lineHeight), PAINTS.handle);
+          canvas.save();
+          canvas.translate(x + cursorWidth / 2, y + lineHeight + 15);
+          canvas.drawPath(WATER_DROP_PATH, PAINTS.handle);
+          canvas.restore();
+        }
       }
     };
 
@@ -498,9 +594,6 @@ function drawEditorContentToCanvas(
   }
 }
 
-/**
- * Draw line numbers in window-local Y coordinates into gutterPicture.
- */
 function drawEditorGutterToCanvas(
   canvas: SkCanvas,
   state: EditorStateManager,
@@ -508,6 +601,7 @@ function drawEditorGutterToCanvas(
   firstLine: number,
   lastLine: number,
   windowTopY: number,
+  gutterWidth: number,
 ) {
   const { fontProvider } = resources;
   const { lineHeight } = EDITOR_THEME;
@@ -518,6 +612,7 @@ function drawEditorGutterToCanvas(
     const lineNumPara = getCachedLineNumberParagraph(
       lineNum,
       lineNum === state.cursorLine,
+      gutterWidth,
       fontProvider,
     );
     lineNumPara.paint(canvas, 0, textY);
@@ -530,12 +625,10 @@ export interface EditorPictures {
   contentPicture: SkPicture;
   gutterPicture: SkPicture;
   windowTopY: number;
+  windowLeftX: number;
+  gutterWidth: number;
 }
 
-/**
- * Record contentPicture and gutterPicture for a windowed range of lines
- * at window-local Y coordinates (0 .. windowHeight).
- */
 export function createEditorPictures(
   state: EditorStateManager,
   resources: SkiaRendererResources,
@@ -543,11 +636,25 @@ export function createEditorPictures(
   canvasHeight: number,
   firstLine: number,
   lastLine: number,
+  overrideScrollX?: number,
 ): EditorPictures {
+  const gutterWidth = state.gutterWidth;
+  const charWidth = resources.charWidth;
+  const scrollX = overrideScrollX ?? state.scrollOffset.x;
+
+  const visibleCols = charWidth > 0 ? Math.ceil(canvasWidth / charWidth) : 80;
+  const windowColCount = Math.max(HORIZONTAL_MIN_WINDOW_COLS, visibleCols + HORIZONTAL_OVERSCAN_COLS * 2);
+  const firstVisCol = charWidth > 0 ? Math.max(0, Math.floor(scrollX / charWidth)) : 0;
+  const windowStartCol = Math.max(0, firstVisCol - HORIZONTAL_OVERSCAN_COLS);
+
+  const windowLeftX = windowStartCol * charWidth;
   const windowTopY = firstLine <= 1 ? 0 : state.getLineY(firstLine);
-  const windowBottomY = state.getLineY(lastLine + 2) + 32; // +32px for bottom selection teardrop handles
+  const windowBottomY = state.getLineY(lastLine + 2) + 32;
   const windowHeight = Math.max(canvasHeight, windowBottomY - windowTopY);
-  const documentWidth = Math.max(canvasWidth, state.maxScrollX + canvasWidth + 200);
+  const windowWidth = Math.max(
+    canvasWidth + 200,
+    gutterWidth + EDITOR_THEME.contentPaddingLeft + (windowColCount + 40) * Math.max(charWidth, 8),
+  );
 
   const contentPicture = createPicture(
     (canvas) => {
@@ -557,32 +664,46 @@ export function createEditorPictures(
         resources,
         firstLine,
         lastLine,
-        documentWidth,
+        windowLeftX,
         windowTopY,
+        windowWidth,
         windowHeight,
+        windowStartCol,
+        windowColCount,
+        gutterWidth,
       );
     },
-    { width: documentWidth, height: windowHeight },
+    { width: windowWidth, height: windowHeight },
   );
 
-  // Memoize gutterPicture whenever (firstLine, lastLine, cursorLine, windowHeight) are unchanged
-  const gutterKey = `${firstLine}:${lastLine}:${state.cursorLine}:${windowHeight}`;
+  const gutterKey = `${firstLine}:${lastLine}:${state.cursorLine}:${windowHeight}:${gutterWidth}`;
   if (!cachedGutterPicture || cachedGutterKey !== gutterKey) {
     cachedGutterKey = gutterKey;
     cachedGutterPicture = createPicture(
       (canvas) => {
-        drawEditorGutterToCanvas(canvas, state, resources, firstLine, lastLine, windowTopY);
+        drawEditorGutterToCanvas(
+          canvas,
+          state,
+          resources,
+          firstLine,
+          lastLine,
+          windowTopY,
+          gutterWidth,
+        );
       },
-      { width: EDITOR_THEME.gutterWidth, height: windowHeight },
+      { width: gutterWidth, height: windowHeight },
     );
   }
 
-  return { contentPicture, gutterPicture: cachedGutterPicture, windowTopY };
+  return {
+    contentPicture,
+    gutterPicture: cachedGutterPicture,
+    windowTopY,
+    windowLeftX,
+    gutterWidth,
+  };
 }
 
-/**
- * Backward-compatible single picture creator.
- */
 export function createEditorPicture(
   state: EditorStateManager,
   resources: SkiaRendererResources,

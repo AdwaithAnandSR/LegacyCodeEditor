@@ -20,9 +20,10 @@ static int getCapturePriority(const std::string& type) {
 SyntaxEngine::SyntaxEngine(const PieceTable* pieceTable) : pieceTable_(pieceTable) {
     parser_ = ts_parser_new();
     ts_parser_set_language(parser_, tree_sitter_javascript());
+    ts_parser_set_timeout_micros(parser_, PARSE_TIMEOUT_MICROS);
     tree_ = nullptr;
     query_ = nullptr;
-    
+
     const char* query_source = R"(
         (identifier) @variable
         (string) @string
@@ -31,7 +32,7 @@ SyntaxEngine::SyntaxEngine(const PieceTable* pieceTable) : pieceTable_(pieceTabl
         (property_identifier) @property
         (function_declaration name: (identifier) @function)
         (call_expression function: (identifier) @function)
-        
+
         "import" @keyword
         "export" @keyword
         "from" @keyword
@@ -80,7 +81,7 @@ SyntaxEngine::SyntaxEngine(const PieceTable* pieceTable) : pieceTable_(pieceTabl
     uint32_t error_offset;
     TSQueryError error_type;
     query_ = ts_query_new(tree_sitter_javascript(), query_source, strlen(query_source), &error_offset, &error_type);
-    
+
     if (!query_) {
         internalErrors_.push_back("TSQuery failed to compile. Error type: " + std::to_string(error_type) + " at offset: " + std::to_string(error_offset));
         const char* safe_query = R"(
@@ -120,13 +121,13 @@ const char* SyntaxEngine::readCallback(void* payload, uint32_t byte_index, TSPoi
         *bytes_read = 0;
         return "";
     }
-    
+
     auto chunk = engine->pieceTable_->getChunkAtOffset(byte_index);
     if (!chunk.first) {
         *bytes_read = 0;
         return "";
     }
-    
+
     *bytes_read = chunk.second;
     return chunk.first;
 }
@@ -136,62 +137,65 @@ void SyntaxEngine::parseFull() {
         ts_tree_delete(tree_);
         tree_ = nullptr;
     }
-    
+    hasDirtyTree_ = false;
+
+    if (!pieceTable_ || pieceTable_->length() > MAX_PARSE_BYTES) {
+        syntaxDisabledForLargeDoc_ = true;
+        return;
+    }
+    syntaxDisabledForLargeDoc_ = false;
+
+    ts_parser_reset(parser_);
     TSInput input;
     input.payload = this;
     input.read = readCallback;
     input.encoding = TSInputEncodingUTF8;
-    
+
     tree_ = ts_parser_parse(parser_, nullptr, input);
+    if (!tree_) {
+        // Timed out on complex/minified input; disable until next loadContent
+        syntaxDisabledForLargeDoc_ = true;
+    }
 }
 
 void SyntaxEngine::markDirtyEdit(
     size_t startByte,
     size_t oldEndByte,
     size_t newEndByte,
-    const CursorPosition& startPos,
-    const CursorPosition& oldEndPos,
-    const CursorPosition& newEndPos
+    TSPoint startPoint,
+    TSPoint oldEndPoint,
+    TSPoint newEndPoint
 ) {
-    applyEditOnly(startByte, oldEndByte, newEndByte, startPos, oldEndPos, newEndPos);
-    hasDirtyTree_ = true;
+    applyEditOnly(startByte, oldEndByte, newEndByte, startPoint, oldEndPoint, newEndPoint);
 }
 
 void SyntaxEngine::applyEditOnly(
     size_t startByte,
     size_t oldEndByte,
     size_t newEndByte,
-    const CursorPosition& startPos,
-    const CursorPosition& oldEndPos,
-    const CursorPosition& newEndPos
+    TSPoint startPoint,
+    TSPoint oldEndPoint,
+    TSPoint newEndPoint
 ) {
-    if (!tree_) return;
-
-    size_t startLineIdx = static_cast<size_t>(std::max(1.0, startPos.line)) - 1;
-    size_t oldEndLineIdx = static_cast<size_t>(std::max(1.0, oldEndPos.line)) - 1;
-    size_t newEndLineIdx = static_cast<size_t>(std::max(1.0, newEndPos.line)) - 1;
-
-    size_t startLineStart = pieceTable_->getLineStartOffset(startLineIdx);
-    size_t oldEndLineStart = pieceTable_->getLineStartOffset(oldEndLineIdx);
-    size_t newEndLineStart = pieceTable_->getLineStartOffset(newEndLineIdx);
+    if (!pieceTable_) return;
+    if (pieceTable_->length() > MAX_PARSE_BYTES) {
+        if (tree_) {
+            ts_tree_delete(tree_);
+            tree_ = nullptr;
+        }
+        syntaxDisabledForLargeDoc_ = true;
+        hasDirtyTree_ = false;
+        return;
+    }
+    if (syntaxDisabledForLargeDoc_ || !tree_) return;
 
     TSInputEdit edit;
     edit.start_byte = static_cast<uint32_t>(startByte);
     edit.old_end_byte = static_cast<uint32_t>(oldEndByte);
     edit.new_end_byte = static_cast<uint32_t>(newEndByte);
-
-    edit.start_point = {
-        static_cast<uint32_t>(startLineIdx),
-        static_cast<uint32_t>(startByte >= startLineStart ? startByte - startLineStart : 0)
-    };
-    edit.old_end_point = {
-        static_cast<uint32_t>(oldEndLineIdx),
-        static_cast<uint32_t>(oldEndByte >= oldEndLineStart ? oldEndByte - oldEndLineStart : 0)
-    };
-    edit.new_end_point = {
-        static_cast<uint32_t>(newEndLineIdx),
-        static_cast<uint32_t>(newEndByte >= newEndLineStart ? newEndByte - newEndLineStart : 0)
-    };
+    edit.start_point = startPoint;
+    edit.old_end_point = oldEndPoint;
+    edit.new_end_point = newEndPoint;
 
     ts_tree_edit(tree_, &edit);
     hasDirtyTree_ = true;
@@ -200,6 +204,17 @@ void SyntaxEngine::applyEditOnly(
 void SyntaxEngine::reparseEditedTree() {
     if (!hasDirtyTree_) return;
     hasDirtyTree_ = false;
+
+    if (!pieceTable_ || pieceTable_->length() > MAX_PARSE_BYTES) {
+        if (tree_) {
+            ts_tree_delete(tree_);
+            tree_ = nullptr;
+        }
+        syntaxDisabledForLargeDoc_ = true;
+        return;
+    }
+    if (syntaxDisabledForLargeDoc_) return;
+
     if (!tree_) {
         parseFull();
         return;
@@ -211,57 +226,52 @@ void SyntaxEngine::reparseEditedTree() {
     input.encoding = TSInputEncodingUTF8;
 
     TSTree* new_tree = ts_parser_parse(parser_, tree_, input);
-    ts_tree_delete(tree_);
-    tree_ = new_tree;
+    if (new_tree) {
+        ts_tree_delete(tree_);
+        tree_ = new_tree;
+    } else {
+        // Parse timed out; release stale tree to avoid corrupt incremental edits
+        ts_tree_delete(tree_);
+        tree_ = nullptr;
+        syntaxDisabledForLargeDoc_ = true;
+        ts_parser_reset(parser_);
+    }
 }
 
 void SyntaxEngine::applyEditAndParse(
     size_t startByte,
     size_t oldEndByte,
     size_t newEndByte,
-    const CursorPosition& startPos,
-    const CursorPosition& oldEndPos,
-    const CursorPosition& newEndPos
+    TSPoint startPoint,
+    TSPoint oldEndPoint,
+    TSPoint newEndPoint
 ) {
+    if (syntaxDisabledForLargeDoc_) return;
     if (!tree_) {
         parseFull();
         return;
     }
-    applyEditOnly(startByte, oldEndByte, newEndByte, startPos, oldEndPos, newEndPos);
+    applyEditOnly(startByte, oldEndByte, newEndByte, startPoint, oldEndPoint, newEndPoint);
     reparseEditedTree();
 }
 
 std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLine) {
     std::vector<SyntaxToken> tokens;
+    if (syntaxDisabledForLargeDoc_ || !pieceTable_ || !query_) return tokens;
     if (hasDirtyTree_) {
         reparseEditedTree();
     }
-    if (!tree_ || !query_ || !pieceTable_) return tokens;
-    
-    TSNode root_node = ts_tree_root_node(tree_);
-    TSQueryCursor* cursor = ts_query_cursor_new();
-    
+    if (!tree_) return tokens;
+
     uint32_t minRow = static_cast<uint32_t>(std::max(0, startLine - 1));
     uint32_t maxRow = static_cast<uint32_t>(std::max(0, endLine - 1));
+    if (maxRow < minRow) return tokens;
 
-    TSPoint start_point = {minRow, 0};
-    TSPoint end_point = {maxRow + 1, 0};
-    ts_query_cursor_set_point_range(cursor, start_point, end_point);
-    
-    ts_query_cursor_exec(cursor, query_, root_node);
-    
-    struct RawToken {
-        double line;
-        double startCol;
-        double endCol;
-        uint32_t captureId;
-        int priority;
-    };
-    std::vector<RawToken> rawTokens;
-
-    // Flat indexed row cache for [minRow..maxRow] instead of std::unordered_map
+    // Pre-check visible rows: skip oversized lines to keep frame times constant
+    const uint32_t rowSpan = maxRow - minRow + 1;
     struct RowInfo {
         bool initialized = false;
+        bool oversized = false;
         bool ascii = true;
         std::string text;
         std::vector<uint32_t> map;
@@ -271,8 +281,19 @@ std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLin
             return static_cast<double>(map[std::min<size_t>(byteOff, text.size())]);
         }
     };
-    const uint32_t rowSpan = (maxRow >= minRow) ? (maxRow - minRow + 1) : 1;
     std::vector<RowInfo> rows(rowSpan);
+
+    bool anyHighlightableRow = false;
+    for (uint32_t i = 0; i < rowSpan; ++i) {
+        auto [bStart, bEnd] = pieceTable_->getLineByteBounds(minRow + i);
+        if (bEnd > bStart && (bEnd - bStart) > MAX_TOKENIZE_LINE_BYTES) {
+            rows[i].initialized = true;
+            rows[i].oversized = true;
+        } else {
+            anyHighlightableRow = true;
+        }
+    }
+    if (!anyHighlightableRow) return tokens;
 
     auto rowInfo = [&](uint32_t r) -> RowInfo& {
         RowInfo& ri = rows[r - minRow];
@@ -307,15 +328,33 @@ std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLin
         return ri;
     };
 
+    TSNode root_node = ts_tree_root_node(tree_);
+    TSQueryCursor* cursor = ts_query_cursor_new();
+    ts_query_cursor_set_match_limit(cursor, 2048);
+
+    TSPoint start_point = {minRow, 0};
+    TSPoint end_point = {maxRow + 1, 0};
+    ts_query_cursor_set_point_range(cursor, start_point, end_point);
+    ts_query_cursor_exec(cursor, query_, root_node);
+
+    struct RawToken {
+        double line;
+        double startCol;
+        double endCol;
+        uint32_t captureId;
+        int priority;
+    };
+    std::vector<RawToken> rawTokens;
+
     TSQueryMatch match;
     while (ts_query_cursor_next_match(cursor, &match)) {
         for (uint16_t i = 0; i < match.capture_count; ++i) {
             const TSQueryCapture& capture = match.captures[i];
             TSNode node = capture.node;
-            
+
             TSPoint start = ts_node_start_point(node);
             TSPoint end = ts_node_end_point(node);
-            
+
             uint32_t capIdx = capture.index;
             int priority = (capIdx < capturePriorities_.size()) ? capturePriorities_[capIdx] : 0;
 
@@ -324,9 +363,10 @@ std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLin
 
             for (uint32_t r = rStart; r <= rEnd; ++r) {
                 RowInfo& ri = rowInfo(r);
+                if (ri.oversized) continue;
                 double sCol = (r == start.row) ? ri.toCol(start.column) : 0.0;
                 double eCol = (r == end.row) ? ri.toCol(end.column) : ri.u16len;
-                
+
                 if (eCol > sCol) {
                     rawTokens.push_back(RawToken{
                         static_cast<double>(r + 1),
@@ -339,7 +379,7 @@ std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLin
             }
         }
     }
-    
+
     ts_query_cursor_delete(cursor);
 
     std::stable_sort(rawTokens.begin(), rawTokens.end(), [](const RawToken& a, const RawToken& b) {

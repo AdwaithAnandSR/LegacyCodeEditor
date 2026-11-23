@@ -19,6 +19,11 @@ export interface UseEditorScrollOptions {
   maxScrollX: SharedValue<number>;
   maxScrollY: SharedValue<number>;
   isScrolling?: SharedValue<boolean>;
+  handlesActive: SharedValue<boolean>;
+  startHandleX: SharedValue<number>;
+  startHandleY: SharedValue<number>;
+  endHandleX: SharedValue<number>;
+  endHandleY: SharedValue<number>;
   onTap?: () => void;
 }
 
@@ -34,6 +39,11 @@ export function useEditorScroll({
   maxScrollX,
   maxScrollY,
   isScrolling: externalIsScrolling,
+  handlesActive,
+  startHandleX,
+  startHandleY,
+  endHandleX,
+  endHandleY,
   onTap,
 }: UseEditorScrollOptions): UseEditorScrollReturn {
   const [gestureState] = useState(createGestureSessionState);
@@ -65,6 +75,11 @@ export function useEditorScroll({
     isDecayingX,
     isDecayingY,
     wasScrollingSV,
+    handlesActive,
+    startHandleX,
+    startHandleY,
+    endHandleX,
+    endHandleY,
     onTap,
   });
 

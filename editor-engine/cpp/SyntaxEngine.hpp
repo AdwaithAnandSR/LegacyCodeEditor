@@ -13,7 +13,11 @@ class PieceTable;
 
 class SyntaxEngine {
 public:
-    SyntaxEngine(const PieceTable* pieceTable);
+    static constexpr size_t MAX_PARSE_BYTES = 2 * 1024 * 1024;       // 2 MB
+    static constexpr size_t MAX_TOKENIZE_LINE_BYTES = 16 * 1024;     // 16 KB per line
+    static constexpr uint64_t PARSE_TIMEOUT_MICROS = 16000;          // 16 ms budget
+
+    explicit SyntaxEngine(const PieceTable* pieceTable);
     ~SyntaxEngine();
 
     void parseFull();
@@ -22,21 +26,29 @@ public:
         size_t startByte,
         size_t oldEndByte,
         size_t newEndByte,
-        const CursorPosition& startPos,
-        const CursorPosition& oldEndPos,
-        const CursorPosition& newEndPos
+        TSPoint startPoint,
+        TSPoint oldEndPoint,
+        TSPoint newEndPoint
     );
 
     void reparseEditedTree();
-    void markDirtyEdit(size_t startByte, size_t oldEndByte, size_t newEndByte, const CursorPosition& startPos, const CursorPosition& oldEndPos, const CursorPosition& newEndPos);
+
+    void markDirtyEdit(
+        size_t startByte,
+        size_t oldEndByte,
+        size_t newEndByte,
+        TSPoint startPoint,
+        TSPoint oldEndPoint,
+        TSPoint newEndPoint
+    );
 
     void applyEditAndParse(
         size_t startByte,
         size_t oldEndByte,
         size_t newEndByte,
-        const CursorPosition& startPos,
-        const CursorPosition& oldEndPos,
-        const CursorPosition& newEndPos
+        TSPoint startPoint,
+        TSPoint oldEndPoint,
+        TSPoint newEndPoint
     );
 
     std::vector<SyntaxToken> getSyntaxTokens(int startLine, int endLine);
@@ -48,6 +60,7 @@ private:
     TSTree* tree_;
     TSQuery* query_;
     bool hasDirtyTree_ = false;
+    bool syntaxDisabledForLargeDoc_ = false;
     std::vector<std::string> captureNames_;
     std::vector<int> capturePriorities_;
     std::vector<std::string> internalErrors_;

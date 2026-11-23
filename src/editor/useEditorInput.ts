@@ -30,6 +30,13 @@ function getSentinelLength(str: string): number {
   return count;
 }
 
+const SENTINEL_RUN_REGEX = /(?:\u200B\u200C|\u200C\u200B)+|\u200B+/g;
+
+function stripSentinelArtifacts(str: string): string {
+  if (!str.includes("\u200B")) return str;
+  return str.replace(SENTINEL_RUN_REGEX, "");
+}
+
 export function useEditorInput(stateManager: EditorStateManager) {
   const inputRef = useRef<TextInput | null>(null);
   const focusTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -86,7 +93,11 @@ export function useEditorInput(stateManager: EditorStateManager) {
     // Attempt to clear the native OS buffer
     // On some Android keyboards, this is asynchronously ignored if the user is typing fast
     // or if the input isn't fully controlled.
-    inputRef.current?.setNativeProps({ text: sentinelRef.current });
+    const len = sentinelRef.current.length;
+    inputRef.current?.setNativeProps({
+      text: sentinelRef.current,
+      selection: { start: len, end: len },
+    });
   }, []);
 
   useEffect(() => {
@@ -152,13 +163,19 @@ export function useEditorInput(stateManager: EditorStateManager) {
       let forceReset = false;
 
       if (commonLen < prevSentinelLen) {
-        // The sentinel itself was replaced/tampered with (e.g. user selected all and typed new text)
-        backspaceCount = Math.max(0, prevStr.length - prevSentinelLen);
-        diffStr = text.substring(getSentinelLength(text));
-        forceReset = true; // We must restore the sentinel!
+        const textSentLen = getSentinelLength(text);
+        if (textSentLen > 0) {
+          backspaceCount = Math.max(0, prevStr.length - commonLen);
+          diffStr = stripSentinelArtifacts(text.substring(textSentLen));
+        } else {
+          // Cursor jumped before sentinel (e.g. index 0); strip sentinel suffix cleanly
+          backspaceCount = Math.max(0, prevStr.length - prevSentinelLen);
+          diffStr = stripSentinelArtifacts(text);
+        }
+        forceReset = true;
       } else {
         backspaceCount = prevStr.length - commonLen;
-        diffStr = text.substring(commonLen);
+        diffStr = stripSentinelArtifacts(text.substring(commonLen));
         if (text.length > 180) {
           forceReset = true;
         }

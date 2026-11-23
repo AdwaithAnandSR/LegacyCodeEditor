@@ -35,53 +35,50 @@ export function SwipeButton({ label, onTap, options, width }: SwipeButtonProps) 
     }
   };
 
+  const numOptions = options.length;
+  const buttonWidth = width ?? 44;
+
   const tapGesture = Gesture.Tap()
     .onBegin(() => {
+      "worklet";
       isPressed.value = true;
     })
     .onEnd(() => {
+      "worklet";
       runOnJS(handleTap)();
     })
     .onFinalize(() => {
+      "worklet";
       isPressed.value = false;
     });
 
   const panGesture = Gesture.Pan()
     .activateAfterLongPress(150)
     .onStart(() => {
+      "worklet";
       isPressed.value = true;
       showPopup.value = true;
     })
     .onUpdate((e) => {
-      // Calculate which option we're over
-      // Popup is centered above the button
-      const numOptions = options.length;
+      "worklet";
       const popupWidth = numOptions * OPTION_WIDTH;
-      
-      // Local x is relative to the button
-      // We want to map it to the popup
-      // The popup is shifted left by (popupWidth - buttonWidth) / 2
-      const buttonWidth = width ?? 44;
       const xInPopup = e.x + (popupWidth - buttonWidth) / 2;
-      
-      // y needs to be negative (above the button)
+
       if (e.y < 0 && e.y > -80) {
         const index = Math.floor(xInPopup / OPTION_WIDTH);
-        if (index >= 0 && index < numOptions) {
-          activeIndex.value = index;
-        } else {
-          activeIndex.value = -1;
-        }
+        activeIndex.value = index >= 0 && index < numOptions ? index : -1;
       } else {
         activeIndex.value = -1;
       }
     })
     .onEnd(() => {
+      "worklet";
       if (activeIndex.value !== -1) {
         runOnJS(handleSelect)(activeIndex.value);
       }
     })
     .onFinalize(() => {
+      "worklet";
       isPressed.value = false;
       showPopup.value = false;
       activeIndex.value = -1;

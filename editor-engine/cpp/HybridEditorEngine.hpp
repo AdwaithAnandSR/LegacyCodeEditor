@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <deque>
 #include <stack>
 #include <optional>
 #include <functional>
@@ -302,7 +303,6 @@ private:
         }
         nodes_[y].left = x;
         nodes_[x].parent = y;
-        resetSentinel();
     }
 
     void rightRotate(uint32_t y) {
@@ -328,7 +328,6 @@ private:
         }
         nodes_[x].right = y;
         nodes_[y].parent = x;
-        resetSentinel();
     }
 
     void fixInsert(uint32_t z) {
@@ -776,6 +775,33 @@ public:
         return {tb.buffer.data() + startByte, chunkLen};
     }
 
+    struct ChunkInfo {
+        const char* ptr;
+        uint32_t length;
+        bool isAscii;
+    };
+
+    ChunkInfo getChunkInfoAtOffset(size_t offset) const {
+        if (offset >= totalLength_ || root_ == 0) return {nullptr, 0, true};
+        NodeHit hit = nodeAtByteOffset(offset);
+        if (hit.node == 0) return {nullptr, 0, true};
+        const Piece& p = nodes_[hit.node].piece;
+        const TextBuffer& tb = getBuf(p.buffer);
+        uint32_t startByte = tb.byteOffset(p.start) + static_cast<uint32_t>(hit.remainder);
+        uint32_t chunkLen = p.length - static_cast<uint32_t>(hit.remainder);
+        return {tb.buffer.data() + startByte, chunkLen, p.length == p.utf16Length};
+    }
+
+    TSPoint byteOffsetToTSPoint(size_t offset) const {
+        offset = std::min(offset, totalLength_);
+        if (root_ == 0 || offset == 0) return TSPoint{0, 0};
+        auto [lineIdx, lineStart] = computeLineAndStartForOffset(offset);
+        return TSPoint{
+            static_cast<uint32_t>(lineIdx),
+            static_cast<uint32_t>(offset >= lineStart ? offset - lineStart : 0)
+        };
+    }
+
     size_t length() const {
         return totalLength_;
     }
@@ -999,18 +1025,19 @@ public:
         size_t units = 0;
         size_t cur = start;
         while (cur < end) {
-            auto [ptr, len] = getChunkAtOffset(cur);
-            if (!ptr || len == 0) break;
-            size_t take = std::min<size_t>(len, end - cur);
-            units += utf8_util::utf16LengthSlice(ptr, take);
+            auto chunk = getChunkInfoAtOffset(cur);
+            if (!chunk.ptr || chunk.length == 0) break;
+            size_t take = std::min<size_t>(chunk.length, end - cur);
+            if (chunk.isAscii) {
+                units += take;
+            } else {
+                units += utf8_util::utf16LengthSlice(chunk.ptr, take);
+            }
             cur += take;
         }
         return units;
     }
 
-    /**
-     * Convert UTF-16 column on `lineIndex` directly to a document byte offset without allocating a string.
-     */
     size_t lineColToByteOffset(size_t lineIndex, size_t utf16Col) const {
         auto [start, end] = getLineByteBounds(lineIndex);
         if (utf16Col == 0 || start >= end) return start;
@@ -1018,12 +1045,19 @@ public:
         size_t cur = start;
         size_t remU16 = utf16Col;
         while (cur < end && remU16 > 0) {
-            auto [ptr, len] = getChunkAtOffset(cur);
-            if (!ptr || len == 0) break;
-            size_t take = std::min<size_t>(len, end - cur);
+            auto chunk = getChunkInfoAtOffset(cur);
+            if (!chunk.ptr || chunk.length == 0) break;
+            size_t take = std::min<size_t>(chunk.length, end - cur);
+            if (chunk.isAscii) {
+                size_t step = std::min(take, remU16);
+                cur += step;
+                remU16 -= step;
+                continue;
+            }
             size_t i = 0;
+            bool crossedSplit = false;
             while (i < take && remU16 > 0) {
-                unsigned char c = static_cast<unsigned char>(ptr[i]);
+                unsigned char c = static_cast<unsigned char>(chunk.ptr[i]);
                 size_t charBytes = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : ((c & 0xF8) == 0xF0) ? 4 : 1;
                 size_t u16Units = (charBytes == 4) ? 2 : 1;
                 if (remU16 < u16Units) return cur + i; // Do not split surrogate pair
@@ -1031,37 +1065,38 @@ public:
                     i += charBytes;
                     remU16 -= u16Units;
                 } else {
-                    // Multi-byte UTF-8 sequence split across two pieces (rare)
                     size_t avail = std::min(charBytes, end - (cur + i));
                     cur += i + avail;
                     remU16 -= u16Units;
-                    i = take;
+                    crossedSplit = true;
                     break;
                 }
             }
-            if (i <= take) cur += i;
+            if (!crossedSplit) cur += i;
         }
         return std::min(cur, end);
     }
 
-    /**
-     * Convert document byte offset to {1-based line, 0-based UTF-16 column} in O(log P) without string allocation.
-     */
     CursorPosition byteOffsetToPosition(size_t offset) const {
         offset = std::min(offset, totalLength_);
         if (root_ == 0 || offset == 0) return CursorPosition{1.0, 0.0};
 
         auto [lineIdx, lineStart] = computeLineAndStartForOffset(offset);
         auto [lineStartBound, lineEndBound] = getLineByteBounds(lineIdx);
+        (void)lineStartBound;
         size_t target = std::min(offset, lineEndBound);
 
         size_t u16Col = 0;
         size_t cur = lineStart;
         while (cur < target) {
-            auto [ptr, len] = getChunkAtOffset(cur);
-            if (!ptr || len == 0) break;
-            size_t take = std::min<size_t>(len, target - cur);
-            u16Col += utf8_util::utf16LengthSlice(ptr, take);
+            auto chunk = getChunkInfoAtOffset(cur);
+            if (!chunk.ptr || chunk.length == 0) break;
+            size_t take = std::min<size_t>(chunk.length, target - cur);
+            if (chunk.isAscii) {
+                u16Col += take;
+            } else {
+                u16Col += utf8_util::utf16LengthSlice(chunk.ptr, take);
+            }
             cur += take;
         }
         return CursorPosition{static_cast<double>(lineIdx + 1), static_cast<double>(u16Col)};
@@ -1118,16 +1153,35 @@ struct UndoStep {
 
 class UndoManager {
 private:
-    std::vector<UndoStep> undoStack_;
-    std::vector<UndoStep> redoStack_;
+    std::deque<UndoStep> undoStack_;
+    std::deque<UndoStep> redoStack_;
     size_t groupDepth_ = 0;
+    size_t undoBytes_ = 0;
     static constexpr size_t MAX_STACK_SIZE = 1000;
+    static constexpr size_t MAX_UNDO_BYTES = 32 * 1024 * 1024; // 32 MB cap
+
+    static size_t stepBytes(const UndoStep& step) {
+        size_t b = 0;
+        for (const auto& e : step.edits) {
+            b += e.textBefore.size() + e.textAfter.size();
+        }
+        return b;
+    }
+
+    void trimUndoStack() {
+        while ((undoStack_.size() > MAX_STACK_SIZE || (undoBytes_ > MAX_UNDO_BYTES && undoStack_.size() > 1))) {
+            size_t frontBytes = stepBytes(undoStack_.front());
+            undoBytes_ = (undoBytes_ >= frontBytes) ? (undoBytes_ - frontBytes) : 0;
+            undoStack_.pop_front();
+        }
+    }
 
 public:
     void clear() {
         undoStack_.clear();
         redoStack_.clear();
         groupDepth_ = 0;
+        undoBytes_ = 0;
     }
 
     // True when `s` is exactly one UTF-8 encoded code point (1-4 bytes).
@@ -1150,17 +1204,18 @@ public:
                 lastEdit.byteOffset + lastEdit.textAfter.size() == offset) {
                 lastEdit.textAfter += after;
                 lastEdit.versionAfter = vAfter;
+                undoBytes_ += after.size();
                 return;
             }
         }
 
         if (groupDepth_ > 0 && !undoStack_.empty()) {
             undoStack_.back().edits.push_back({offset, before, after, vBefore, vAfter});
+            undoBytes_ += before.size() + after.size();
         } else {
-            if (undoStack_.size() >= MAX_STACK_SIZE) {
-                undoStack_.erase(undoStack_.begin());
-            }
             undoStack_.push_back(UndoStep{{UndoEdit{offset, before, after, vBefore, vAfter}}});
+            undoBytes_ += before.size() + after.size();
+            trimUndoStack();
         }
     }
 
@@ -1171,6 +1226,8 @@ public:
 
     const UndoStep* popUndo() {
         if (undoStack_.empty()) return nullptr;
+        size_t b = stepBytes(undoStack_.back());
+        undoBytes_ = (undoBytes_ >= b) ? (undoBytes_ - b) : 0;
         redoStack_.push_back(std::move(undoStack_.back()));
         undoStack_.pop_back();
         return &redoStack_.back();
@@ -1178,21 +1235,29 @@ public:
 
     const UndoStep* popRedo() {
         if (redoStack_.empty()) return nullptr;
+        size_t b = stepBytes(redoStack_.back());
+        undoBytes_ += b;
         undoStack_.push_back(std::move(redoStack_.back()));
         redoStack_.pop_back();
         return &undoStack_.back();
     }
 
     void beginGroup() {
+        if (groupDepth_ == 0) {
+            undoStack_.push_back(UndoStep{});
+        }
         groupDepth_++;
-        undoStack_.push_back(UndoStep{});
     }
 
     void endGroup() {
         if (groupDepth_ > 0) {
             groupDepth_--;
-            if (!undoStack_.empty() && undoStack_.back().edits.empty()) {
-                undoStack_.pop_back();
+            if (groupDepth_ == 0) {
+                if (!undoStack_.empty() && undoStack_.back().edits.empty()) {
+                    undoStack_.pop_back();
+                } else {
+                    trimUndoStack();
+                }
             }
         }
     }
@@ -1290,7 +1355,9 @@ private:
 
     static bool isWordChar(char c) {
         unsigned char uc = static_cast<unsigned char>(c);
-        return std::isalnum(uc) || uc == '_' || uc >= 0x80;
+        // ASCII alphanumerics + underscore + 2/3-byte UTF-8 letters (exclude 4-byte emoji lead 0xF0..0xF7)
+        if (uc < 0x80) return std::isalnum(uc) || uc == '_';
+        return uc < 0xF0;
     }
 
     static bool isOpenBracket(char c) {
@@ -1326,7 +1393,7 @@ public:
     }
 
     double getCharacterCount() override {
-        return static_cast<double>(pieceTable_.length());
+        return static_cast<double>(pieceTable_.utf16Length());
     }
 
     bool getModified() override {
@@ -1379,7 +1446,7 @@ public:
     DocumentInfo getDocumentInfo() override {
         return DocumentInfo{
             static_cast<double>(pieceTable_.lineCount()),
-            static_cast<double>(pieceTable_.length()),
+            static_cast<double>(pieceTable_.utf16Length()),
             lineEnding_,
             modified_
         };
@@ -1397,15 +1464,15 @@ public:
             return clampPosition(line, column);
         }
         size_t offset = toOffset(line, column);
-        CursorPosition startPos = toPosition(offset);
+        TSPoint startPt = pieceTable_.byteOffsetToTSPoint(offset);
 
         recordEdit(offset, "", text);
         pieceTable_.insert(offset, text);
 
         size_t newOffset = offset + text.size();
-        CursorPosition newPos = toPosition(newOffset);
-        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPos, startPos, newPos);
-        return newPos;
+        TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOffset);
+        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPt, startPt, newPt);
+        return toPosition(newOffset);
     }
 
     void deleteText(const TextRange& range) override {
@@ -1421,15 +1488,14 @@ public:
         size_t endOff = toOffset(norm.endLine, norm.endColumn);
         if (endOff <= startOff) return;
 
-        CursorPosition startPos = toPosition(startOff);
-        CursorPosition oldEndPos = toPosition(endOff);
+        TSPoint startPt = pieceTable_.byteOffsetToTSPoint(startOff);
+        TSPoint oldEndPt = pieceTable_.byteOffsetToTSPoint(endOff);
         std::string deleted = pieceTable_.getRange(startOff, endOff);
 
         recordEdit(startOff, deleted, "");
         pieceTable_.remove(startOff, endOff - startOff);
 
-        CursorPosition newEndPos = toPosition(startOff);
-        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(startOff, endOff, startOff, startPos, oldEndPos, newEndPos);
+        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(startOff, endOff, startOff, startPt, oldEndPt, startPt);
     }
 
     CursorPosition replaceText(const TextRange& range, const std::string& newText) override {
@@ -1443,8 +1509,8 @@ public:
         }
         size_t startOff = toOffset(norm.startLine, norm.startColumn);
         size_t endOff = toOffset(norm.endLine, norm.endColumn);
-        CursorPosition startPos = toPosition(startOff);
-        CursorPosition oldEndPos = toPosition(endOff);
+        TSPoint startPt = pieceTable_.byteOffsetToTSPoint(startOff);
+        TSPoint oldEndPt = (endOff > startOff) ? pieceTable_.byteOffsetToTSPoint(endOff) : startPt;
 
         std::string deleted = (endOff > startOff) ? pieceTable_.getRange(startOff, endOff) : "";
         recordEdit(startOff, deleted, newText);
@@ -1457,9 +1523,9 @@ public:
         }
 
         size_t newOffset = startOff + newText.size();
-        CursorPosition newPos = toPosition(newOffset);
-        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(startOff, endOff, newOffset, startPos, oldEndPos, newPos);
-        return newPos;
+        TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOffset);
+        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(startOff, endOff, newOffset, startPt, oldEndPt, newPt);
+        return toPosition(newOffset);
     }
 
     void applyEdits(const std::vector<EditOperation>& edits) override {
@@ -1476,8 +1542,8 @@ public:
         for (const auto& edit : sorted) {
             size_t startOff = toOffset(edit.range.startLine, edit.range.startColumn);
             size_t endOff = toOffset(edit.range.endLine, edit.range.endColumn);
-            CursorPosition startPos = toPosition(startOff);
-            CursorPosition oldEndPos = toPosition(endOff);
+            TSPoint startPt = pieceTable_.byteOffsetToTSPoint(startOff);
+            TSPoint oldEndPt = (endOff > startOff) ? pieceTable_.byteOffsetToTSPoint(endOff) : startPt;
 
             if (endOff > startOff) {
                 std::string deleted = pieceTable_.getRange(startOff, endOff);
@@ -1490,14 +1556,13 @@ public:
                 pieceTable_.insert(startOff, edit.text);
             }
             size_t newEndOff = startOff + edit.text.size();
-            CursorPosition newEndPos = toPosition(newEndOff);
+            TSPoint newEndPt = pieceTable_.byteOffsetToTSPoint(newEndOff);
             if (syntaxEngine_) {
-                syntaxEngine_->applyEditOnly(startOff, endOff, newEndOff, startPos, oldEndPos, newEndPos);
+                syntaxEngine_->applyEditOnly(startOff, endOff, newEndOff, startPt, oldEndPt, newEndPt);
             }
         }
 
         undoManager_.endGroup();
-        // Tree-sitter will reparse lazily on next getSyntaxTokens()
     }
 
     // ─── Line Operations ────────────────────────────────────────────────
@@ -1556,14 +1621,14 @@ public:
             offset = pieceTable_.getLineStartOffset(idx);
             toInsert = text + getLineEndingStr();
         }
-        CursorPosition startPos = toPosition(offset);
+        TSPoint startPt = pieceTable_.byteOffsetToTSPoint(offset);
 
         recordEdit(offset, "", toInsert);
         pieceTable_.insert(offset, toInsert);
 
         size_t newOffset = offset + toInsert.size();
-        CursorPosition newPos = toPosition(newOffset);
-        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPos, startPos, newPos);
+        TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOffset);
+        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPt, startPt, newPt);
     }
 
     void deleteLine(double lineNumber) override {
@@ -1585,15 +1650,14 @@ public:
         }
 
         if (end > start) {
-            CursorPosition startPos = toPosition(start);
-            CursorPosition oldEndPos = toPosition(end);
+            TSPoint startPt = pieceTable_.byteOffsetToTSPoint(start);
+            TSPoint oldEndPt = pieceTable_.byteOffsetToTSPoint(end);
             std::string deleted = pieceTable_.getRange(start, end);
 
             recordEdit(start, deleted, "");
             pieceTable_.remove(start, end - start);
 
-            CursorPosition newEndPos = toPosition(start);
-            if (syntaxEngine_) syntaxEngine_->markDirtyEdit(start, end, start, startPos, oldEndPos, newEndPos);
+            if (syntaxEngine_) syntaxEngine_->markDirtyEdit(start, end, start, startPt, oldEndPt, startPt);
         }
     }
 
@@ -1620,29 +1684,62 @@ public:
     }
 
     TextRange getWordRangeAtPosition(double line, double column) override {
-        std::string lineText = getLine(line);
+        size_t lc = pieceTable_.lineCount();
+        if (lc == 0) return TextRange{1.0, 0.0, 1.0, 0.0};
+        size_t lineIdx = std::min(static_cast<size_t>(std::max(1.0, line)) - 1, lc - 1);
+        auto [lineStart, lineEnd] = pieceTable_.getLineByteBounds(lineIdx);
         size_t col = static_cast<size_t>(std::max(0.0, column));
-        size_t lineLen = utf8_util::utf16Length(lineText);
+        size_t targetByte = pieceTable_.lineColToByteOffset(lineIdx, col);
 
-        if (col >= lineLen) {
-            return TextRange{line, static_cast<double>(lineLen), line, static_cast<double>(lineLen)};
+        if (targetByte >= lineEnd) {
+            double u16Len = static_cast<double>(pieceTable_.getLineUtf16Length(lineIdx));
+            return TextRange{static_cast<double>(lineIdx + 1), u16Len, static_cast<double>(lineIdx + 1), u16Len};
         }
 
-        size_t byteCol = utf8_util::utf16ColumnToByteOffset(lineText, col);
-        size_t wordStartByte = byteCol;
-        size_t wordEndByte = byteCol;
+        constexpr size_t HALF_WIN = 256;
+        size_t winStart = (targetByte > lineStart + HALF_WIN) ? (targetByte - HALF_WIN) : lineStart;
+        size_t winEnd = std::min(lineEnd, targetByte + HALF_WIN);
+        std::string slice = pieceTable_.getRange(winStart, winEnd);
 
-        while (wordStartByte > 0 && isWordChar(lineText[wordStartByte - 1])) {
-            wordStartByte--;
+        // Align winStart forward off UTF-8 continuation bytes
+        size_t leadSkip = 0;
+        while (leadSkip < slice.size() && (static_cast<unsigned char>(slice[leadSkip]) & 0xC0) == 0x80) {
+            leadSkip++;
         }
-        while (wordEndByte < lineText.size() && isWordChar(lineText[wordEndByte])) {
-            wordEndByte++;
+        size_t relByte = (targetByte >= winStart) ? (targetByte - winStart) : 0;
+        if (relByte < leadSkip || relByte >= slice.size()) {
+            return TextRange{static_cast<double>(lineIdx + 1), static_cast<double>(col), static_cast<double>(lineIdx + 1), static_cast<double>(col)};
         }
 
-        double startCol = static_cast<double>(utf8_util::byteOffsetToUtf16Column(lineText, wordStartByte));
-        double endCol = static_cast<double>(utf8_util::byteOffsetToUtf16Column(lineText, wordEndByte));
+        // If tapped on a 4-byte emoji or non-word byte, do not merge with adjacent words
+        unsigned char tapped = static_cast<unsigned char>(slice[relByte]);
+        if ((tapped & 0xF8) == 0xF0 || !isWordChar(slice[relByte])) {
+            return TextRange{static_cast<double>(lineIdx + 1), static_cast<double>(col), static_cast<double>(lineIdx + 1), static_cast<double>(col)};
+        }
 
-        return TextRange{line, startCol, line, endCol};
+        size_t wordStart = relByte;
+        size_t wordEnd = relByte;
+
+        auto isUtf8WordAt = [&](size_t idx) -> bool {
+            unsigned char b = static_cast<unsigned char>(slice[idx]);
+            if (b < 0x80) return std::isalnum(b) || b == '_';
+            // Walk back to lead byte
+            size_t lead = idx;
+            while (lead > leadSkip && (static_cast<unsigned char>(slice[lead]) & 0xC0) == 0x80) lead--;
+            unsigned char lb = static_cast<unsigned char>(slice[lead]);
+            return lb >= 0xC0 && lb < 0xF0;
+        };
+
+        while (wordStart > leadSkip && isUtf8WordAt(wordStart - 1)) {
+            wordStart--;
+        }
+        while (wordEnd < slice.size() && isUtf8WordAt(wordEnd)) {
+            wordEnd++;
+        }
+
+        CursorPosition sPos = toPosition(winStart + wordStart);
+        CursorPosition ePos = toPosition(winStart + wordEnd);
+        return TextRange{sPos.line, sPos.column, ePos.line, ePos.column};
     }
 
     // ─── Search ─────────────────────────────────────────────────────────
@@ -1770,8 +1867,8 @@ public:
 
         double count = 0;
         for (auto it = offsets.rbegin(); it != offsets.rend(); ++it) {
-            CursorPosition startPos = toPosition(it->start);
-            CursorPosition oldEndPos = toPosition(it->end);
+            TSPoint startPt = pieceTable_.byteOffsetToTSPoint(it->start);
+            TSPoint oldEndPt = (it->end > it->start) ? pieceTable_.byteOffsetToTSPoint(it->end) : startPt;
             if (it->end > it->start) {
                 std::string deleted = pieceTable_.getRange(it->start, it->end);
                 recordEdit(it->start, deleted, replacement);
@@ -1783,9 +1880,9 @@ public:
                 pieceTable_.insert(it->start, replacement);
             }
             size_t newEndOff = it->start + replacement.size();
-            CursorPosition newEndPos = toPosition(newEndOff);
+            TSPoint newEndPt = pieceTable_.byteOffsetToTSPoint(newEndOff);
             if (syntaxEngine_) {
-                syntaxEngine_->applyEditOnly(it->start, it->end, newEndOff, startPos, oldEndPos, newEndPos);
+                syntaxEngine_->applyEditOnly(it->start, it->end, newEndOff, startPt, oldEndPt, newEndPt);
             }
             count++;
         }
@@ -1809,20 +1906,14 @@ public:
             size_t oldLen = edit.textAfter.size();
             size_t newLen = edit.textBefore.size();
 
-            CursorPosition startPos = toPosition(startOff);
-            CursorPosition oldEndPos = toPosition(startOff + oldLen);
-
-            if (oldLen > 0) {
-                pieceTable_.remove(startOff, oldLen);
-            }
-            if (newLen > 0) {
-                pieceTable_.insert(startOff, edit.textBefore);
-            }
-
+            TSPoint startPt = pieceTable_.byteOffsetToTSPoint(startOff);
+            TSPoint oldEndPt = (oldLen > 0) ? pieceTable_.byteOffsetToTSPoint(startOff + oldLen) : startPt;
+            if (oldLen > 0) pieceTable_.remove(startOff, oldLen);
+            if (newLen > 0) pieceTable_.insert(startOff, edit.textBefore);
             size_t newEndOff = startOff + newLen;
-            CursorPosition newEndPos = toPosition(newEndOff);
+            TSPoint newEndPt = (newLen > 0) ? pieceTable_.byteOffsetToTSPoint(newEndOff) : startPt;
             if (syntaxEngine_) {
-                syntaxEngine_->applyEditOnly(startOff, startOff + oldLen, newEndOff, startPos, oldEndPos, newEndPos);
+                syntaxEngine_->applyEditOnly(startOff, startOff + oldLen, newEndOff, startPt, oldEndPt, newEndPt);
             }
         }
 
@@ -1847,20 +1938,14 @@ public:
             size_t oldLen = edit.textBefore.size();
             size_t newLen = edit.textAfter.size();
 
-            CursorPosition startPos = toPosition(startOff);
-            CursorPosition oldEndPos = toPosition(startOff + oldLen);
-
-            if (oldLen > 0) {
-                pieceTable_.remove(startOff, oldLen);
-            }
-            if (newLen > 0) {
-                pieceTable_.insert(startOff, edit.textAfter);
-            }
-
+            TSPoint startPt = pieceTable_.byteOffsetToTSPoint(startOff);
+            TSPoint oldEndPt = (oldLen > 0) ? pieceTable_.byteOffsetToTSPoint(startOff + oldLen) : startPt;
+            if (oldLen > 0) pieceTable_.remove(startOff, oldLen);
+            if (newLen > 0) pieceTable_.insert(startOff, edit.textAfter);
             size_t newEndOff = startOff + newLen;
-            CursorPosition newEndPos = toPosition(newEndOff);
+            TSPoint newEndPt = (newLen > 0) ? pieceTable_.byteOffsetToTSPoint(newEndOff) : startPt;
             if (syntaxEngine_) {
-                syntaxEngine_->applyEditOnly(startOff, startOff + oldLen, newEndOff, startPos, oldEndPos, newEndPos);
+                syntaxEngine_->applyEditOnly(startOff, startOff + oldLen, newEndOff, startPt, oldEndPt, newEndPt);
             }
         }
 
@@ -1899,13 +1984,12 @@ public:
         size_t offset = pieceTable_.getLineStartOffset(idx);
         std::string indent = insertSpaces_ ? std::string(static_cast<size_t>(tabSize_), ' ') : "\t";
 
-        CursorPosition startPos = toPosition(offset);
+        TSPoint startPt = pieceTable_.byteOffsetToTSPoint(offset);
         recordEdit(offset, "", indent);
         pieceTable_.insert(offset, indent);
-
         size_t newOffset = offset + indent.size();
-        CursorPosition newPos = toPosition(newOffset);
-        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPos, startPos, newPos);
+        TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOffset);
+        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPt, startPt, newPt);
     }
 
     void outdentLine(double lineNumber) override {
@@ -1925,16 +2009,13 @@ public:
         }
 
         if (toRemove > 0) {
-            CursorPosition startPos = toPosition(offset);
+            TSPoint startPt = pieceTable_.byteOffsetToTSPoint(offset);
             size_t endOff = offset + toRemove;
-            CursorPosition oldEndPos = toPosition(endOff);
+            TSPoint oldEndPt = pieceTable_.byteOffsetToTSPoint(endOff);
             std::string deleted = pieceTable_.getRange(offset, endOff);
-
             recordEdit(offset, deleted, "");
             pieceTable_.remove(offset, toRemove);
-
-            CursorPosition newEndPos = toPosition(offset);
-            if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, endOff, offset, startPos, oldEndPos, newEndPos);
+            if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, endOff, offset, startPt, oldEndPt, startPt);
         }
     }
 
@@ -1952,13 +2033,13 @@ public:
         undoManager_.beginGroup();
         for (auto it = offsets.rbegin(); it != offsets.rend(); ++it) {
             size_t off = *it;
-            CursorPosition startPos = toPosition(off);
+            TSPoint startPt = pieceTable_.byteOffsetToTSPoint(off);
             recordEdit(off, "", indent);
             pieceTable_.insert(off, indent);
             size_t newOff = off + indent.size();
-            CursorPosition newPos = toPosition(newOff);
+            TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOff);
             if (syntaxEngine_) {
-                syntaxEngine_->applyEditOnly(off, off, newOff, startPos, startPos, newPos);
+                syntaxEngine_->applyEditOnly(off, off, newOff, startPt, startPt, newPt);
             }
         }
         undoManager_.endGroup();
@@ -1992,14 +2073,13 @@ public:
 
         undoManager_.beginGroup();
         for (auto it = cuts.rbegin(); it != cuts.rend(); ++it) {
-            CursorPosition startPos = toPosition(it->off);
-            CursorPosition oldEndPos = toPosition(it->off + it->len);
+            TSPoint startPt = pieceTable_.byteOffsetToTSPoint(it->off);
+            TSPoint oldEndPt = pieceTable_.byteOffsetToTSPoint(it->off + it->len);
             std::string deleted = pieceTable_.getRange(it->off, it->off + it->len);
             recordEdit(it->off, deleted, "");
             pieceTable_.remove(it->off, it->len);
-            CursorPosition newEndPos = toPosition(it->off);
             if (syntaxEngine_) {
-                syntaxEngine_->applyEditOnly(it->off, it->off + it->len, it->off, startPos, oldEndPos, newEndPos);
+                syntaxEngine_->applyEditOnly(it->off, it->off + it->len, it->off, startPt, oldEndPt, startPt);
             }
         }
         undoManager_.endGroup();

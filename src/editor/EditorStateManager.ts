@@ -41,8 +41,17 @@ export interface VisibleRange {
   lastLine: number;
 }
 
+export interface FloatingMenuState {
+  bounds: { x: number; y: number; width: number; height: number };
+  isSelectionEmpty: boolean;
+}
+
 /** Callback fired when the canvas should repaint. */
 export type InvalidateCallback = () => void;
+
+export const INDENT_WIDTH = 2;
+export const TAB_SIZE = INDENT_WIDTH;
+export const LONG_LINE_THRESHOLD = 4096;
 
 // ── Tab and Visual Column Utilities ──────────────────────────────────────────
 
@@ -78,7 +87,7 @@ function isEmojiCluster(text: string, s: number, e: number): boolean {
  * UTF-16 column -> index in the tab-expanded line (every UTF-16 unit counts as 1).
  * NOT pixels. Used to slice syntax tokens in adjustTokensForTabs().
  */
-export function columnToVisual(lineText: string, col: number, tabSize: number = 4): number {
+export function columnToVisual(lineText: string, col: number, tabSize: number = TAB_SIZE): number {
   if (!lineText) return col;
   let visualCol = 0;
   const maxCol = Math.min(col, lineText.length);
@@ -96,7 +105,7 @@ export function columnToVisual(lineText: string, col: number, tabSize: number = 
 }
 
 /** Inverse of columnToVisual() for plain text (units, not pixels). */
-export function visualToColumn(lineText: string, visualCol: number, tabSize: number = 4): number {
+export function visualToColumn(lineText: string, visualCol: number, tabSize: number = TAB_SIZE): number {
   if (!lineText || visualCol <= 0) return 0;
   let curVisual = 0;
   for (let i = 0; i < lineText.length; i++) {
@@ -125,7 +134,7 @@ export function setEmojiCells(cells: number): void {
  * Matches how the line is really drawn: tabs are expanded to spaces by UTF-16 unit count
  * (same as expandTabs), plain units are 1 cell, and every emoji cluster is EMOJI_CELLS wide.
  */
-export function columnToCells(lineText: string, col: number, tabSize: number = 4): number {
+export function columnToCells(lineText: string, col: number, tabSize: number = TAB_SIZE): number {
   if (!lineText) return col;
   if (!MAY_HAVE_EMOJI.test(lineText)) return columnToVisual(lineText, col, tabSize);
   const len = lineText.length;
@@ -158,7 +167,7 @@ export function columnToCells(lineText: string, col: number, tabSize: number = 4
 }
 
 /** Inverse of columnToCells(): nearest UTF-16 column for a (fractional) position in cells. */
-export function cellsToColumn(lineText: string, cells: number, tabSize: number = 4): number {
+export function cellsToColumn(lineText: string, cells: number, tabSize: number = TAB_SIZE): number {
   if (!lineText || cells <= 0) return 0;
   if (!MAY_HAVE_EMOJI.test(lineText)) return visualToColumn(lineText, cells, tabSize);
   const len = lineText.length;
@@ -198,8 +207,6 @@ export function lineWidthCells(expandedLine: string): number {
   if (!MAY_HAVE_EMOJI.test(expandedLine)) return expandedLine.length;
   return columnToCells(expandedLine, expandedLine.length);
 }
-
-const INDENT_WIDTH = 2;
 
 function isHighSurrogate(code: number): boolean {
   return code >= 0xd800 && code <= 0xdbff;
@@ -327,7 +334,35 @@ export function snapColumnInText(text: string, col: number): number {
   return col;
 }
 
-export function expandTabs(lineText: string, tabSize: number = 4): string {
+/**
+ * Snap `col` to the start of its grapheme cluster if it lies inside a surrogate pair,
+ * ZWJ emoji sequence, variation selector, combining mark, skin tone, or flag pair.
+ * Bounded to at most 32 UTF-16 code units so it is always O(1).
+ */
+export function snapToGraphemeBoundary(text: string, col: number): number {
+  if (col <= 0) return 0;
+  if (col >= text.length) return text.length;
+  col = snapColumnInText(text, col);
+  // Fast ASCII path
+  const cur = text.charCodeAt(col);
+  const prev = text.charCodeAt(col - 1);
+  if (cur < 0x80 && prev < 0x80) return col;
+  // Walk back up to 32 UTF-16 units to find a safe cluster start, then step forward
+  let scanStart = Math.max(0, col - 32);
+  scanStart = snapColumnInText(text, scanStart);
+  while (scanStart > 0 && isExtend(cpAt(text, scanStart))) {
+    scanStart = cpStart(text, scanStart);
+  }
+  let pos = scanStart;
+  while (pos < col) {
+    const next = nextGraphemeColumn(text, pos);
+    if (next > col) return pos;
+    pos = next;
+  }
+  return col;
+}
+
+export function expandTabs(lineText: string, tabSize: number = TAB_SIZE): string {
   if (!lineText.includes('\t')) return lineText;
   let result = "";
   let visualCol = 0;
@@ -388,6 +423,40 @@ export class EditorStateManager {
     return this._cachedLineCount;
   }
 
+  /** Normalize incoming newlines to match the document's active lineEnding. */
+  private normalizeNewlines(text: string): string {
+    if (!text.includes("\r") && !text.includes("\n")) return text;
+    const eol = this.engine.lineEnding === "crlf" ? "\r\n" : "\n";
+    return text.replace(/\r\n|\r|\n/g, eol);
+  }
+
+  /** Dynamic gutter width that expands cleanly for 100k / 1M+ line files. */
+  get gutterWidth(): number {
+    const digits = Math.max(4, Math.floor(Math.log10(Math.max(1, this._cachedLineCount))) + 1);
+    const needed =
+      this.charWidth > 0
+        ? Math.ceil(digits * this.charWidth) + EDITOR_THEME.gutterPaddingRight + 14
+        : EDITOR_THEME.gutterWidth;
+    return Math.max(EDITOR_THEME.gutterWidth, needed);
+  }
+
+  /** Fetch a bounded slice around `col` on ultra-long lines to avoid multi-MB JSI copies. */
+  getLineSliceAround(lineNum: number, col: number, radius: number = 64): { text: string; startCol: number; lineLen: number } {
+    const lineLen = this.engine.getLineLength(lineNum);
+    if (lineLen <= LONG_LINE_THRESHOLD) {
+      return { text: this.getLineCached(lineNum), startCol: 0, lineLen };
+    }
+    const startCol = Math.max(0, col - radius);
+    const endCol = Math.min(lineLen, col + radius);
+    const text = this.engine.getTextInRange({
+      startLine: lineNum,
+      startColumn: startCol,
+      endLine: lineNum,
+      endColumn: endCol,
+    });
+    return { text, startCol, lineLen };
+  }
+
   // ── Selection ────────────────────────────────────────────────────────────
   selection: TextRange | null = null;
   activeHandle: 'start' | 'end' | null = null;
@@ -416,7 +485,7 @@ export class EditorStateManager {
     const startLine = Math.min(selection.startLine, selection.endLine);
     const lineY = this.getLineY(startLine);
     let y = lineY - this.scrollOffset.y - 45;
-    const x = EDITOR_THEME.gutterWidth + EDITOR_THEME.contentPaddingLeft + 20;
+    const x = this.gutterWidth + EDITOR_THEME.contentPaddingLeft + 20;
 
     if (y < 10) {
       const endLine = Math.max(selection.startLine, selection.endLine);
@@ -550,19 +619,19 @@ export class EditorStateManager {
     this.invalidateLineCache();
   }
 
-  // ── UI Subscription (for React overlays) ─────────────────────────────────
+  // ── UI Subscription (for React overlays — React Compiler safe immutable snapshots) ─
   private _uiListeners = new Set<() => void>();
-  private _lastMenuSnapshot = "";
-  private _lastMenuBounds: { x: number; y: number; width: number; height: number } | null = null;
+  private _lastMenuSnapshot = "hidden";
+  private _lastMenuState: FloatingMenuState | null = null;
 
-  // Cached values for React render. Reading shared values (scroll position, isScrolling)
-  // during render triggers Reanimated warnings, so these are computed in notifyUI(), which runs
-  // outside render, and render only reads the cache.
+  get cachedFloatingMenuState(): FloatingMenuState | null {
+    return this._lastMenuState;
+  }
   get cachedFloatingMenuSnapshot(): string {
     return this._lastMenuSnapshot;
   }
   get cachedFloatingMenuBounds(): { x: number; y: number; width: number; height: number } | null {
-    return this._lastMenuBounds;
+    return this._lastMenuState ? this._lastMenuState.bounds : null;
   }
 
   subscribeUI = (listener: () => void) => {
@@ -576,17 +645,28 @@ export class EditorStateManager {
     const current = this.floatingMenuSnapshot;
     if (current !== this._lastMenuSnapshot) {
       this._lastMenuSnapshot = current;
-      this._lastMenuBounds = this.getFloatingMenuBounds();
+      const bounds = this.getFloatingMenuBounds();
+      const sel = this.selection;
+      if (bounds && sel) {
+        this._lastMenuState = {
+          bounds,
+          isSelectionEmpty:
+            sel.startLine === sel.endLine && sel.startColumn === sel.endColumn,
+        };
+      } else {
+        this._lastMenuState = null;
+      }
       this._uiListeners.forEach((cb) => cb());
     }
   }
 
-  // ── Public API ───────────────────────────────────────────────────────────
-
-  get floatingMenuSnapshot() {
+  get floatingMenuSnapshot(): string {
     const sel = this.selection;
-    const selStr = sel ? `${sel.startLine}:${sel.startColumn}-${sel.endLine}:${sel.endColumn}` : "none";
-    return `${selStr},${Math.round(this.scrollOffset.y)},${Math.round(this.scrollOffset.x)},${this.viewport.height},${this.isDraggingSelection},${this.isScrolling},${this.floatingMenuVisible}`;
+    if (!sel || this.isDraggingSelection || !this.floatingMenuVisible || this.isScrolling) {
+      return "hidden";
+    }
+    const selStr = `${sel.startLine}:${sel.startColumn}-${sel.endLine}:${sel.endColumn}`;
+    return `${selStr},${Math.round(this.scrollOffset.y)},${Math.round(this.scrollOffset.x)},${this.viewport.height}`;
   }
 
   /**
@@ -627,16 +707,17 @@ export class EditorStateManager {
    * Called by the TextInput bridge when the user types.
    */
   insertAtCursor(text: string) {
+    const normalized = this.normalizeNewlines(text);
     const normSel = this.getNormalizedSelection();
     if (normSel) {
-      const newPos = this.engine.replaceText(normSel, text);
+      const newPos = this.engine.replaceText(normSel, normalized);
       this.invalidateLineCache();
       this.setCursorTrusted(newPos.line, newPos.column);
     } else {
       const newPos = this.engine.insertText(
         this.cursorLine,
         this.cursorColumn,
-        text,
+        normalized,
       );
       this.invalidateLineCache();
       this.setCursorTrusted(newPos.line, newPos.column);
@@ -650,9 +731,10 @@ export class EditorStateManager {
    * in a single C++ replaceText call, single undo entry, and single render invalidation.
    */
   replaceBeforeCursor(backspaceCount: number, newText: string) {
+    const normalized = this.normalizeNewlines(newText);
     const normSel = this.getNormalizedSelection();
     if (normSel) {
-      const newPos = this.engine.replaceText(normSel, newText);
+      const newPos = this.engine.replaceText(normSel, normalized);
       this.invalidateLineCache();
       this.setCursorTrusted(newPos.line, newPos.column);
       this.scrollToCursor();
@@ -664,7 +746,8 @@ export class EditorStateManager {
     let col = this.cursorColumn;
     if (backspaceCount === 1) {
       if (col > 0) {
-        col = prevGraphemeColumn(this.getLineCached(line), col);
+        const slice = this.getLineSliceAround(line, col, 32);
+        col = slice.startCol + prevGraphemeColumn(slice.text, col - slice.startCol);
       } else if (line > 1) {
         line--;
         col = this.engine.getLineLength(line);
@@ -682,7 +765,8 @@ export class EditorStateManager {
         col -= take;
         remaining -= take;
       }
-      col = snapColumnInText(this.getLineCached(line), col);
+      const slice = this.getLineSliceAround(line, col, 32);
+      col = slice.startCol + snapToGraphemeBoundary(slice.text, col - slice.startCol);
     }
 
     const newPos = this.engine.replaceText(
@@ -692,7 +776,7 @@ export class EditorStateManager {
         endLine: this.cursorLine,
         endColumn: this.cursorColumn,
       },
-      newText,
+      normalized,
     );
     this.invalidateLineCache();
     this.setCursorTrusted(newPos.line, newPos.column);
@@ -712,6 +796,7 @@ export class EditorStateManager {
       this.invalidateLineCache();
       this.setCursorTrusted(newPos.line, newPos.column - closeStr.length);
     }
+    this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
   }
@@ -735,14 +820,15 @@ export class EditorStateManager {
   }
 
   paste(text: string) {
+    const normalized = this.normalizeNewlines(text);
     const normSel = this.getNormalizedSelection();
     let newPos;
     if (normSel) {
-      newPos = this.engine.replaceText(normSel, text);
+      newPos = this.engine.replaceText(normSel, normalized);
     } else if (this.selection) {
-      newPos = this.engine.insertText(this.selection.startLine, this.selection.startColumn, text);
+      newPos = this.engine.insertText(this.selection.startLine, this.selection.startColumn, normalized);
     } else {
-      newPos = this.engine.insertText(this.cursorLine, this.cursorColumn, text);
+      newPos = this.engine.insertText(this.cursorLine, this.cursorColumn, normalized);
     }
     this.invalidateLineCache();
     this.setCursorTrusted(newPos.line, newPos.column);
@@ -801,6 +887,7 @@ export class EditorStateManager {
       }
     }
     this.resetBlink();
+    this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
   }
@@ -840,6 +927,7 @@ export class EditorStateManager {
       this.setCursorTrusted(this.cursorLine, Math.max(0, this.cursorColumn - removed));
     }
     this.resetBlink();
+    this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
   }
@@ -866,7 +954,8 @@ export class EditorStateManager {
 
       if (this.cursorColumn > 0) {
         deleteLine = this.cursorLine;
-        deleteColStart = prevGraphemeColumn(this.getLineCached(this.cursorLine), this.cursorColumn);
+        const slice = this.getLineSliceAround(this.cursorLine, this.cursorColumn, 32);
+        deleteColStart = slice.startCol + prevGraphemeColumn(slice.text, this.cursorColumn - slice.startCol);
       } else {
         deleteLine = this.cursorLine - 1;
         deleteColStart = this.engine.getLineLength(deleteLine);
@@ -895,7 +984,8 @@ export class EditorStateManager {
         col -= take;
         remaining -= take;
       }
-      col = snapColumnInText(this.getLineCached(line), col);
+      const slice = this.getLineSliceAround(line, col, 32);
+      col = slice.startCol + snapToGraphemeBoundary(slice.text, col - slice.startCol);
 
       this.engine.deleteText({
         startLine: line,
@@ -920,14 +1010,14 @@ export class EditorStateManager {
       this.engine.deleteText(normSel);
       this.invalidateLineCache();
       this.setCursorTrusted(normSel.startLine, normSel.startColumn);
+      this.clearOSBuffer?.();
       this.scrollToCursor();
       this.invalidate();
       return;
     }
 
     const lineCount = this.lineCount;
-    const lineText = this.getLineCached(this.cursorLine);
-    const lineLen = lineText.length;
+    const lineLen = this.engine.getLineLength(this.cursorLine);
 
     if (this.cursorColumn >= lineLen && this.cursorLine >= lineCount) return;
 
@@ -936,7 +1026,8 @@ export class EditorStateManager {
 
     if (this.cursorColumn < lineLen) {
       endLine = this.cursorLine;
-      endCol = nextGraphemeColumn(lineText, this.cursorColumn);
+      const slice = this.getLineSliceAround(this.cursorLine, this.cursorColumn, 32);
+      endCol = slice.startCol + nextGraphemeColumn(slice.text, this.cursorColumn - slice.startCol);
     } else {
       endLine = this.cursorLine + 1;
       endCol = 0;
@@ -951,6 +1042,7 @@ export class EditorStateManager {
     this.invalidateLineCache();
 
     this.resetBlink();
+    this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
   }
@@ -980,7 +1072,8 @@ export class EditorStateManager {
   setCursor(line: number, column: number, keepSelection = false) {
     const clamped = this.engine.clampPosition(line, column);
     this.cursorLine = clamped.line;
-    this.cursorColumn = snapColumnInText(this.getLineCached(clamped.line), clamped.column);
+    const slice = this.getLineSliceAround(clamped.line, clamped.column, 32);
+    this.cursorColumn = slice.startCol + snapToGraphemeBoundary(slice.text, clamped.column - slice.startCol);
     if (!keepSelection) {
       this.selection = null;
     }
@@ -990,27 +1083,30 @@ export class EditorStateManager {
   moveCursorLeft() {
     this.selection = null;
     if (this.cursorColumn > 0) {
-      this.cursorColumn = prevGraphemeColumn(this.getLineCached(this.cursorLine), this.cursorColumn);
+      const slice = this.getLineSliceAround(this.cursorLine, this.cursorColumn, 32);
+      this.cursorColumn = slice.startCol + prevGraphemeColumn(slice.text, this.cursorColumn - slice.startCol);
     } else if (this.cursorLine > 1) {
       this.cursorLine--;
-      this.cursorColumn = this.getLineCached(this.cursorLine).length;
+      this.cursorColumn = this.engine.getLineLength(this.cursorLine);
     }
     this.resetBlink();
+    this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
   }
 
   moveCursorRight() {
     this.selection = null;
-    const lineText = this.getLineCached(this.cursorLine);
-    const lineLen = lineText.length;
+    const lineLen = this.engine.getLineLength(this.cursorLine);
     if (this.cursorColumn < lineLen) {
-      this.cursorColumn = nextGraphemeColumn(lineText, this.cursorColumn);
+      const slice = this.getLineSliceAround(this.cursorLine, this.cursorColumn, 32);
+      this.cursorColumn = slice.startCol + nextGraphemeColumn(slice.text, this.cursorColumn - slice.startCol);
     } else if (this.cursorLine < this.lineCount) {
       this.cursorLine++;
       this.cursorColumn = 0;
     }
     this.resetBlink();
+    this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
   }
@@ -1019,10 +1115,13 @@ export class EditorStateManager {
     this.selection = null;
     if (this.cursorLine > 1) {
       this.cursorLine--;
-      const lineText = this.getLineCached(this.cursorLine);
-      this.cursorColumn = snapColumnInText(lineText, Math.min(this.cursorColumn, lineText.length));
+      const lineLen = this.engine.getLineLength(this.cursorLine);
+      const targetCol = Math.min(this.cursorColumn, lineLen);
+      const slice = this.getLineSliceAround(this.cursorLine, targetCol, 32);
+      this.cursorColumn = slice.startCol + snapToGraphemeBoundary(slice.text, targetCol - slice.startCol);
     }
     this.resetBlink();
+    this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
   }
@@ -1031,10 +1130,13 @@ export class EditorStateManager {
     this.selection = null;
     if (this.cursorLine < this.lineCount) {
       this.cursorLine++;
-      const lineText = this.getLineCached(this.cursorLine);
-      this.cursorColumn = snapColumnInText(lineText, Math.min(this.cursorColumn, lineText.length));
+      const lineLen = this.engine.getLineLength(this.cursorLine);
+      const targetCol = Math.min(this.cursorColumn, lineLen);
+      const slice = this.getLineSliceAround(this.cursorLine, targetCol, 32);
+      this.cursorColumn = slice.startCol + snapToGraphemeBoundary(slice.text, targetCol - slice.startCol);
     }
     this.resetBlink();
+    this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
   }
@@ -1054,63 +1156,9 @@ export class EditorStateManager {
 
   // ── Momentum Scrolling ──
   private _momentumAnimId: number | null = null;
-  private _momentumVelocity = { x: 0, y: 0 };
-  private _lastMomentumTime = 0;
 
   isMomentumScrolling(): boolean {
     return this._momentumAnimId !== null;
-  }
-
-  startMomentumScroll(velocityX: number, velocityY: number) {
-    this.stopMomentumScroll();
-
-    
-    // Velocity is from the finger. If finger moves down (positive Y), 
-    // we want to scroll up (decrease scrollOffset.y). Thus, negate velocity.
-    this._momentumVelocity = { x: -velocityX, y: -velocityY };
-    this._lastMomentumTime = typeof performance !== "undefined" ? performance.now() : Date.now();
-    
-    const tick = (time: number) => {
-      // requestAnimationFrame passes a timestamp, but it might be based on 
-      // a different epoch than our starting time depending on the RN version.
-      // We calculate our own delta safely.
-      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-      const dt = now - this._lastMomentumTime;
-      this._lastMomentumTime = now;
-
-      // Standard mobile deceleration rate (approx 0.998 per ms)
-      const friction = 0.998; 
-      const powFriction = Math.pow(friction, dt);
-      
-      this._momentumVelocity.x *= powFriction;
-      this._momentumVelocity.y *= powFriction;
-
-      const dx = this._momentumVelocity.x * (dt / 1000);
-      const dy = this._momentumVelocity.y * (dt / 1000);
-
-      const oldX = this.scrollOffset.x;
-      const oldY = this.scrollOffset.y;
-
-      this.scrollBy(dx, dy);
-
-      // Physics: If we hit a hard wall, instantly kill the momentum in that direction
-      const hitXBound = Math.abs(dx) > 0.1 && this.scrollOffset.x === oldX;
-      const hitYBound = Math.abs(dy) > 0.1 && this.scrollOffset.y === oldY;
-      
-      if (hitXBound) this._momentumVelocity.x = 0;
-      if (hitYBound) this._momentumVelocity.y = 0;
-
-      const velocityTooLow = Math.abs(this._momentumVelocity.x) < 10 && Math.abs(this._momentumVelocity.y) < 10;
-
-      if (velocityTooLow) {
-        this.stopMomentumScroll();
-
-      } else {
-        this._momentumAnimId = requestAnimationFrame(tick);
-      }
-    };
-    
-    this._momentumAnimId = requestAnimationFrame(tick);
   }
 
   /**
@@ -1242,16 +1290,17 @@ export class EditorStateManager {
     return { firstLine, lastLine };
   }
 
-  getWindowedRange(overscanLines: number = 15): VisibleRange {
+  getWindowedRange(overscanLines: number = 15, overrideScrollY?: number): VisibleRange {
     const { lineHeight, contentPaddingTop } = EDITOR_THEME;
     const lineCount = this.lineCount;
+    const sy = overrideScrollY ?? this.scrollOffset.y;
 
     const firstVisible = Math.max(
       1,
-      Math.floor((this.scrollOffset.y - contentPaddingTop) / lineHeight) + 1,
+      Math.floor((sy - contentPaddingTop) / lineHeight) + 1,
     );
     const visibleLines = Math.ceil(this.viewport.height / lineHeight) + 1;
-    
+
     const firstLine = Math.max(1, firstVisible - overscanLines);
     const lastLine = Math.min(lineCount, firstVisible + visibleLines + overscanLines);
 
@@ -1270,8 +1319,14 @@ export class EditorStateManager {
   }
 
   getVisualColumn(line: number, column: number): number {
+    const lineLen = this._cachedLineNum === line
+      ? this._cachedLineText.length
+      : this.engine.getLineLength(line);
+    if (lineLen > LONG_LINE_THRESHOLD) {
+      return Math.min(column, lineLen);
+    }
     const rawLine = this.getLineCached(line);
-    return columnToCells(rawLine, column);
+    return columnToCells(rawLine, column, TAB_SIZE);
   }
 
   /**
@@ -1281,7 +1336,7 @@ export class EditorStateManager {
   getCursorX(): number {
     const visualCol = this.getVisualColumn(this.cursorLine, this.cursorColumn);
     return (
-      EDITOR_THEME.gutterWidth +
+      this.gutterWidth +
       EDITOR_THEME.contentPaddingLeft +
       visualCol * this.charWidth -
       this.scrollOffset.x
@@ -1300,7 +1355,7 @@ export class EditorStateManager {
 
   get maxScrollX(): number {
     if (this.charWidth === 0 || this.viewport.width === 0) return 0;
-    const contentAreaWidth = this.viewport.width - EDITOR_THEME.gutterWidth - EDITOR_THEME.contentPaddingLeft;
+    const contentAreaWidth = this.viewport.width - this.gutterWidth - EDITOR_THEME.contentPaddingLeft;
     const maxContentWidth = this.maxRenderedLineLength * this.charWidth;
     // Allow scrolling up to the longest known line, plus a 100px comfort buffer
     return Math.max(0, maxContentWidth - contentAreaWidth + 100);
@@ -1311,7 +1366,7 @@ export class EditorStateManager {
   getCursorXFor(column: number, line: number = this.cursorLine): number {
     const visualCol = this.getVisualColumn(line, column);
     return (
-      EDITOR_THEME.gutterWidth +
+      this.gutterWidth +
       EDITOR_THEME.contentPaddingLeft +
       visualCol * this.charWidth -
       this.scrollOffset.x
@@ -1379,29 +1434,33 @@ export class EditorStateManager {
 
   getLineColumn(canvasX: number, canvasY: number, snapToEdges = true): { line: number; column: number } {
     if (this.charWidth === 0) return { line: 1, column: 0 };
-    
-    const { lineHeight, contentPaddingTop, gutterWidth, contentPaddingLeft } =
-      EDITOR_THEME;
 
-    // Compute line
+    const { lineHeight, contentPaddingTop, contentPaddingLeft } = EDITOR_THEME;
+    const totalLines = this.lineCount;
+
     const absY = canvasY + this.scrollOffset.y - contentPaddingTop;
     const rawLine = Math.floor(absY / lineHeight) + 1;
-    let line = Math.max(1, Math.min(this.engine.lineCount, rawLine));
+    const line = Math.max(1, Math.min(totalLines, rawLine));
 
-    // Compute column (only in content area, not gutter)
-    const contentX = canvasX - gutterWidth - contentPaddingLeft + this.scrollOffset.x;
+    const contentX = canvasX - this.gutterWidth - contentPaddingLeft + this.scrollOffset.x;
     const cellPos = Math.max(0, contentX / this.charWidth);
 
-    const lineText = this.engine.getLine(line);
-    let col = cellsToColumn(lineText, cellPos);
+    const lineLen = this._cachedLineNum === line
+      ? this._cachedLineText.length
+      : this.engine.getLineLength(line);
 
-    // Clamp column to line length
-    const lineLen = this.engine.getLineLength(line);
-    
-    // Snapping behavior: if the user drags/taps vertically outside the document bounds,
-    // unconditionally snap to the absolute end (or start) of the text.
+    let col: number;
+    if (lineLen > LONG_LINE_THRESHOLD) {
+      const approxCol = Math.min(lineLen, Math.round(cellPos));
+      const slice = this.getLineSliceAround(line, approxCol, 32);
+      col = slice.startCol + snapToGraphemeBoundary(slice.text, approxCol - slice.startCol);
+    } else {
+      const lineText = this.getLineCached(line);
+      col = cellsToColumn(lineText, cellPos, TAB_SIZE);
+    }
+
     if (snapToEdges) {
-      if (rawLine > this.engine.lineCount) {
+      if (rawLine > totalLines) {
         col = lineLen;
       } else if (rawLine < 1) {
         col = 0;
@@ -1507,6 +1566,7 @@ export class EditorStateManager {
       this.setCursor(wordRange.endLine, wordRange.endColumn, true);
     }
 
+    this.clearOSBuffer?.();
     this.scrollToCursor(false, true);
     this.invalidate();
   }
@@ -1595,6 +1655,7 @@ export class EditorStateManager {
   handleSelectionEnd() {
     this.isDraggingSelection = false;
     this._initialWordSelection = null;
+    this.clearOSBuffer?.();
     this.invalidate();
   }
 
@@ -1613,16 +1674,39 @@ export class EditorStateManager {
       return { docX: 0, docY: 0, visible: false };
     }
 
-    const lineText = this.getLineCached(this.cursorLine);
-    const visualCol = columnToCells(lineText, this.cursorColumn);
+    const visualCol = this.getVisualColumn(this.cursorLine, this.cursorColumn);
     const docX =
-      EDITOR_THEME.gutterWidth +
+      this.gutterWidth +
       EDITOR_THEME.contentPaddingLeft +
       visualCol * this.charWidth;
     const docY = this.getLineY(this.cursorLine);
 
-    const visible = this.charWidth > 0;
-    return { docX, docY, visible };
+    return { docX, docY, visible: this.charWidth > 0 };
+  }
+
+  getHandleDocPositions(): {
+    active: boolean;
+    startX: number;
+    startY: number;
+    endX: number;
+    endY: number;
+  } {
+    if (!this.selection || this.charWidth <= 0) {
+      return { active: false, startX: 0, startY: 0, endX: 0, endY: 0 };
+    }
+    const startX =
+      this.gutterWidth +
+      EDITOR_THEME.contentPaddingLeft +
+      this.getVisualColumn(this.selection.startLine, this.selection.startColumn) * this.charWidth;
+    const startY =
+      this.getLineY(this.selection.startLine) + EDITOR_THEME.lineHeight + 15;
+    const endX =
+      this.gutterWidth +
+      EDITOR_THEME.contentPaddingLeft +
+      this.getVisualColumn(this.selection.endLine, this.selection.endColumn) * this.charWidth;
+    const endY =
+      this.getLineY(this.selection.endLine) + EDITOR_THEME.lineHeight + 15;
+    return { active: true, startX, startY, endX, endY };
   }
 
   getCursorScreenPosition(): { x: number; y: number; visible: boolean } {
@@ -1648,7 +1732,7 @@ export class EditorStateManager {
       this.charWidth > 0 &&
       cy + EDITOR_THEME.lineHeight >= 0 &&
       cy <= this.viewport.height &&
-      cx >= EDITOR_THEME.gutterWidth &&
+      cx >= this.gutterWidth &&
       cx <= this.viewport.width;
 
     return { x: cx, y: cy, visible };
@@ -1707,8 +1791,12 @@ export class EditorStateManager {
       // 10% of the screen width margin means it will auto-scroll when the cursor crosses the 90% mark
       const SCROLL_MARGIN_X = Math.max(20, this.viewport.width * 0.1);
       const visualCol = this.getVisualColumn(this.cursorLine, this.cursorColumn);
+      if (visualCol > this.maxRenderedLineLength) {
+        this.maxRenderedLineLength = visualCol;
+        this.updateMaxScrollShared();
+      }
       const textXOffset = visualCol * this.charWidth;
-      const absoluteCursorX = EDITOR_THEME.gutterWidth + EDITOR_THEME.contentPaddingLeft + textXOffset;
+      const absoluteCursorX = this.gutterWidth + EDITOR_THEME.contentPaddingLeft + textXOffset;
       
       // Left boundary (prevent scrolling left text under the fixed gutter)
       if (textXOffset - base.x < SCROLL_MARGIN_X) {

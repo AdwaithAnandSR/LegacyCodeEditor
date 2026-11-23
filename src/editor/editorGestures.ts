@@ -54,6 +54,11 @@ export interface CreateEditorGesturesOptions {
   isDecayingX: SharedValue<boolean>;
   isDecayingY: SharedValue<boolean>;
   wasScrollingSV: SharedValue<boolean>;
+  handlesActive: SharedValue<boolean>;
+  startHandleX: SharedValue<number>;
+  startHandleY: SharedValue<number>;
+  endHandleX: SharedValue<number>;
+  endHandleY: SharedValue<number>;
   onTap?: () => void;
 }
 
@@ -73,17 +78,16 @@ export function createEditorGestures({
   isDecayingX,
   isDecayingY,
   wasScrollingSV,
+  handlesActive,
+  startHandleX,
+  startHandleY,
+  endHandleX,
+  endHandleY,
   onTap,
 }: CreateEditorGesturesOptions): ComposedGestureType {
-  const checkIfOnHandle = (x: number, y: number) => {
-    const handle = stateManager.getHandleAt(x, y);
-    if (handle) {
-      stateManager.activeHandle = handle;
-      stateManager.isDraggingSelection = true;
-      isDraggingHandle.value = true;
-    } else {
-      isDraggingHandle.value = false;
-    }
+  const startHandleDragOnJS = (handle: 'start' | 'end') => {
+    stateManager.activeHandle = handle;
+    stateManager.isDraggingSelection = true;
   };
 
   const handleDragUpdate = (x: number, y: number) => {
@@ -134,7 +138,23 @@ export function createEditorGestures({
       isDecayingX.value = false;
       isDecayingY.value = false;
       isDraggingHandle.value = false;
-      runOnJS(checkIfOnHandle)(e.x, e.y);
+
+      if (handlesActive.value) {
+        const sX = startHandleX.value - scrollX.value;
+        const sY = startHandleY.value - scrollY.value;
+        const eX = endHandleX.value - scrollX.value;
+        const eY = endHandleY.value - scrollY.value;
+        const distStart = Math.hypot(e.x - sX, e.y - sY);
+        const distEnd = Math.hypot(e.x - eX, e.y - eY);
+        const HIT_RADIUS = 45;
+        if (distStart < HIT_RADIUS && distStart <= distEnd) {
+          isDraggingHandle.value = true;
+          runOnJS(startHandleDragOnJS)('start');
+        } else if (distEnd < HIT_RADIUS) {
+          isDraggingHandle.value = true;
+          runOnJS(startHandleDragOnJS)('end');
+        }
+      }
     })
     .onStart(() => {
       "worklet";
@@ -315,18 +335,17 @@ export function createEditorGestures({
   const tapGesture = Gesture.Tap()
     .onBegin(() => {
       "worklet";
-      const wasScrolling = isScrolling.value || isDecayingX.value || isDecayingY.value;
-      cancelAnimation(scrollX);
-      cancelAnimation(scrollY);
-      isDecayingX.value = false;
-      isDecayingY.value = false;
-      isScrolling.value = false;
-      wasScrollingSV.value = wasScrolling;
+      wasScrollingSV.value = isScrolling.value || isDecayingX.value || isDecayingY.value;
     })
     .onEnd((e) => {
       "worklet";
       const wasScrolling = wasScrollingSV.value;
       wasScrollingSV.value = false;
+      cancelAnimation(scrollX);
+      cancelAnimation(scrollY);
+      isDecayingX.value = false;
+      isDecayingY.value = false;
+      isScrolling.value = false;
       runOnJS(handleTapOnJS)(e.x, e.y, wasScrolling);
     });
 
