@@ -205,7 +205,7 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
         const targetScrollX = overrides.x ?? scrollX.value;
         const targetScrollY = overrides.y ?? scrollY.value;
 
-        const windowRange = stateManager.getWindowedRange(15, targetScrollY);
+        const windowRange = stateManager.getWindowedRange(40, targetScrollY);
         const pictures = createEditorPictures(
           stateManager,
           resources,
@@ -384,7 +384,7 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stateManager, resources, scheduleDraw]);
 
-  const { inputRef, handleTextChange, handleKeyPress, focus } =
+  const { inputRef, handleTextChange, handleKeyPress, handleSelectionChange, focus } =
     useEditorInput(stateManager);
 
   const { gesture } = useEditorScroll({
@@ -456,6 +456,7 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
               defaultValue={SENTINEL}
               onChangeText={handleTextChange}
               onKeyPress={handleKeyPress}
+              onSelectionChange={handleSelectionChange}
               autoCapitalize="none"
               autoCorrect={false}
               autoComplete="off"

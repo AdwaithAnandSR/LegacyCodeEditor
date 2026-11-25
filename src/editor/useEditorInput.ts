@@ -1,6 +1,12 @@
 import { useRef, useEffect, useCallback } from "react";
 import { Keyboard } from "react-native";
-import type { TextInput, NativeSyntheticEvent, TextInputKeyPressEventData, KeyboardEvent } from "react-native";
+import type {
+  TextInput,
+  NativeSyntheticEvent,
+  TextInputKeyPressEventData,
+  TextInputSelectionChangeEventData,
+  KeyboardEvent,
+} from "react-native";
 import type { EditorStateManager } from "./EditorStateManager";
 
 // We use 100-character invisible buffers. 
@@ -45,6 +51,8 @@ export function useEditorInput(stateManager: EditorStateManager) {
   const sentinelRef = useRef<string>(SENTINEL_A);
   const lastTextRef = useRef<string>(SENTINEL_A);
   const nativeTextRef = useRef<string>(SENTINEL_A); // Tracks the true OS buffer
+  const lastSelectionRef = useRef<number>(SENTINEL_A.length);
+  const suppressSelectionUntilRef = useRef<number>(0);
   
   const isKeyboardVisible = useRef(false);
 
@@ -94,6 +102,8 @@ export function useEditorInput(stateManager: EditorStateManager) {
     // On some Android keyboards, this is asynchronously ignored if the user is typing fast
     // or if the input isn't fully controlled.
     const len = sentinelRef.current.length;
+    lastSelectionRef.current = len;
+    suppressSelectionUntilRef.current = Date.now() + 80;
     inputRef.current?.setNativeProps({
       text: sentinelRef.current,
       selection: { start: len, end: len },
@@ -145,6 +155,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
         stateManager.backspace(deletedCount);
         lastTextRef.current = text;
         nativeTextRef.current = text;
+        lastSelectionRef.current = text.length;
         // Re-arm sentinel when it drops below 50 chars to avoid running out
         if (text.length < 50) {
           clearInput();
@@ -207,6 +218,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
       // Sync refs
       lastTextRef.current = text;
       nativeTextRef.current = text;
+      lastSelectionRef.current = text.length;
 
       if (forceReset) {
         clearInput();
@@ -254,7 +266,45 @@ export function useEditorInput(stateManager: EditorStateManager) {
       }
     };
 
-  const focus = () => {
+  const handleSelectionChange = (
+    e: NativeSyntheticEvent<TextInputSelectionChangeEventData>,
+  ) => {
+    const { start, end } = e.nativeEvent.selection;
+    if (start !== end) return;
+    if (Date.now() < suppressSelectionUntilRef.current) {
+      lastSelectionRef.current = start;
+      return;
+    }
+
+    const prev = lastSelectionRef.current;
+    if (start === prev) return;
+
+    const delta = start - prev;
+    lastSelectionRef.current = start;
+
+    // Ignore large jumps caused by OS buffer resets or focus restoration
+    if (Math.abs(delta) > 20) {
+      clearInput();
+      return;
+    }
+
+    if (delta < 0) {
+      for (let i = 0; i < -delta; i++) {
+        stateManager.moveCursorLeft(true);
+      }
+    } else {
+      for (let i = 0; i < delta; i++) {
+        stateManager.moveCursorRight(true);
+      }
+    }
+
+    // Re-arm sentinel if the user swiped near the left edge
+    if (start < 20) {
+      clearInput();
+    }
+  };
+
+  const focus = useCallback(() => {
     const input = inputRef.current;
     if (input) {
       if (input.isFocused() && !isKeyboardVisible.current) {
@@ -269,7 +319,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
       }
       clearInput();
     }
-  };
+  }, [clearInput]);
 
-  return { inputRef, handleTextChange, handleKeyPress, focus };
+  return { inputRef, handleTextChange, handleKeyPress, handleSelectionChange, focus };
 }

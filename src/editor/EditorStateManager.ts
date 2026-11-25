@@ -685,6 +685,20 @@ export class EditorStateManager {
     this.notifyUI();
   }
 
+  private _syntaxRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /**
+   * Trigger one lightweight repaint after background Tree-sitter finishes parsing
+   * so syntax colors update even if the user is idle.
+   */
+  private scheduleSyntaxRefresh(delayMs: number = 220) {
+    if (this._syntaxRefreshTimer) clearTimeout(this._syntaxRefreshTimer);
+    this._syntaxRefreshTimer = setTimeout(() => {
+      this._syntaxRefreshTimer = null;
+      this.invalidate();
+    }, delayMs);
+  }
+
   // ── Content ──────────────────────────────────────────────────────────────
 
   loadContent(text: string) {
@@ -696,6 +710,7 @@ export class EditorStateManager {
     this.scrollOffset = { x: 0, y: 0 };
     this.maxRenderedLineLength = 0;
     this.invalidate();
+    if (text.length > 4096) this.scheduleSyntaxRefresh();
   }
 
   // ── Text Input ───────────────────────────────────────────────────────────
@@ -834,6 +849,7 @@ export class EditorStateManager {
     this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
+    if (text.length > 1024) this.scheduleSyntaxRefresh();
   }
 
   undo() {
@@ -844,6 +860,7 @@ export class EditorStateManager {
     this.clearOSBuffer?.();
     this.scrollToCursor(true);
     this.invalidate();
+    this.scheduleSyntaxRefresh();
   }
 
   redo() {
@@ -854,6 +871,7 @@ export class EditorStateManager {
     this.clearOSBuffer?.();
     this.scrollToCursor(true);
     this.invalidate();
+    this.scheduleSyntaxRefresh();
   }
 
   indent() {
@@ -1078,7 +1096,7 @@ export class EditorStateManager {
     this.resetBlink();
   }
 
-  moveCursorLeft() {
+  moveCursorLeft(skipClearOSBuffer = false) {
     this.selection = null;
     if (this.cursorColumn > 0) {
       const slice = this.getLineSliceAround(this.cursorLine, this.cursorColumn, 32);
@@ -1088,12 +1106,12 @@ export class EditorStateManager {
       this.cursorColumn = this.engine.getLineLength(this.cursorLine);
     }
     this.resetBlink();
-    this.clearOSBuffer?.();
+    if (!skipClearOSBuffer) this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
   }
 
-  moveCursorRight() {
+  moveCursorRight(skipClearOSBuffer = false) {
     this.selection = null;
     const lineLen = this.engine.getLineLength(this.cursorLine);
     if (this.cursorColumn < lineLen) {
@@ -1104,7 +1122,7 @@ export class EditorStateManager {
       this.cursorColumn = 0;
     }
     this.resetBlink();
-    this.clearOSBuffer?.();
+    if (!skipClearOSBuffer) this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
   }
@@ -1817,6 +1835,10 @@ export class EditorStateManager {
   dispose() {
     this.stopBlink();
     this.stopMomentumScroll();
+    if (this._syntaxRefreshTimer) {
+      clearTimeout(this._syntaxRefreshTimer);
+      this._syntaxRefreshTimer = null;
+    }
     this._invalidate = null;
     this._onCursorActivity = null;
     this._uiListeners.clear();
