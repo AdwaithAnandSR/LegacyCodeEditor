@@ -2040,25 +2040,25 @@ public:
 
     void outdentLine(double lineNumber) override {
         size_t idx = static_cast<size_t>(std::max(1.0, lineNumber)) - 1;
-        std::string line = pieceTable_.getLine(idx);
-        size_t offset = pieceTable_.getLineStartOffset(idx);
+        if (idx >= pieceTable_.lineCount()) return;
+        auto [offset, lineEnd] = pieceTable_.getLineByteBounds(idx);
+        size_t probeEnd = std::min(lineEnd, offset + static_cast<size_t>(tabSize_));
+        std::string prefix = pieceTable_.getRange(offset, probeEnd);
 
         size_t toRemove = 0;
-        if (!line.empty() && line[0] == '\t') {
+        if (!prefix.empty() && prefix[0] == '\t') {
             toRemove = 1;
         } else {
-            size_t spaces = 0;
-            while (spaces < line.size() && spaces < static_cast<size_t>(tabSize_) && line[spaces] == ' ') {
-                spaces++;
+            while (toRemove < prefix.size() && prefix[toRemove] == ' ') {
+                toRemove++;
             }
-            toRemove = spaces;
         }
 
         if (toRemove > 0) {
             TSPoint startPt = pieceTable_.byteOffsetToTSPoint(offset);
             size_t endOff = offset + toRemove;
             TSPoint oldEndPt = pieceTable_.byteOffsetToTSPoint(endOff);
-            std::string deleted = pieceTable_.getRange(offset, endOff);
+            std::string deleted = prefix.substr(0, toRemove);
             recordEdit(offset, deleted, "");
             pieceTable_.remove(offset, toRemove);
             if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, endOff, offset, startPt, oldEndPt, startPt);
@@ -2100,18 +2100,18 @@ public:
 
         struct Cut { size_t off; size_t len; };
         std::vector<Cut> cuts;
+        const size_t maxProbe = static_cast<size_t>(tabSize_);
         for (size_t i = s; i <= e; ++i) {
-            std::string line = pieceTable_.getLine(i - 1);
-            size_t offset = pieceTable_.getLineStartOffset(i - 1);
+            auto [offset, lineEnd] = pieceTable_.getLineByteBounds(i - 1);
+            size_t probeEnd = std::min(lineEnd, offset + maxProbe);
+            std::string prefix = pieceTable_.getRange(offset, probeEnd);
             size_t toRemove = 0;
-            if (!line.empty() && line[0] == '\t') {
+            if (!prefix.empty() && prefix[0] == '\t') {
                 toRemove = 1;
             } else {
-                size_t spaces = 0;
-                while (spaces < line.size() && spaces < static_cast<size_t>(tabSize_) && line[spaces] == ' ') {
-                    spaces++;
+                while (toRemove < prefix.size() && prefix[toRemove] == ' ') {
+                    toRemove++;
                 }
-                toRemove = spaces;
             }
             if (toRemove > 0) cuts.push_back({offset, toRemove});
         }
@@ -2216,7 +2216,21 @@ public:
     }
 
     std::string getContentHash() override {
-        return computeHash(pieceTable_.getText());
+        uint64_t hash = 14695981039346656037ULL;
+        size_t docLen = pieceTable_.length();
+        size_t cur = 0;
+        while (cur < docLen) {
+            auto [ptr, len] = pieceTable_.getChunkAtOffset(cur);
+            if (!ptr || len == 0) break;
+            for (uint32_t i = 0; i < len; ++i) {
+                hash ^= static_cast<unsigned char>(ptr[i]);
+                hash *= 1099511628211ULL;
+            }
+            cur += len;
+        }
+        std::ostringstream oss;
+        oss << std::hex << hash;
+        return oss.str();
     }
 
     std::vector<std::string> getInternalErrors() override {

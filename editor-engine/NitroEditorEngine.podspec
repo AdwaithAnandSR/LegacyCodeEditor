@@ -32,6 +32,7 @@ Pod::Spec.new do |s|
   s.pod_target_xcconfig = {
     'HEADER_SEARCH_PATHS' => '"${PODS_TARGET_SRCROOT}/cpp/tree-sitter/include"',
     'CLANG_CXX_LANGUAGE_STANDARD' => 'c++20',
+    'GCC_OPTIMIZATION_LEVEL' => '2',
   }
 
   load 'nitrogen/generated/ios/NitroEditorEngine+autolinking.rb'

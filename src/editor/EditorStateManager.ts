@@ -910,10 +910,17 @@ export class EditorStateManager {
 
   /** How many leading columns outdentLine() would remove from this line. */
   private removableIndent(line: number): number {
-    const text = this.engine.getLine(line);
-    if (text.startsWith("\t")) return 1;
+    const lineLen = this.engine.getLineLength(line);
+    if (lineLen === 0) return 0;
+    const prefix = this.engine.getTextInRange({
+      startLine: line,
+      startColumn: 0,
+      endLine: line,
+      endColumn: Math.min(lineLen, INDENT_WIDTH),
+    });
+    if (prefix.startsWith("\t")) return 1;
     let n = 0;
-    while (n < text.length && n < INDENT_WIDTH && text[n] === " ") n++;
+    while (n < prefix.length && prefix[n] === " ") n++;
     return n;
   }
 
