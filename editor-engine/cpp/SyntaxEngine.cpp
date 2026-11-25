@@ -4,6 +4,8 @@
 #include <cstring>
 #include <algorithm>
 #include <vector>
+#include <unordered_set>
+#include <cctype>
 
 namespace margelo::nitro::editorengine {
 
@@ -153,8 +155,8 @@ void SyntaxEngine::parseFull() {
 
     tree_ = ts_parser_parse(parser_, nullptr, input);
     if (!tree_) {
-        // Timed out on complex/minified input; disable until next loadContent
-        syntaxDisabledForLargeDoc_ = true;
+        // Timed out: leave tree_ null so viewport fallback highlights visible lines without permanent lockout
+        ts_parser_reset(parser_);
     }
 }
 
@@ -187,7 +189,16 @@ void SyntaxEngine::applyEditOnly(
         hasDirtyTree_ = false;
         return;
     }
-    if (syntaxDisabledForLargeDoc_ || !tree_) return;
+    // Recover automatically if edits/undo brought the document back under MAX_PARSE_BYTES
+    if (syntaxDisabledForLargeDoc_) {
+        syntaxDisabledForLargeDoc_ = false;
+        hasDirtyTree_ = true;
+        return;
+    }
+    if (!tree_) {
+        hasDirtyTree_ = true;
+        return;
+    }
 
     TSInputEdit edit;
     edit.start_byte = static_cast<uint32_t>(startByte);
@@ -213,7 +224,7 @@ void SyntaxEngine::reparseEditedTree() {
         syntaxDisabledForLargeDoc_ = true;
         return;
     }
-    if (syntaxDisabledForLargeDoc_) return;
+    syntaxDisabledForLargeDoc_ = false;
 
     if (!tree_) {
         parseFull();
@@ -230,10 +241,9 @@ void SyntaxEngine::reparseEditedTree() {
         ts_tree_delete(tree_);
         tree_ = new_tree;
     } else {
-        // Parse timed out; release stale tree to avoid corrupt incremental edits
+        // Parse timed out; release stale tree so viewport fallback takes over cleanly
         ts_tree_delete(tree_);
         tree_ = nullptr;
-        syntaxDisabledForLargeDoc_ = true;
         ts_parser_reset(parser_);
     }
 }
@@ -257,11 +267,16 @@ void SyntaxEngine::applyEditAndParse(
 
 std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLine) {
     std::vector<SyntaxToken> tokens;
-    if (syntaxDisabledForLargeDoc_ || !pieceTable_ || !query_) return tokens;
+    if (!pieceTable_) return tokens;
+    if (syntaxDisabledForLargeDoc_ || !query_) {
+        return tokenizeViewportFallback(startLine, endLine);
+    }
     if (hasDirtyTree_) {
         reparseEditedTree();
     }
-    if (!tree_) return tokens;
+    if (!tree_) {
+        return tokenizeViewportFallback(startLine, endLine);
+    }
 
     uint32_t minRow = static_cast<uint32_t>(std::max(0, startLine - 1));
     uint32_t maxRow = static_cast<uint32_t>(std::max(0, endLine - 1));
@@ -405,6 +420,121 @@ std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLin
         }
     }
 
+    return tokens;
+}
+
+std::vector<SyntaxToken> SyntaxEngine::tokenizeViewportFallback(int startLine, int endLine) {
+    std::vector<SyntaxToken> tokens;
+    if (!pieceTable_) return tokens;
+
+    static const std::unordered_set<std::string> kKeywords = {
+        "import", "export", "from", "class", "function", "const", "let", "var",
+        "if", "else", "for", "while", "do", "switch", "case", "return", "break",
+        "continue", "yield", "await", "async", "try", "catch", "finally", "throw",
+        "new", "delete", "typeof", "instanceof", "in", "of", "extends", "static",
+        "get", "set", "default", "void", "with", "debugger", "this", "super",
+        "true", "false", "null", "undefined"
+    };
+
+    uint32_t minRow = static_cast<uint32_t>(std::max(0, startLine - 1));
+    uint32_t maxRow = static_cast<uint32_t>(std::max(0, endLine - 1));
+    size_t lc = pieceTable_->lineCount();
+    if (lc == 0 || minRow >= lc) return tokens;
+    maxRow = std::min<uint32_t>(maxRow, static_cast<uint32_t>(lc - 1));
+
+    for (uint32_t r = minRow; r <= maxRow; ++r) {
+        auto [bStart, bEnd] = pieceTable_->getLineByteBounds(r);
+        if (bEnd <= bStart || (bEnd - bStart) > MAX_TOKENIZE_LINE_BYTES) continue;
+
+        std::string line = pieceTable_->getLine(r);
+        const size_t n = line.size();
+        const double lineNum = static_cast<double>(r + 1);
+
+        // Build UTF-8 byte -> UTF-16 column map only if non-ASCII
+        bool ascii = true;
+        for (unsigned char c : line) {
+            if (c >= 0x80) { ascii = false; break; }
+        }
+        std::vector<uint32_t> u16map;
+        if (!ascii) {
+            u16map.assign(n + 1, 0);
+            uint32_t col = 0;
+            size_t idx = 0;
+            while (idx < n) {
+                unsigned char c = static_cast<unsigned char>(line[idx]);
+                size_t step = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+                uint32_t units = (step == 4) ? 2 : 1;
+                for (size_t k = 0; k < step && idx + k <= n; ++k) u16map[idx + k] = col;
+                idx += step;
+                col += units;
+                if (idx > n) idx = n;
+            }
+            u16map[n] = col;
+        }
+        auto toCol = [&](size_t byteOff) -> double {
+            return ascii ? static_cast<double>(byteOff) : static_cast<double>(u16map[std::min(byteOff, n)]);
+        };
+
+        size_t i = 0;
+        while (i < n) {
+            char c = line[i];
+
+            // Line comment //
+            if (c == '/' && i + 1 < n && line[i + 1] == '/') {
+                tokens.emplace_back(lineNum, toCol(i), toCol(n), "comment");
+                break;
+            }
+            // Block comment /* ... */ on same line
+            if (c == '/' && i + 1 < n && line[i + 1] == '*') {
+                size_t start = i;
+                i += 2;
+                while (i + 1 < n && !(line[i] == '*' && line[i + 1] == '/')) i++;
+                i = (i + 1 < n) ? (i + 2) : n;
+                tokens.emplace_back(lineNum, toCol(start), toCol(i), "comment");
+                continue;
+            }
+            // Strings: '...', "...", `...`
+            if (c == '\'' || c == '"' || c == '`') {
+                char quote = c;
+                size_t start = i++;
+                while (i < n) {
+                    if (line[i] == '\\' && i + 1 < n) { i += 2; continue; }
+                    if (line[i] == quote) { i++; break; }
+                    i++;
+                }
+                tokens.emplace_back(lineNum, toCol(start), toCol(i), "string");
+                continue;
+            }
+            // Numbers
+            if (std::isdigit(static_cast<unsigned char>(c))) {
+                size_t start = i++;
+                while (i < n && (std::isalnum(static_cast<unsigned char>(line[i])) || line[i] == '.' || line[i] == '_')) i++;
+                tokens.emplace_back(lineNum, toCol(start), toCol(i), "number");
+                continue;
+            }
+            // Identifiers / Keywords / Function calls
+            if (std::isalpha(static_cast<unsigned char>(c)) || c == '_' || c == '$') {
+                size_t start = i++;
+                while (i < n && (std::isalnum(static_cast<unsigned char>(line[i])) || line[i] == '_' || line[i] == '$')) i++;
+                std::string word = line.substr(start, i - start);
+                if (kKeywords.count(word)) {
+                    tokens.emplace_back(lineNum, toCol(start), toCol(i), "keyword");
+                } else {
+                    size_t j = i;
+                    while (j < n && line[j] == ' ') j++;
+                    if (j < n && line[j] == '(') {
+                        tokens.emplace_back(lineNum, toCol(start), toCol(i), "function");
+                    } else if (start > 0 && line[start - 1] == '.') {
+                        tokens.emplace_back(lineNum, toCol(start), toCol(i), "property");
+                    } else {
+                        tokens.emplace_back(lineNum, toCol(start), toCol(i), "variable");
+                    }
+                }
+                continue;
+            }
+            i++;
+        }
+    }
     return tokens;
 }
 

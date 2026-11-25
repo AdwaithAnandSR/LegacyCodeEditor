@@ -118,7 +118,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
       }
 
       let prevStr = lastTextRef.current;
-      
+
       // If the OS ignored our clearInput() asynchronously, it will still use the old sentinel
       const textSentinel = getSentinelType(text);
       const prevSentinel = getSentinelType(prevStr);
@@ -126,9 +126,22 @@ export function useEditorInput(stateManager: EditorStateManager) {
         prevStr = nativeTextRef.current;
       }
 
+      const prevSentinelLen = getSentinelLength(prevStr);
+
       // Pure deletion: new text is a prefix of the previous text
       if (prevStr.startsWith(text) && text.length < prevStr.length) {
-        const deletedCount = prevStr.length - text.length;
+        // Guard against stale multi-KB nativeTextRef after a large OS keyboard paste
+        if (prevStr.length > 180) {
+          stateManager.backspace(1);
+          clearInput();
+          return;
+        }
+        // Never count invisible sentinel chars as multiple document deletions:
+        // Android IMEs can chunk-delete 20-100 zero-width chars on a single backspace.
+        const nonSentinelDeleted = Math.max(0, prevStr.length - Math.max(text.length, prevSentinelLen));
+        const sentinelDeleted = text.length < prevSentinelLen ? 1 : 0;
+        const deletedCount = Math.max(1, nonSentinelDeleted + sentinelDeleted);
+
         stateManager.backspace(deletedCount);
         lastTextRef.current = text;
         nativeTextRef.current = text;
@@ -139,7 +152,6 @@ export function useEditorInput(stateManager: EditorStateManager) {
         return;
       }
 
-      const prevSentinelLen = getSentinelLength(prevStr);
       const minLen = Math.min(prevStr.length, text.length);
 
       // Fast-path skip over intact sentinel prefix when both strings share the same sentinel
@@ -164,12 +176,14 @@ export function useEditorInput(stateManager: EditorStateManager) {
 
       if (commonLen < prevSentinelLen) {
         const textSentLen = getSentinelLength(text);
+        const nonSentinelTail = prevStr.length > 180 ? 0 : Math.max(0, prevStr.length - prevSentinelLen);
         if (textSentLen > 0) {
-          backspaceCount = Math.max(0, prevStr.length - commonLen);
+          // Never count invisible sentinel characters toward backspaceCount
+          backspaceCount = nonSentinelTail + (textSentLen < prevSentinelLen ? 1 : 0);
           diffStr = stripSentinelArtifacts(text.substring(textSentLen));
         } else {
           // Cursor jumped before sentinel (e.g. index 0); strip sentinel suffix cleanly
-          backspaceCount = Math.max(0, prevStr.length - prevSentinelLen);
+          backspaceCount = nonSentinelTail;
           diffStr = stripSentinelArtifacts(text);
         }
         forceReset = true;

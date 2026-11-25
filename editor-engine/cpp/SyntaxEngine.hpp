@@ -15,7 +15,7 @@ class SyntaxEngine {
 public:
     static constexpr size_t MAX_PARSE_BYTES = 2 * 1024 * 1024;       // 2 MB
     static constexpr size_t MAX_TOKENIZE_LINE_BYTES = 16 * 1024;     // 16 KB per line
-    static constexpr uint64_t PARSE_TIMEOUT_MICROS = 16000;          // 16 ms budget
+    static constexpr uint64_t PARSE_TIMEOUT_MICROS = 250000;         // 250 ms budget for large/initial parses
 
     explicit SyntaxEngine(const PieceTable* pieceTable);
     ~SyntaxEngine();
@@ -65,6 +65,7 @@ private:
     std::vector<int> capturePriorities_;
     std::vector<std::string> internalErrors_;
 
+    std::vector<SyntaxToken> tokenizeViewportFallback(int startLine, int endLine);
     static const char* readCallback(void* payload, uint32_t byte_index, TSPoint position, uint32_t* bytes_read);
 };
 

@@ -1917,10 +1917,6 @@ public:
             }
         }
 
-        if (syntaxEngine_) {
-            syntaxEngine_->reparseEditedTree();
-        }
-
         documentVersion_ = step.edits.front().versionBefore;
         modified_ = (documentVersion_ != savedDocumentVersion_);
 
@@ -1947,10 +1943,6 @@ public:
             if (syntaxEngine_) {
                 syntaxEngine_->applyEditOnly(startOff, startOff + oldLen, newEndOff, startPt, oldEndPt, newEndPt);
             }
-        }
-
-        if (syntaxEngine_) {
-            syntaxEngine_->reparseEditedTree();
         }
 
         documentVersion_ = step.edits.back().versionAfter;
