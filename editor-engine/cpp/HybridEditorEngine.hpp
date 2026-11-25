@@ -242,6 +242,7 @@ private:
 
     void invalidateCachedNode() const {
         cachedNode_ = 0;
+        cachedNodeStart_ = 0;
         lineOffsetsMirrorDirty_ = true;
     }
 
@@ -620,9 +621,9 @@ private:
     };
 
     // O(log P) lookup of node containing byte offset
-    NodeHit nodeAtByteOffset(size_t offset) const {
+    NodeHit nodeAtByteOffset(size_t offset, bool updateCache = true) const {
         if (root_ == 0) return {0, 0, 0};
-        if (cachedNode_ != 0) {
+        if (updateCache && cachedNode_ != 0) {
             const Piece& cp = nodes_[cachedNode_].piece;
             if (offset >= cachedNodeStart_ && offset < cachedNodeStart_ + cp.length) {
                 return {cachedNode_, cachedNodeStart_, offset - cachedNodeStart_};
@@ -637,8 +638,10 @@ private:
             } else if (rem < nodes_[x].sizeLeft + nodes_[x].piece.length) {
                 size_t start = nodeStart + nodes_[x].sizeLeft;
                 size_t inNode = rem - nodes_[x].sizeLeft;
-                cachedNode_ = x;
-                cachedNodeStart_ = start;
+                if (updateCache) {
+                    cachedNode_ = x;
+                    cachedNodeStart_ = start;
+                }
                 return {x, start, inNode};
             } else {
                 rem -= (nodes_[x].sizeLeft + nodes_[x].piece.length);
@@ -743,9 +746,23 @@ public:
     void loadContent(const std::string& content) {
         original_ = TextBuffer(content);
         add_.clear();
+        if (add_.buffer.capacity() > 262144) {
+            add_.buffer.shrink_to_fit();
+            add_.lineStarts.shrink_to_fit();
+        }
+        if (content.empty()) {
+            if (original_.buffer.capacity() > 65536) original_.buffer.shrink_to_fit();
+            if (original_.lineStarts.capacity() > 4096) original_.lineStarts.shrink_to_fit();
+        }
         nodes_.clear();
+        if (content.empty() && nodes_.capacity() > 1024) {
+            nodes_.shrink_to_fit();
+        }
         if (nodes_.size() == nodes_.capacity()) { nodes_.reserve(std::max<size_t>(256, nodes_.capacity() * 2)); } nodes_.emplace_back(); // Sentinel index 0
         freeList_.clear();
+        if (content.empty() && freeList_.capacity() > 1024) {
+            freeList_.shrink_to_fit();
+        }
         root_ = 0;
         totalLength_ = content.size();
         totalUtf16Length_ = 0;
@@ -888,7 +905,7 @@ public:
             return;
         }
 
-        NodeHit hit = nodeAtByteOffset(offset);
+        NodeHit hit = nodeAtByteOffset(offset, false);
         if (hit.remainder == 0) {
             uint32_t prev = prevNode(hit.node);
             if (prev != 0 && nodes_[prev].piece.buffer == BufferType::ADD &&
@@ -925,7 +942,7 @@ public:
 
         size_t remaining = count;
         while (remaining > 0 && root_ != 0) {
-            NodeHit hit = nodeAtByteOffset(offset);
+            NodeHit hit = nodeAtByteOffset(offset, false);
             if (hit.node == 0) break;
 
             Piece orig = nodes_[hit.node].piece;
@@ -1129,6 +1146,180 @@ public:
         return result;
     }
 
+    std::vector<std::pair<size_t, size_t>> getLineByteBoundsRange(size_t startLineIdx, size_t endLineIdx) const {
+        std::vector<std::pair<size_t, size_t>> out;
+        size_t lc = lineCount();
+        if (startLineIdx >= lc || startLineIdx > endLineIdx) return out;
+        endLineIdx = std::min(endLineIdx, lc - 1);
+        size_t count = endLineIdx - startLineIdx + 1;
+        out.reserve(count);
+
+        size_t firstLineStart = computeLineStartByteOffset(startLineIdx);
+        if (root_ == 0 || firstLineStart >= totalLength_) {
+            out.emplace_back(totalLength_, totalLength_);
+            return out;
+        }
+
+        NodeHit hit = nodeAtByteOffset(firstLineStart);
+        uint32_t curNode = hit.node;
+        size_t inNodeOffset = hit.remainder;
+        size_t docByteOffset = firstLineStart;
+        size_t curLineStart = firstLineStart;
+        bool prevByteWasCR = false;
+
+        while (curNode != 0 && out.size() < count) {
+            const Piece& p = nodes_[curNode].piece;
+            const TextBuffer& tb = getBuf(p.buffer);
+            size_t pieceBufStart = tb.byteOffset(p.start);
+            size_t avail = p.length - inNodeOffset;
+            const char* seg = tb.buffer.data() + pieceBufStart + inNodeOffset;
+
+            if (p.lfCount == 0) {
+                if (avail > 0) {
+                    prevByteWasCR = (seg[avail - 1] == '\r');
+                }
+                docByteOffset += avail;
+            } else {
+                size_t pos = 0;
+                while (pos < avail && out.size() < count) {
+                    const void* nl = std::memchr(seg + pos, '\n', avail - pos);
+                    if (!nl) {
+                        prevByteWasCR = (seg[avail - 1] == '\r');
+                        break;
+                    }
+                    size_t relNl = static_cast<const char*>(nl) - seg;
+                    size_t nlDocOff = docByteOffset + relNl;
+                    size_t lineEnd = nlDocOff;
+                    if (relNl > 0) {
+                        if (seg[relNl - 1] == '\r' && lineEnd > curLineStart) lineEnd--;
+                    } else if (prevByteWasCR && lineEnd > curLineStart) {
+                        lineEnd--;
+                    }
+                    out.emplace_back(curLineStart, lineEnd);
+                    curLineStart = nlDocOff + 1;
+                    prevByteWasCR = false;
+                    pos = relNl + 1;
+                }
+                docByteOffset += avail;
+            }
+
+            inNodeOffset = 0;
+            if (out.size() < count) {
+                curNode = nextNode(curNode);
+            }
+        }
+
+        if (out.size() < count) {
+            out.emplace_back(curLineStart, totalLength_);
+        }
+        return out;
+    }
+
+    std::vector<double> getLineUtf16LengthsRange(size_t startLineIdx, size_t endLineIdx) const {
+        auto bounds = getLineByteBoundsRange(startLineIdx, endLineIdx);
+        std::vector<double> lengths;
+        lengths.reserve(bounds.size());
+        if (bounds.empty()) return lengths;
+
+        size_t rangeEnd = bounds.back().second;
+        size_t firstStart = bounds.front().first;
+        NodeHit hit = (root_ != 0 && firstStart < rangeEnd) ? nodeAtByteOffset(firstStart) : NodeHit{0, totalLength_, 0};
+        uint32_t curNode = hit.node;
+        size_t nodeDocStart = hit.nodeStartOffset;
+
+        for (const auto& [bStart, bEnd] : bounds) {
+            if (bStart >= bEnd) {
+                lengths.push_back(0.0);
+                continue;
+            }
+            size_t units = 0;
+            size_t cur = bStart;
+            while (curNode != 0 && cur < bEnd) {
+                const Piece& p = nodes_[curNode].piece;
+                size_t nodeDocEnd = nodeDocStart + p.length;
+                if (nodeDocEnd <= cur) {
+                    curNode = nextNode(curNode);
+                    nodeDocStart = nodeDocEnd;
+                    continue;
+                }
+                size_t inNode = cur - nodeDocStart;
+                size_t take = std::min(p.length - inNode, bEnd - cur);
+                if (p.length == p.utf16Length) {
+                    units += take;
+                } else {
+                    const TextBuffer& tb = getBuf(p.buffer);
+                    uint32_t bufOff = tb.byteOffset(p.start) + static_cast<uint32_t>(inNode);
+                    units += utf8_util::utf16LengthSlice(tb.buffer.data() + bufOff, take);
+                }
+                cur += take;
+                if (cur == nodeDocEnd) {
+                    curNode = nextNode(curNode);
+                    nodeDocStart = nodeDocEnd;
+                }
+            }
+            lengths.push_back(static_cast<double>(units));
+        }
+        return lengths;
+    }
+
+    std::vector<std::string> getLinesRange(size_t startLineIdx, size_t endLineIdx) const {
+        auto bounds = getLineByteBoundsRange(startLineIdx, endLineIdx);
+        std::vector<std::string> lines;
+        lines.reserve(bounds.size());
+        if (bounds.empty()) return lines;
+
+        size_t rangeEnd = bounds.back().second;
+        size_t firstStart = bounds.front().first;
+        NodeHit hit = (root_ != 0 && firstStart < rangeEnd) ? nodeAtByteOffset(firstStart) : NodeHit{0, totalLength_, 0};
+        uint32_t curNode = hit.node;
+        size_t nodeDocStart = hit.nodeStartOffset;
+
+        for (const auto& [bStart, bEnd] : bounds) {
+            if (bStart >= bEnd) {
+                lines.emplace_back();
+                continue;
+            }
+            std::string line;
+            line.reserve(bEnd - bStart);
+            size_t cur = bStart;
+            while (curNode != 0 && cur < bEnd) {
+                const Piece& p = nodes_[curNode].piece;
+                size_t nodeDocEnd = nodeDocStart + p.length;
+                if (nodeDocEnd <= cur) {
+                    curNode = nextNode(curNode);
+                    nodeDocStart = nodeDocEnd;
+                    continue;
+                }
+                size_t inNode = cur - nodeDocStart;
+                size_t take = std::min(p.length - inNode, bEnd - cur);
+                const TextBuffer& tb = getBuf(p.buffer);
+                uint32_t bufOff = tb.byteOffset(p.start) + static_cast<uint32_t>(inNode);
+                line.append(tb.buffer, bufOff, take);
+                cur += take;
+                if (cur == nodeDocEnd) {
+                    curNode = nextNode(curNode);
+                    nodeDocStart = nodeDocEnd;
+                }
+            }
+            lines.push_back(std::move(line));
+        }
+        return lines;
+    }
+
+    size_t activeNodeCount() const {
+        size_t used = nodes_.size() > 1 ? (nodes_.size() - 1) : 0;
+        return used > freeList_.size() ? (used - freeList_.size()) : 0;
+    }
+
+    void compactIfNeeded() {
+        const size_t pieceThreshold = (totalLength_ <= 8 * 1024 * 1024) ? 4096 : 16384;
+        const bool addBloated = add_.buffer.size() > 4 * 1024 * 1024 && add_.buffer.size() > totalLength_ * 2;
+        if (activeNodeCount() > pieceThreshold || addBloated) {
+            std::string flat = getText();
+            loadContent(flat);
+        }
+    }
+
     size_t externalMemoryBytes() const {
         return original_.buffer.capacity() +
                add_.buffer.capacity() +
@@ -1157,6 +1348,7 @@ private:
     std::deque<UndoStep> redoStack_;
     size_t groupDepth_ = 0;
     size_t undoBytes_ = 0;
+    size_t redoBytes_ = 0;
     static constexpr size_t MAX_STACK_SIZE = 1000;
     static constexpr size_t MAX_UNDO_BYTES = 32 * 1024 * 1024; // 32 MB cap
 
@@ -1176,12 +1368,21 @@ private:
         }
     }
 
+    void trimRedoStack() {
+        while ((redoStack_.size() > MAX_STACK_SIZE || (redoBytes_ > MAX_UNDO_BYTES && redoStack_.size() > 1))) {
+            size_t frontBytes = stepBytes(redoStack_.front());
+            redoBytes_ = (redoBytes_ >= frontBytes) ? (redoBytes_ - frontBytes) : 0;
+            redoStack_.pop_front();
+        }
+    }
+
 public:
     void clear() {
         undoStack_.clear();
         redoStack_.clear();
         groupDepth_ = 0;
         undoBytes_ = 0;
+        redoBytes_ = 0;
     }
 
     // True when `s` is exactly one UTF-8 encoded code point (1-4 bytes).
@@ -1194,6 +1395,7 @@ public:
 
     void recordEdit(size_t offset, const std::string& before, const std::string& after, uint64_t vBefore, uint64_t vAfter) {
         redoStack_.clear();
+        redoBytes_ = 0;
 
         // Typing run coalescing: merge consecutive single-character inserts into one undo step
         if (groupDepth_ == 0 && !undoStack_.empty() && undoStack_.back().edits.size() == 1) {
@@ -1228,17 +1430,21 @@ public:
         if (undoStack_.empty()) return nullptr;
         size_t b = stepBytes(undoStack_.back());
         undoBytes_ = (undoBytes_ >= b) ? (undoBytes_ - b) : 0;
+        redoBytes_ += b;
         redoStack_.push_back(std::move(undoStack_.back()));
         undoStack_.pop_back();
+        trimRedoStack();
         return &redoStack_.back();
     }
 
     const UndoStep* popRedo() {
         if (redoStack_.empty()) return nullptr;
         size_t b = stepBytes(redoStack_.back());
+        redoBytes_ = (redoBytes_ >= b) ? (redoBytes_ - b) : 0;
         undoBytes_ += b;
         undoStack_.push_back(std::move(redoStack_.back()));
         redoStack_.pop_back();
+        trimUndoStack();
         return &undoStack_.back();
     }
 
@@ -1424,6 +1630,14 @@ public:
         syntaxEngine_->parseFull();
     }
 
+    void dispose() override {
+        syntaxEngine_.reset();
+        undoManager_.clear();
+        pieceTable_.loadContent("");
+        internalErrors_.clear();
+        internalErrors_.shrink_to_fit();
+    }
+
     // ─── Properties (readonly) ──────────────────────────────────────────
 
     double getLineCount() override {
@@ -1511,6 +1725,7 @@ public:
         size_t newOffset = offset + normalized.size();
         TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOffset);
         if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPt, startPt, newPt);
+        pieceTable_.compactIfNeeded();
         return toPosition(newOffset);
     }
 
@@ -1535,6 +1750,7 @@ public:
         pieceTable_.remove(startOff, endOff - startOff);
 
         if (syntaxEngine_) syntaxEngine_->markDirtyEdit(startOff, endOff, startOff, startPt, oldEndPt, startPt);
+        pieceTable_.compactIfNeeded();
     }
 
     CursorPosition replaceText(const TextRange& range, const std::string& newText) override {
@@ -1565,6 +1781,7 @@ public:
         size_t newOffset = startOff + normalized.size();
         TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOffset);
         if (syntaxEngine_) syntaxEngine_->markDirtyEdit(startOff, endOff, newOffset, startPt, oldEndPt, newPt);
+        pieceTable_.compactIfNeeded();
         return toPosition(newOffset);
     }
 
@@ -1580,6 +1797,7 @@ public:
         });
 
         for (const auto& edit : sorted) {
+            const std::string normalized = normalizeNewlines(edit.text);
             size_t startOff = toOffset(edit.range.startLine, edit.range.startColumn);
             size_t endOff = toOffset(edit.range.endLine, edit.range.endColumn);
             TSPoint startPt = pieceTable_.byteOffsetToTSPoint(startOff);
@@ -1587,15 +1805,15 @@ public:
 
             if (endOff > startOff) {
                 std::string deleted = pieceTable_.getRange(startOff, endOff);
-                recordEdit(startOff, deleted, edit.text);
+                recordEdit(startOff, deleted, normalized);
                 pieceTable_.remove(startOff, endOff - startOff);
-            } else if (!edit.text.empty()) {
-                recordEdit(startOff, "", edit.text);
+            } else if (!normalized.empty()) {
+                recordEdit(startOff, "", normalized);
             }
-            if (!edit.text.empty()) {
-                pieceTable_.insert(startOff, edit.text);
+            if (!normalized.empty()) {
+                pieceTable_.insert(startOff, normalized);
             }
-            size_t newEndOff = startOff + edit.text.size();
+            size_t newEndOff = startOff + normalized.size();
             TSPoint newEndPt = pieceTable_.byteOffsetToTSPoint(newEndOff);
             if (syntaxEngine_) {
                 syntaxEngine_->applyEditOnly(startOff, endOff, newEndOff, startPt, oldEndPt, newEndPt);
@@ -1603,6 +1821,7 @@ public:
         }
 
         undoManager_.endGroup();
+        pieceTable_.compactIfNeeded();
     }
 
     // ─── Line Operations ────────────────────────────────────────────────
@@ -1623,6 +1842,16 @@ public:
         return static_cast<double>(pieceTable_.getLineUtf16Length(idx));
     }
 
+    std::vector<double> getLineLengths(double startLine, double endLine) override {
+        size_t lc = pieceTable_.lineCount();
+        if (lc == 0) return {};
+        size_t s = static_cast<size_t>(std::max(1.0, startLine));
+        size_t e = static_cast<size_t>(std::max(1.0, endLine));
+        e = std::min(e, lc);
+        if (s > e) return {};
+        return pieceTable_.getLineUtf16LengthsRange(s - 1, e - 1);
+    }
+
     LineInfo getLineInfo(double lineNumber) override {
         size_t idx = static_cast<size_t>(std::max(1.0, lineNumber)) - 1;
         std::string text = pieceTable_.getLine(idx);
@@ -1636,18 +1865,13 @@ public:
     }
 
     std::vector<std::string> getLines(double startLine, double endLine) override {
-        std::vector<std::string> result;
+        size_t lc = pieceTable_.lineCount();
+        if (lc == 0) return {};
         size_t s = static_cast<size_t>(std::max(1.0, startLine));
         size_t e = static_cast<size_t>(std::max(1.0, endLine));
-        size_t lc = pieceTable_.lineCount();
         e = std::min(e, lc);
-        if (s <= e) {
-            result.reserve(e - s + 1);
-            for (size_t i = s; i <= e; ++i) {
-                result.push_back(pieceTable_.getLine(i - 1));
-            }
-        }
-        return result;
+        if (s > e) return {};
+        return pieceTable_.getLinesRange(s - 1, e - 1);
     }
 
     void insertLine(double lineNumber, const std::string& text) override {
@@ -1669,6 +1893,7 @@ public:
         size_t newOffset = offset + toInsert.size();
         TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOffset);
         if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPt, startPt, newPt);
+        pieceTable_.compactIfNeeded();
     }
 
     void deleteLine(double lineNumber) override {
@@ -1698,6 +1923,7 @@ public:
             pieceTable_.remove(start, end - start);
 
             if (syntaxEngine_) syntaxEngine_->markDirtyEdit(start, end, start, startPt, oldEndPt, startPt);
+            pieceTable_.compactIfNeeded();
         }
     }
 
@@ -1784,14 +2010,20 @@ public:
 
     // ─── Search ─────────────────────────────────────────────────────────
 
-    std::vector<SearchResult> findText(
+    struct ByteMatch {
+        size_t start;
+        size_t end;
+    };
+
+    std::vector<ByteMatch> findMatchByteRanges(
         const std::string& query,
         bool caseSensitive,
         bool wholeWord,
-        bool isRegex
-    ) override {
-        std::vector<SearchResult> results;
-        if (query.empty()) return results;
+        bool isRegex,
+        size_t cap
+    ) const {
+        std::vector<ByteMatch> matches;
+        if (query.empty()) return matches;
 
         if (isRegex) {
             std::string content = pieceTable_.getText();
@@ -1804,10 +2036,11 @@ public:
                 auto end = std::sregex_iterator();
 
                 for (auto it = begin; it != end; ++it) {
-                    if (results.size() >= searchCap_) break;
+                    if (matches.size() >= cap) break;
 
                     size_t matchStart = static_cast<size_t>(it->position());
                     size_t matchLen = static_cast<size_t>(it->length());
+                    if (matchLen == 0) continue;
 
                     if (wholeWord) {
                         bool leftOk = (matchStart == 0) || !isWordChar(content[matchStart - 1]);
@@ -1816,80 +2049,88 @@ public:
                         if (!leftOk || !rightOk) continue;
                     }
 
-                    CursorPosition startPos = toPosition(matchStart);
-                    CursorPosition endPos = toPosition(matchStart + matchLen);
-
-                    results.push_back(SearchResult{
-                        TextRange{startPos.line, startPos.column, endPos.line, endPos.column},
-                        it->str()
-                    });
+                    matches.push_back({matchStart, matchStart + matchLen});
                 }
             } catch (...) {
             }
-        } else {
-            const size_t qLen = query.size();
-            const size_t cLen = pieceTable_.length();
-            if (qLen <= cLen) {
-                auto charEq = [caseSensitive](char a, char b) -> bool {
-                    if (caseSensitive) return a == b;
-                    return std::tolower(static_cast<unsigned char>(a)) ==
-                           std::tolower(static_cast<unsigned char>(b));
-                };
-
-                constexpr size_t BASE_CHUNK = 65536;
-                const size_t stepChunk = std::max(BASE_CHUNK, qLen * 2);
-                size_t docPos = 0;
-
-                while (docPos + qLen <= cLen && results.size() < searchCap_) {
-                    const size_t winStart = (docPos > 0) ? (docPos - 1) : 0;
-                    const size_t chunkEnd = std::min(cLen, docPos + stepChunk);
-                    const size_t winEnd = std::min(cLen, chunkEnd + qLen + 1);
-                    std::string buf = pieceTable_.getRange(winStart, winEnd);
-
-                    size_t rel = docPos - winStart;
-                    while (winStart + rel < chunkEnd && rel + qLen <= buf.size()) {
-                        if (results.size() >= searchCap_) break;
-
-                        bool matched = true;
-                        for (size_t k = 0; k < qLen; ++k) {
-                            if (!charEq(buf[rel + k], query[k])) {
-                                matched = false;
-                                break;
-                            }
-                        }
-
-                        if (!matched) {
-                            rel++;
-                            continue;
-                        }
-
-                        const size_t absPos = winStart + rel;
-                        if (wholeWord) {
-                            bool leftOk = (absPos == 0) || !isWordChar(buf[rel - 1]);
-                            bool rightOk = (absPos + qLen >= cLen) ||
-                                           (rel + qLen < buf.size() && !isWordChar(buf[rel + qLen]));
-                            if (!leftOk || !rightOk) {
-                                rel++;
-                                continue;
-                            }
-                        }
-
-                        CursorPosition startPos = toPosition(absPos);
-                        CursorPosition endPos = toPosition(absPos + qLen);
-
-                        results.push_back(SearchResult{
-                            TextRange{startPos.line, startPos.column, endPos.line, endPos.column},
-                            buf.substr(rel, qLen)
-                        });
-
-                        rel += qLen;
-                    }
-
-                    docPos = std::max(chunkEnd, winStart + rel);
-                }
-            }
+            return matches;
         }
 
+        const size_t qLen = query.size();
+        const size_t cLen = pieceTable_.length();
+        if (qLen > cLen) return matches;
+
+        auto charEq = [caseSensitive](char a, char b) -> bool {
+            if (caseSensitive) return a == b;
+            return std::tolower(static_cast<unsigned char>(a)) ==
+                   std::tolower(static_cast<unsigned char>(b));
+        };
+
+        constexpr size_t BASE_CHUNK = 65536;
+        const size_t stepChunk = std::max(BASE_CHUNK, qLen * 2);
+        size_t docPos = 0;
+
+        while (docPos + qLen <= cLen && matches.size() < cap) {
+            const size_t winStart = (docPos > 0) ? (docPos - 1) : 0;
+            const size_t chunkEnd = std::min(cLen, docPos + stepChunk);
+            const size_t winEnd = std::min(cLen, chunkEnd + qLen + 1);
+            std::string buf = pieceTable_.getRange(winStart, winEnd);
+
+            size_t rel = docPos - winStart;
+            while (winStart + rel < chunkEnd && rel + qLen <= buf.size()) {
+                if (matches.size() >= cap) break;
+
+                bool matched = true;
+                for (size_t k = 0; k < qLen; ++k) {
+                    if (!charEq(buf[rel + k], query[k])) {
+                        matched = false;
+                        break;
+                    }
+                }
+
+                if (!matched) {
+                    rel++;
+                    continue;
+                }
+
+                const size_t absPos = winStart + rel;
+                if (wholeWord) {
+                    bool leftOk = (absPos == 0) || !isWordChar(buf[rel - 1]);
+                    bool rightOk = (absPos + qLen >= cLen) ||
+                                   (rel + qLen < buf.size() && !isWordChar(buf[rel + qLen]));
+                    if (!leftOk || !rightOk) {
+                        rel++;
+                        continue;
+                    }
+                }
+
+                matches.push_back({absPos, absPos + qLen});
+                rel += qLen;
+            }
+
+            docPos = std::max(chunkEnd, winStart + rel);
+        }
+
+        return matches;
+    }
+
+    std::vector<SearchResult> findText(
+        const std::string& query,
+        bool caseSensitive,
+        bool wholeWord,
+        bool isRegex
+    ) override {
+        auto byteMatches = findMatchByteRanges(query, caseSensitive, wholeWord, isRegex, searchCap_);
+        std::vector<SearchResult> results;
+        results.reserve(byteMatches.size());
+        for (const auto& m : byteMatches) {
+            CursorPosition startPos = toPosition(m.start);
+            CursorPosition endPos = toPosition(m.end);
+            results.push_back(SearchResult{
+                TextRange{startPos.line, startPos.column, endPos.line, endPos.column},
+                pieceTable_.getRange(m.start, m.end)
+            });
+        }
         return results;
     }
 
@@ -1900,24 +2141,11 @@ public:
         bool wholeWord,
         bool isRegex
     ) override {
-        searchCap_ = std::numeric_limits<size_t>::max();
-        auto results = findText(query, caseSensitive, wholeWord, isRegex);
-        searchCap_ = 10000;
-        if (results.empty()) return 0;
+        const std::string normalized = normalizeNewlines(replacement);
+        auto offsets = findMatchByteRanges(query, caseSensitive, wholeWord, isRegex, std::numeric_limits<size_t>::max());
+        if (offsets.empty()) return 0;
 
         undoManager_.beginGroup();
-
-        struct ByteRange {
-            size_t start;
-            size_t end;
-        };
-        std::vector<ByteRange> offsets;
-        offsets.reserve(results.size());
-        for (const auto& r : results) {
-            size_t s = toOffset(r.range.startLine, r.range.startColumn);
-            size_t e = toOffset(r.range.endLine, r.range.endColumn);
-            offsets.push_back({s, e});
-        }
 
         double count = 0;
         for (auto it = offsets.rbegin(); it != offsets.rend(); ++it) {
@@ -1925,15 +2153,15 @@ public:
             TSPoint oldEndPt = (it->end > it->start) ? pieceTable_.byteOffsetToTSPoint(it->end) : startPt;
             if (it->end > it->start) {
                 std::string deleted = pieceTable_.getRange(it->start, it->end);
-                recordEdit(it->start, deleted, replacement);
+                recordEdit(it->start, deleted, normalized);
                 pieceTable_.remove(it->start, it->end - it->start);
-            } else if (!replacement.empty()) {
-                recordEdit(it->start, "", replacement);
+            } else if (!normalized.empty()) {
+                recordEdit(it->start, "", normalized);
             }
-            if (!replacement.empty()) {
-                pieceTable_.insert(it->start, replacement);
+            if (!normalized.empty()) {
+                pieceTable_.insert(it->start, normalized);
             }
-            size_t newEndOff = it->start + replacement.size();
+            size_t newEndOff = it->start + normalized.size();
             TSPoint newEndPt = pieceTable_.byteOffsetToTSPoint(newEndOff);
             if (syntaxEngine_) {
                 syntaxEngine_->applyEditOnly(it->start, it->end, newEndOff, startPt, oldEndPt, newEndPt);
@@ -1942,6 +2170,7 @@ public:
         }
 
         undoManager_.endGroup();
+        pieceTable_.compactIfNeeded();
         // Tree-sitter will reparse lazily on next getSyntaxTokens()
 
         return count;
@@ -1975,7 +2204,9 @@ public:
         modified_ = (documentVersion_ != savedDocumentVersion_);
 
         const auto& lastApplied = step.edits.front();
-        return toPosition(lastApplied.byteOffset + lastApplied.textBefore.size());
+        CursorPosition pos = toPosition(lastApplied.byteOffset + lastApplied.textBefore.size());
+        pieceTable_.compactIfNeeded();
+        return pos;
     }
 
     std::optional<CursorPosition> redo() override {
@@ -2003,7 +2234,9 @@ public:
         modified_ = (documentVersion_ != savedDocumentVersion_);
 
         const auto& lastApplied = step.edits.back();
-        return toPosition(lastApplied.byteOffset + lastApplied.textAfter.size());
+        CursorPosition pos = toPosition(lastApplied.byteOffset + lastApplied.textAfter.size());
+        pieceTable_.compactIfNeeded();
+        return pos;
     }
 
     UndoRedoState getUndoRedoState() override {
@@ -2036,6 +2269,7 @@ public:
         size_t newOffset = offset + indent.size();
         TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOffset);
         if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPt, startPt, newPt);
+        pieceTable_.compactIfNeeded();
     }
 
     void outdentLine(double lineNumber) override {
@@ -2062,6 +2296,7 @@ public:
             recordEdit(offset, deleted, "");
             pieceTable_.remove(offset, toRemove);
             if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, endOff, offset, startPt, oldEndPt, startPt);
+            pieceTable_.compactIfNeeded();
         }
     }
 
@@ -2072,13 +2307,12 @@ public:
         if (s > e) return;
         std::string indent = insertSpaces_ ? std::string(static_cast<size_t>(tabSize_), ' ') : "\t";
 
-        std::vector<size_t> offsets;
-        offsets.reserve(e - s + 1);
-        for (size_t i = s; i <= e; ++i) offsets.push_back(pieceTable_.getLineStartOffset(i - 1));
+        auto lineBounds = pieceTable_.getLineByteBoundsRange(s - 1, e - 1);
+        if (lineBounds.empty()) return;
 
         undoManager_.beginGroup();
-        for (auto it = offsets.rbegin(); it != offsets.rend(); ++it) {
-            size_t off = *it;
+        for (auto it = lineBounds.rbegin(); it != lineBounds.rend(); ++it) {
+            size_t off = it->first;
             TSPoint startPt = pieceTable_.byteOffsetToTSPoint(off);
             recordEdit(off, "", indent);
             pieceTable_.insert(off, indent);
@@ -2089,6 +2323,7 @@ public:
             }
         }
         undoManager_.endGroup();
+        pieceTable_.compactIfNeeded();
         // Tree-sitter will reparse lazily on next getSyntaxTokens()
     }
 
@@ -2098,12 +2333,13 @@ public:
         e = std::min(e, pieceTable_.lineCount());
         if (s > e) return;
 
-        struct Cut { size_t off; size_t len; };
+        struct Cut { size_t off; size_t len; std::string deleted; };
         std::vector<Cut> cuts;
         const size_t maxProbe = static_cast<size_t>(tabSize_);
-        for (size_t i = s; i <= e; ++i) {
-            auto [offset, lineEnd] = pieceTable_.getLineByteBounds(i - 1);
+        auto lineBounds = pieceTable_.getLineByteBoundsRange(s - 1, e - 1);
+        for (const auto& [offset, lineEnd] : lineBounds) {
             size_t probeEnd = std::min(lineEnd, offset + maxProbe);
+            if (probeEnd <= offset) continue;
             std::string prefix = pieceTable_.getRange(offset, probeEnd);
             size_t toRemove = 0;
             if (!prefix.empty() && prefix[0] == '\t') {
@@ -2113,7 +2349,7 @@ public:
                     toRemove++;
                 }
             }
-            if (toRemove > 0) cuts.push_back({offset, toRemove});
+            if (toRemove > 0) cuts.push_back({offset, toRemove, prefix.substr(0, toRemove)});
         }
         if (cuts.empty()) return;
 
@@ -2121,14 +2357,14 @@ public:
         for (auto it = cuts.rbegin(); it != cuts.rend(); ++it) {
             TSPoint startPt = pieceTable_.byteOffsetToTSPoint(it->off);
             TSPoint oldEndPt = pieceTable_.byteOffsetToTSPoint(it->off + it->len);
-            std::string deleted = pieceTable_.getRange(it->off, it->off + it->len);
-            recordEdit(it->off, deleted, "");
+            recordEdit(it->off, it->deleted, "");
             pieceTable_.remove(it->off, it->len);
             if (syntaxEngine_) {
                 syntaxEngine_->applyEditOnly(it->off, it->off + it->len, it->off, startPt, oldEndPt, startPt);
             }
         }
         undoManager_.endGroup();
+        pieceTable_.compactIfNeeded();
         // Tree-sitter will reparse lazily on next getSyntaxTokens()
     }
 
@@ -2213,6 +2449,11 @@ public:
     std::vector<SyntaxToken> getSyntaxTokens(double startLine, double endLine) override {
         if (!syntaxEngine_) return {};
         return syntaxEngine_->getSyntaxTokens(static_cast<int>(startLine), static_cast<int>(endLine));
+    }
+
+    double getSyntaxStatus() override {
+        if (!syntaxEngine_) return 0.0;
+        return static_cast<double>(syntaxEngine_->getSyntaxStatus());
     }
 
     std::string getContentHash() override {

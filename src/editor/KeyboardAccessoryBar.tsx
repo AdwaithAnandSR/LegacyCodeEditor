@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   StyleSheet,
   View,
@@ -257,6 +257,13 @@ export function KeyboardAccessoryBar({
   const [isReady, setIsReady] = useState(false);
   const [isShiftActive, setIsShiftActive] = useState(false);
   const [isCtrlActive, setIsCtrlActive] = useState(false);
+  const isShiftActiveRef = useRef(isShiftActive);
+  const isCtrlActiveRef = useRef(isCtrlActive);
+
+  useEffect(() => {
+    isShiftActiveRef.current = isShiftActive;
+    isCtrlActiveRef.current = isCtrlActive;
+  }, [isShiftActive, isCtrlActive]);
 
   useEffect(() => {
     // Defer heavy mounting of SwipeButtons and Reanimated worklets 
@@ -284,55 +291,51 @@ export function KeyboardAccessoryBar({
   // Each row displays up to 5 items:
   // buttonWidth = Math.floor((windowWidth - totalPadding - totalGaps) / 5)
   // Even if a row has fewer items, each item keeps this exact width.
-  const itemWidth = (() => {
+  const itemWidth = useMemo(() => {
     const totalPadding = HORIZONTAL_PADDING * 2;
     const totalGaps = ITEM_GAP * (VISIBLE_ITEMS_PER_ROW - 1);
     const availableWidth = Math.max(0, windowWidth - totalPadding - totalGaps);
     return Math.floor(availableWidth / VISIBLE_ITEMS_PER_ROW);
-  })();
+  }, [windowWidth]);
 
   // Initialize cycle index based on initialMode
-  const initialIndex = (() => {
-    if (initialMode === 'one') return 1;
-    if (initialMode === 'hidden') return 2;
-    return 0; // 'two'
-  })();
+  const initialIndex = initialMode === 'one' ? 1 : initialMode === 'hidden' ? 2 : 0;
 
   const [cycleIndex, setCycleIndex] = useState(initialIndex);
 
-  const mergedCatalog = (() => {
-    return customCatalog ? { ...ACCESSORY_CATALOG, ...customCatalog } : ACCESSORY_CATALOG;
-  })();
+  const mergedCatalog = useMemo(
+    () => (customCatalog ? { ...ACCESSORY_CATALOG, ...customCatalog } : ACCESSORY_CATALOG),
+    [customCatalog],
+  );
 
-  const resolvedRow1 = (() => {
-    return row1Items
-      .map((item) => (typeof item === 'string' ? mergedCatalog[item] : item))
-      .filter((item): item is AccessoryItemConfig => Boolean(item));
-  })();
+  const resolvedRow1 = useMemo(
+    () =>
+      row1Items
+        .map((item) => (typeof item === 'string' ? mergedCatalog[item] : item))
+        .filter((item): item is AccessoryItemConfig => Boolean(item)),
+    [row1Items, mergedCatalog],
+  );
 
-  const resolvedRow2 = (() => {
-    return row2Items
-      .map((item) => (typeof item === 'string' ? mergedCatalog[item] : item))
-      .filter((item): item is AccessoryItemConfig => Boolean(item));
-  })();
+  const resolvedRow2 = useMemo(
+    () =>
+      row2Items
+        .map((item) => (typeof item === 'string' ? mergedCatalog[item] : item))
+        .filter((item): item is AccessoryItemConfig => Boolean(item)),
+    [row2Items, mergedCatalog],
+  );
 
-  const insertText = (text: string) => {
-    stateManager.insertAtCursor(text);
-  };
-
-  const insertPair = (open: string, close: string) => {
-    stateManager.insertPair(open, close);
-  };
-
-  const actionContext: AccessoryButtonActionContext = {
-    stateManager,
-    insertText,
-    insertPair,
-    isShiftActive,
-    setIsShiftActive,
-    isCtrlActive,
-    setIsCtrlActive,
-  };
+  const getActionContext = useCallback(
+    (): AccessoryButtonActionContext => ({
+      stateManager,
+      insertText: (text: string) => stateManager.insertAtCursor(text),
+      insertPair: (open: string, close: string) => stateManager.insertPair(open, close),
+      isShiftActive: isShiftActiveRef.current,
+      setIsShiftActive,
+      isCtrlActive: isCtrlActiveRef.current,
+      setIsCtrlActive,
+    }),
+    [stateManager],
+  );
 
   const cycleVisibility = () => {
     const nextIndex = (cycleIndex + 1) % CYCLE_STEPS.length;
@@ -381,9 +384,16 @@ export function KeyboardAccessoryBar({
                 style={styles.rowScrollView}
                 contentContainerStyle={styles.rowScrollContent}
               >
-                {resolvedRow1.map((item) =>
-                  renderAccessoryItem(item, actionContext, itemWidth)
-                )}
+                {resolvedRow1.map((item) => (
+                  <AccessoryItemView
+                    key={item.id}
+                    item={item}
+                    itemWidth={itemWidth}
+                    getActionContext={getActionContext}
+                    isShiftActive={isShiftActive}
+                    isCtrlActive={isCtrlActive}
+                  />
+                ))}
               </ScrollView>
             </View>
 
@@ -397,9 +407,16 @@ export function KeyboardAccessoryBar({
                   style={styles.rowScrollView}
                   contentContainerStyle={styles.rowScrollContent}
                 >
-                  {resolvedRow2.map((item) =>
-                    renderAccessoryItem(item, actionContext, itemWidth)
-                  )}
+                  {resolvedRow2.map((item) => (
+                    <AccessoryItemView
+                      key={item.id}
+                      item={item}
+                      itemWidth={itemWidth}
+                      getActionContext={getActionContext}
+                      isShiftActive={isShiftActive}
+                      isCtrlActive={isCtrlActive}
+                    />
+                  ))}
                 </ScrollView>
               </View>
             )}
@@ -410,38 +427,105 @@ export function KeyboardAccessoryBar({
   );
 }
 
-function renderAccessoryItem(
-  item: AccessoryItemConfig,
-  ctx: AccessoryButtonActionContext,
-  itemWidth: number
-) {
+function AccessoryItemView({
+  item,
+  itemWidth,
+  getActionContext,
+  isShiftActive,
+  isCtrlActive,
+}: {
+  item: AccessoryItemConfig;
+  itemWidth: number;
+  getActionContext: () => AccessoryButtonActionContext;
+  isShiftActive: boolean;
+  isCtrlActive: boolean;
+}) {
   if (item.type === 'separator') {
-    return <View key={item.id} style={styles.separator} />;
+    return <View style={styles.separator} />;
   }
 
   if (item.type === 'swipe') {
     return (
-      <SwipeButton
-        key={item.id}
-        label={item.label}
-        width={itemWidth}
-        onTap={() => item.onTap(ctx)}
-        options={item.options.map((opt) => ({
-          label: opt.label,
-          onSelect: () => opt.onSelect(ctx),
-        }))}
+      <AccessorySwipeItem
+        item={item}
+        itemWidth={itemWidth}
+        getActionContext={getActionContext}
       />
     );
   }
 
-  const active = item.isActive ? item.isActive(ctx) : false;
+  const active =
+    item.id === 'shift'
+      ? isShiftActive
+      : item.id === 'ctrl'
+        ? isCtrlActive
+        : item.isActive
+          ? item.isActive(getActionContext())
+          : false;
+
   return (
-    <SimpleButton
-      key={item.id}
+    <AccessorySimpleItem
+      item={item}
+      itemWidth={itemWidth}
+      getActionContext={getActionContext}
+      isActive={active}
+    />
+  );
+}
+
+function AccessorySwipeItem({
+  item,
+  itemWidth,
+  getActionContext,
+}: {
+  item: SwipeButtonItemConfig;
+  itemWidth: number;
+  getActionContext: () => AccessoryButtonActionContext;
+}) {
+  const onTap = useCallback(() => {
+    item.onTap(getActionContext());
+  }, [item, getActionContext]);
+
+  const options = useMemo(
+    () =>
+      item.options.map((opt) => ({
+        label: opt.label,
+        onSelect: () => opt.onSelect(getActionContext()),
+      })),
+    [item, getActionContext],
+  );
+
+  return (
+    <SwipeButton
       label={item.label}
       width={itemWidth}
-      onPress={() => item.onPress(ctx)}
-      isActive={active}
+      onTap={onTap}
+      options={options}
+    />
+  );
+}
+
+function AccessorySimpleItem({
+  item,
+  itemWidth,
+  getActionContext,
+  isActive,
+}: {
+  item: SimpleButtonItemConfig;
+  itemWidth: number;
+  getActionContext: () => AccessoryButtonActionContext;
+  isActive: boolean;
+}) {
+  const onPress = useCallback(() => {
+    item.onPress(getActionContext());
+  }, [item, getActionContext]);
+
+  return (
+    <SimpleButton
+      label={item.label}
+      width={itemWidth}
+      onPress={onPress}
+      isActive={isActive}
     />
   );
 }

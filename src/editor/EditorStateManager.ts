@@ -17,7 +17,7 @@
 
 import { createEditorEngine, type EditorEngine, type TextRange } from "editor-engine";
 import type { SharedValue } from "react-native-reanimated";
-import { withTiming, cancelAnimation } from "react-native-reanimated";
+import { withTiming, cancelAnimation, runOnJS } from "react-native-reanimated";
 import { EDITOR_THEME } from "./theme";
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -467,6 +467,10 @@ export class EditorStateManager {
   setFloatingMenuSize(width: number, height: number) {
     if (this.floatingMenuSize.width === width && this.floatingMenuSize.height === height) return;
     this.floatingMenuSize = { width, height };
+    if (this.selection && this.floatingMenuVisible && !this.isDraggingSelection && !this.isScrolling) {
+      this._lastMenuSnapshot = ""; // Ensure bounds refresh immediately on next notifyUI
+      this.notifyUI();
+    }
   }
 
   getFloatingMenuBounds(): { x: number; y: number; width: number; height: number } | null {
@@ -600,14 +604,23 @@ export class EditorStateManager {
   keyboardHeight: number = 0;
   charWidth: number = 0;
 
-  // ── Invalidation callback (set by the Skia layer) ────────────────────────
+  // ── Invalidation & Lifecycle Callbacks ───────────────────────────────────
   private _invalidate: InvalidateCallback | null = null;
-
-  // ── Cursor activity listener (for UI-thread cursor overlay) ──────────────
   private _onCursorActivity: (() => void) | null = null;
+  private _onProgrammaticScrollEnd: (() => void) | null = null;
+  private _onResetScroll: (() => void) | null = null;
+  private _disposed = false;
 
   setOnCursorActivity(cb: (() => void) | null) {
     this._onCursorActivity = cb;
+  }
+
+  setOnProgrammaticScrollEnd(cb: (() => void) | null) {
+    this._onProgrammaticScrollEnd = cb;
+  }
+
+  setOnResetScroll(cb: (() => void) | null) {
+    this._onResetScroll = cb;
   }
 
   constructor() {
@@ -640,6 +653,7 @@ export class EditorStateManager {
   };
 
   notifyUI() {
+    if (this._disposed) return;
     const current = this.floatingMenuSnapshot;
     if (current !== this._lastMenuSnapshot) {
       this._lastMenuSnapshot = current;
@@ -680,37 +694,84 @@ export class EditorStateManager {
 
   /** Notify the canvas that it should repaint. */
   invalidate() {
+    if (this._disposed) return;
     this.updateMaxScrollShared();
     this._invalidate?.();
     this.notifyUI();
   }
 
   private _syntaxRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private _syntaxRefreshAttempts = 0;
 
   /**
-   * Trigger one lightweight repaint after background Tree-sitter finishes parsing
-   * so syntax colors update even if the user is idle.
+   * Check whether background Tree-sitter has finished or is still parsing,
+   * and trigger a single repaint once the new syntax tree is ready.
    */
-  private scheduleSyntaxRefresh(delayMs: number = 220) {
-    if (this._syntaxRefreshTimer) clearTimeout(this._syntaxRefreshTimer);
-    this._syntaxRefreshTimer = setTimeout(() => {
-      this._syntaxRefreshTimer = null;
+  syncSyntaxRefreshTimer() {
+    if (this._disposed) return;
+    const status = this.engine.getSyntaxStatus();
+    if (status === 2) {
+      this._syntaxRefreshAttempts = 0;
+      if (this._syntaxRefreshTimer) {
+        clearTimeout(this._syntaxRefreshTimer);
+        this._syntaxRefreshTimer = null;
+      }
       this.invalidate();
-    }, delayMs);
+      return;
+    }
+    if (status === 1) {
+      if (this._syntaxRefreshTimer || this._syntaxRefreshAttempts >= 25) return;
+      this._syntaxRefreshAttempts++;
+      this._syntaxRefreshTimer = setTimeout(() => {
+        this._syntaxRefreshTimer = null;
+        if (this._disposed) return;
+        const nextStatus = this.engine.getSyntaxStatus();
+        if (nextStatus === 2) {
+          this._syntaxRefreshAttempts = 0;
+          this.invalidate();
+        } else if (nextStatus === 1) {
+          this.syncSyntaxRefreshTimer();
+        } else {
+          this._syntaxRefreshAttempts = 0;
+        }
+      }, 150);
+    } else {
+      this._syntaxRefreshAttempts = 0;
+      if (this._syntaxRefreshTimer) {
+        clearTimeout(this._syntaxRefreshTimer);
+        this._syntaxRefreshTimer = null;
+      }
+    }
+  }
+
+  private maybeResetMaxLineWidth(multiLine = false) {
+    if (multiLine || this.cursorLine === this.maxRenderedLineNum) {
+      this.maxRenderedLineLength = 0;
+      this.maxRenderedLineNum = 0;
+    }
   }
 
   // ── Content ──────────────────────────────────────────────────────────────
 
   loadContent(text: string) {
+    if (this._disposed) return;
     this.engine.loadContent(text);
     this.invalidateLineCache();
     this.cursorLine = 1;
     this.cursorColumn = 0;
     this.selection = null;
     this.scrollOffset = { x: 0, y: 0 };
+    this._scrollTargetX = 0;
+    this._scrollTargetY = 0;
+    this._scrollTargetUntil = 0;
+    this._lastMaxScrollX = -1;
+    this._lastMaxScrollY = -1;
     this.maxRenderedLineLength = 0;
+    this.maxRenderedLineNum = 0;
+    this._syntaxRefreshAttempts = 0;
+    this._onResetScroll?.();
     this.invalidate();
-    if (text.length > 4096) this.scheduleSyntaxRefresh();
+    this.syncSyntaxRefreshTimer();
   }
 
   // ── Text Input ───────────────────────────────────────────────────────────
@@ -720,8 +781,11 @@ export class EditorStateManager {
    * Called by the TextInput bridge when the user types.
    */
   insertAtCursor(text: string) {
+    if (this._disposed) return;
     const normalized = this.normalizeNewlines(text);
     const normSel = this.getNormalizedSelection();
+    const multiLine = Boolean(normSel && normSel.startLine !== normSel.endLine) || text.includes("\n");
+    this.maybeResetMaxLineWidth(multiLine);
     if (normSel) {
       const newPos = this.engine.replaceText(normSel, normalized);
       this.invalidateLineCache();
@@ -735,6 +799,7 @@ export class EditorStateManager {
       this.invalidateLineCache();
       this.setCursorTrusted(newPos.line, newPos.column);
     }
+    this._syntaxRefreshAttempts = 0;
     this.scrollToCursor();
     this.invalidate();
   }
@@ -744,12 +809,15 @@ export class EditorStateManager {
    * in a single C++ replaceText call, single undo entry, and single render invalidation.
    */
   replaceBeforeCursor(backspaceCount: number, newText: string) {
+    if (this._disposed) return;
     const normalized = this.normalizeNewlines(newText);
     const normSel = this.getNormalizedSelection();
     if (normSel) {
+      this.maybeResetMaxLineWidth(normSel.startLine !== normSel.endLine || newText.includes("\n"));
       const newPos = this.engine.replaceText(normSel, normalized);
       this.invalidateLineCache();
       this.setCursorTrusted(newPos.line, newPos.column);
+      this._syntaxRefreshAttempts = 0;
       this.scrollToCursor();
       this.invalidate();
       return;
@@ -782,6 +850,7 @@ export class EditorStateManager {
       col = slice.startCol + snapToGraphemeBoundary(slice.text, col - slice.startCol);
     }
 
+    this.maybeResetMaxLineWidth(line !== this.cursorLine || newText.includes("\n"));
     const newPos = this.engine.replaceText(
       {
         startLine: line,
@@ -793,11 +862,13 @@ export class EditorStateManager {
     );
     this.invalidateLineCache();
     this.setCursorTrusted(newPos.line, newPos.column);
+    this._syntaxRefreshAttempts = 0;
     this.scrollToCursor();
     this.invalidate();
   }
 
   insertPair(openStr: string, closeStr: string) {
+    if (this._disposed) return;
     const normSel = this.getNormalizedSelection();
     if (normSel) {
       const text = this.engine.getTextInRange(normSel);
@@ -809,32 +880,39 @@ export class EditorStateManager {
       this.invalidateLineCache();
       this.setCursorTrusted(newPos.line, newPos.column - closeStr.length);
     }
+    this._syntaxRefreshAttempts = 0;
     this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
   }
 
   copy(): string | null {
+    if (this._disposed) return null;
     const normSel = this.getNormalizedSelection();
     if (!normSel) return null;
     return this.engine.getTextInRange(normSel);
   }
 
   cut(): string | null {
+    if (this._disposed) return null;
     const normSel = this.getNormalizedSelection();
     if (!normSel) return null;
+    this.maybeResetMaxLineWidth(normSel.startLine !== normSel.endLine);
     const text = this.engine.getTextInRange(normSel);
     this.engine.deleteText(normSel);
     this.invalidateLineCache();
     this.setCursorTrusted(normSel.startLine, normSel.startColumn);
+    this._syntaxRefreshAttempts = 0;
     this.clearOSBuffer?.();
     this.invalidate();
     return text;
   }
 
   paste(text: string) {
+    if (this._disposed) return;
     const normalized = this.normalizeNewlines(text);
     const normSel = this.getNormalizedSelection();
+    this.maybeResetMaxLineWidth(true);
     let newPos;
     if (normSel) {
       newPos = this.engine.replaceText(normSel, normalized);
@@ -846,32 +924,36 @@ export class EditorStateManager {
     this.invalidateLineCache();
     this.setCursorTrusted(newPos.line, newPos.column);
     this.floatingMenuVisible = false;
+    this._syntaxRefreshAttempts = 0;
     this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
-    if (text.length > 1024) this.scheduleSyntaxRefresh();
   }
 
   undo() {
+    if (this._disposed) return;
     const pos = this.engine.undo();
     if (!pos) return; // nothing to undo
+    this.maybeResetMaxLineWidth(true);
     this.invalidateLineCache();
     this.setCursorTrusted(pos.line, pos.column);
+    this._syntaxRefreshAttempts = 0;
     this.clearOSBuffer?.();
     this.scrollToCursor(true);
     this.invalidate();
-    this.scheduleSyntaxRefresh();
   }
 
   redo() {
+    if (this._disposed) return;
     const pos = this.engine.redo();
     if (!pos) return; // nothing to redo
+    this.maybeResetMaxLineWidth(true);
     this.invalidateLineCache();
     this.setCursorTrusted(pos.line, pos.column);
+    this._syntaxRefreshAttempts = 0;
     this.clearOSBuffer?.();
     this.scrollToCursor(true);
     this.invalidate();
-    this.scheduleSyntaxRefresh();
   }
 
   indent() {
@@ -925,8 +1007,10 @@ export class EditorStateManager {
   }
 
   outdent() {
+    if (this._disposed) return;
     const normSel = this.getNormalizedSelection();
     if (normSel && normSel.startLine !== normSel.endLine) {
+      this.maybeResetMaxLineWidth(true);
       const sel = this.selection!;
       // Compute new columns BEFORE the engine edits the text.
       const cut = (line: number, col: number) => Math.max(0, col - this.removableIndent(line));
@@ -942,6 +1026,7 @@ export class EditorStateManager {
       this.selection = newSel;
       this.cursorColumn = newCursorColumn;
     } else {
+      this.maybeResetMaxLineWidth(false);
       const removed = this.removableIndent(this.cursorLine);
       if (removed > 0) {
         this.engine.outdentLine(this.cursorLine);
@@ -949,6 +1034,7 @@ export class EditorStateManager {
       }
       this.setCursorTrusted(this.cursorLine, Math.max(0, this.cursorColumn - removed));
     }
+    this._syntaxRefreshAttempts = 0;
     this.resetBlink();
     this.clearOSBuffer?.();
     this.scrollToCursor();
@@ -959,11 +1045,14 @@ export class EditorStateManager {
    * Delete the character before the cursor (backspace).
    */
   backspace(count: number = 1) {
+    if (this._disposed) return;
     const normSel = this.getNormalizedSelection();
     if (normSel) {
+      this.maybeResetMaxLineWidth(normSel.startLine !== normSel.endLine);
       this.engine.deleteText(normSel);
       this.invalidateLineCache();
       this.setCursorTrusted(normSel.startLine, normSel.startColumn);
+      this._syntaxRefreshAttempts = 0;
       this.scrollToCursor();
       this.invalidate();
       return;
@@ -984,6 +1073,7 @@ export class EditorStateManager {
         deleteColStart = this.engine.getLineLength(deleteLine);
       }
 
+      this.maybeResetMaxLineWidth(deleteLine !== this.cursorLine);
       this.engine.deleteText({
         startLine: deleteLine,
         startColumn: deleteColStart,
@@ -1010,6 +1100,7 @@ export class EditorStateManager {
       const slice = this.getLineSliceAround(line, col, 32);
       col = slice.startCol + snapToGraphemeBoundary(slice.text, col - slice.startCol);
 
+      this.maybeResetMaxLineWidth(line !== this.cursorLine);
       this.engine.deleteText({
         startLine: line,
         startColumn: col,
@@ -1020,6 +1111,7 @@ export class EditorStateManager {
       this.setCursorTrusted(line, col);
     }
 
+    this._syntaxRefreshAttempts = 0;
     this.scrollToCursor();
     this.invalidate();
   }
@@ -1028,11 +1120,14 @@ export class EditorStateManager {
    * Delete the character after the cursor (forward delete).
    */
   deleteForward() {
+    if (this._disposed) return;
     const normSel = this.getNormalizedSelection();
     if (normSel) {
+      this.maybeResetMaxLineWidth(normSel.startLine !== normSel.endLine);
       this.engine.deleteText(normSel);
       this.invalidateLineCache();
       this.setCursorTrusted(normSel.startLine, normSel.startColumn);
+      this._syntaxRefreshAttempts = 0;
       this.clearOSBuffer?.();
       this.scrollToCursor();
       this.invalidate();
@@ -1056,6 +1151,7 @@ export class EditorStateManager {
       endCol = 0;
     }
 
+    this.maybeResetMaxLineWidth(endLine !== this.cursorLine);
     this.engine.deleteText({
       startLine: this.cursorLine,
       startColumn: this.cursorColumn,
@@ -1064,6 +1160,7 @@ export class EditorStateManager {
     });
     this.invalidateLineCache();
 
+    this._syntaxRefreshAttempts = 0;
     this.resetBlink();
     this.clearOSBuffer?.();
     this.scrollToCursor();
@@ -1093,6 +1190,7 @@ export class EditorStateManager {
   }
 
   setCursor(line: number, column: number, keepSelection = false) {
+    if (this._disposed) return;
     const clamped = this.engine.clampPosition(line, column);
     this.cursorLine = clamped.line;
     const slice = this.getLineSliceAround(clamped.line, clamped.column, 32);
@@ -1103,38 +1201,57 @@ export class EditorStateManager {
     this.resetBlink();
   }
 
-  moveCursorLeft(skipClearOSBuffer = false) {
+  moveCursorHorizontal(steps: number, skipClearOSBuffer = false) {
+    if (this._disposed || steps === 0) return;
     this.selection = null;
-    if (this.cursorColumn > 0) {
-      const slice = this.getLineSliceAround(this.cursorLine, this.cursorColumn, 32);
-      this.cursorColumn = slice.startCol + prevGraphemeColumn(slice.text, this.cursorColumn - slice.startCol);
-    } else if (this.cursorLine > 1) {
-      this.cursorLine--;
-      this.cursorColumn = this.engine.getLineLength(this.cursorLine);
+    if (steps < 0) {
+      let remaining = -steps;
+      while (remaining > 0) {
+        if (this.cursorColumn > 0) {
+          const slice = this.getLineSliceAround(this.cursorLine, this.cursorColumn, 32);
+          this.cursorColumn = slice.startCol + prevGraphemeColumn(slice.text, this.cursorColumn - slice.startCol);
+        } else if (this.cursorLine > 1) {
+          this.cursorLine--;
+          this.cursorColumn = this.engine.getLineLength(this.cursorLine);
+        } else {
+          break;
+        }
+        remaining--;
+      }
+    } else {
+      let remaining = steps;
+      const totalLines = this.lineCount;
+      let lineLen = this.engine.getLineLength(this.cursorLine);
+      while (remaining > 0) {
+        if (this.cursorColumn < lineLen) {
+          const slice = this.getLineSliceAround(this.cursorLine, this.cursorColumn, 32);
+          this.cursorColumn = slice.startCol + nextGraphemeColumn(slice.text, this.cursorColumn - slice.startCol);
+        } else if (this.cursorLine < totalLines) {
+          this.cursorLine++;
+          this.cursorColumn = 0;
+          lineLen = this.engine.getLineLength(this.cursorLine);
+        } else {
+          break;
+        }
+        remaining--;
+      }
     }
     this.resetBlink();
     if (!skipClearOSBuffer) this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
+  }
+
+  moveCursorLeft(skipClearOSBuffer = false) {
+    this.moveCursorHorizontal(-1, skipClearOSBuffer);
   }
 
   moveCursorRight(skipClearOSBuffer = false) {
-    this.selection = null;
-    const lineLen = this.engine.getLineLength(this.cursorLine);
-    if (this.cursorColumn < lineLen) {
-      const slice = this.getLineSliceAround(this.cursorLine, this.cursorColumn, 32);
-      this.cursorColumn = slice.startCol + nextGraphemeColumn(slice.text, this.cursorColumn - slice.startCol);
-    } else if (this.cursorLine < this.lineCount) {
-      this.cursorLine++;
-      this.cursorColumn = 0;
-    }
-    this.resetBlink();
-    if (!skipClearOSBuffer) this.clearOSBuffer?.();
-    this.scrollToCursor();
-    this.invalidate();
+    this.moveCursorHorizontal(1, skipClearOSBuffer);
   }
 
   moveCursorUp() {
+    if (this._disposed) return;
     this.selection = null;
     if (this.cursorLine > 1) {
       this.cursorLine--;
@@ -1150,6 +1267,7 @@ export class EditorStateManager {
   }
 
   moveCursorDown() {
+    if (this._disposed) return;
     this.selection = null;
     if (this.cursorLine < this.lineCount) {
       this.cursorLine++;
@@ -1196,7 +1314,12 @@ export class EditorStateManager {
     return this.scrollOffset;
   }
 
+  clearScrollTarget() {
+    this._scrollTargetUntil = 0;
+  }
+
   stopMomentumScroll() {
+    this._scrollTargetUntil = 0;
     if (this._scrollXShared) cancelAnimation(this._scrollXShared);
     if (this._scrollYShared) cancelAnimation(this._scrollYShared);
     if (this._momentumAnimId !== null) {
@@ -1207,20 +1330,37 @@ export class EditorStateManager {
   }
 
   animateScrollTo(targetX: number, targetY: number) {
+    if (this._disposed) return;
     this.stopMomentumScroll();
-    
+
     // Clamp targets
-    const finalX = Math.max(0, targetX);
+    const finalX = Math.max(0, Math.min(this.maxScrollX, targetX));
     const finalY = Math.max(0, Math.min(this.maxScrollY, targetY));
-    
+
     if (this._scrollXShared && this._scrollYShared) {
       const SNAP_DISTANCE = 160; // px: below this we jump instantly, above it we animate
       const base = this.getScrollBase();
       const animateX = Math.abs(base.x - finalX) > SNAP_DISTANCE;
       const animateY = Math.abs(base.y - finalY) > SNAP_DISTANCE;
-      // Always write a value (also cancels/overrides whatever stopMomentumScroll() interrupted).
-      this._scrollXShared.value = animateX ? withTiming(finalX, { duration: 180 }) : finalX;
-      this._scrollYShared.value = animateY ? withTiming(finalY, { duration: 180 }) : finalY;
+      const onSettled = this._onProgrammaticScrollEnd;
+
+      this._scrollXShared.value = animateX
+        ? withTiming(finalX, { duration: 180 }, (finished) => {
+            "worklet";
+            if (finished && !animateY && onSettled) {
+              runOnJS(onSettled)();
+            }
+          })
+        : finalX;
+      this._scrollYShared.value = animateY
+        ? withTiming(finalY, { duration: 180 }, (finished) => {
+            "worklet";
+            if (finished && onSettled) {
+              runOnJS(onSettled)();
+            }
+          })
+        : finalY;
+
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
       this._scrollTargetX = finalX;
       this._scrollTargetY = finalY;
@@ -1375,6 +1515,7 @@ export class EditorStateManager {
 
   /** Widest rendered line so far, in monospace cells (an emoji counts as ~2). */
   maxRenderedLineLength = 0;
+  maxRenderedLineNum = 0;
 
   get maxScrollX(): number {
     if (this.charWidth === 0 || this.viewport.width === 0) return 0;
@@ -1779,7 +1920,7 @@ export class EditorStateManager {
   // ── Ensure cursor is in viewport ─────────────────────────────────────────
 
   scrollToCursor(forceCenter: boolean = false, preventTypewriter: boolean = false) {
-    if (this.viewport.height === 0) return;
+    if (this._disposed || this.viewport.height === 0) return;
 
     const base = this.getScrollBase();
     const { lineHeight, contentPaddingTop } = EDITOR_THEME;
@@ -1816,6 +1957,7 @@ export class EditorStateManager {
       const visualCol = this.getVisualColumn(this.cursorLine, this.cursorColumn);
       if (visualCol > this.maxRenderedLineLength) {
         this.maxRenderedLineLength = visualCol;
+        this.maxRenderedLineNum = this.cursorLine;
         this.updateMaxScrollShared();
       }
       const textXOffset = visualCol * this.charWidth;
@@ -1840,6 +1982,8 @@ export class EditorStateManager {
   // ── Cleanup ──────────────────────────────────────────────────────────────
 
   dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
     this.stopBlink();
     this.stopMomentumScroll();
     if (this._syntaxRefreshTimer) {
@@ -1848,6 +1992,9 @@ export class EditorStateManager {
     }
     this._invalidate = null;
     this._onCursorActivity = null;
+    this._onProgrammaticScrollEnd = null;
+    this._onResetScroll = null;
     this._uiListeners.clear();
+    this.engine.dispose();
   }
 }

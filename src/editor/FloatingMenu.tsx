@@ -39,8 +39,10 @@ export function FloatingMenu({ stateManager, isScrolling }: FloatingMenuProps) {
   };
 
   const animatedStyle = useAnimatedStyle(() => {
+    const hidden = Boolean(isScrolling && isScrolling.value);
     return {
-      opacity: isScrolling && isScrolling.value ? 0 : 1,
+      opacity: hidden ? 0 : 1,
+      transform: [{ translateX: hidden ? -100000 : 0 }],
     };
   });
 

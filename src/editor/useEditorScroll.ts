@@ -5,12 +5,12 @@
  * completely decoupled from the JavaScript thread.
  */
 
-import { useState } from "react";
+import { useMemo, useEffect } from "react";
 import type { ComposedGestureType } from "react-native-gesture-handler/lib/typescript/handlers/gestures/gestureComposition";
 import { useSharedValue, type SharedValue } from "react-native-reanimated";
 import type { EditorStateManager } from "./EditorStateManager";
 import { useEditorPreferences } from "@/store/useEditorPreferences";
-import { createEditorGestures, createGestureSessionState } from "./editorGestures";
+import { createManagedEditorGestures } from "./editorGestures";
 
 export interface UseEditorScrollOptions {
   stateManager: EditorStateManager;
@@ -46,7 +46,6 @@ export function useEditorScroll({
   endHandleY,
   onTap,
 }: UseEditorScrollOptions): UseEditorScrollReturn {
-  const [gestureState] = useState(createGestureSessionState);
   const directionalLockEnabled = useEditorPreferences(state => state.directionalLockEnabled);
 
   const startScrollX = useSharedValue(0);
@@ -59,29 +58,59 @@ export function useEditorScroll({
   const isDecayingY = useSharedValue(false);
   const wasScrollingSV = useSharedValue(false);
 
-  const gesture = createEditorGestures({
-    stateManager,
-    state: gestureState,
-    directionalLockEnabled,
-    scrollX,
-    scrollY,
-    maxScrollX,
-    maxScrollY,
-    startScrollX,
-    startScrollY,
-    scrollLock,
-    isScrolling,
-    isDraggingHandle,
-    isDecayingX,
-    isDecayingY,
-    wasScrollingSV,
-    handlesActive,
-    startHandleX,
-    startHandleY,
-    endHandleX,
-    endHandleY,
-    onTap,
-  });
+  const { gesture, dispose } = useMemo(
+    () =>
+      createManagedEditorGestures({
+        stateManager,
+        directionalLockEnabled,
+        scrollX,
+        scrollY,
+        maxScrollX,
+        maxScrollY,
+        startScrollX,
+        startScrollY,
+        scrollLock,
+        isScrolling,
+        isDraggingHandle,
+        isDecayingX,
+        isDecayingY,
+        wasScrollingSV,
+        handlesActive,
+        startHandleX,
+        startHandleY,
+        endHandleX,
+        endHandleY,
+        onTap,
+      }),
+    [
+      stateManager,
+      directionalLockEnabled,
+      scrollX,
+      scrollY,
+      maxScrollX,
+      maxScrollY,
+      startScrollX,
+      startScrollY,
+      scrollLock,
+      isScrolling,
+      isDraggingHandle,
+      isDecayingX,
+      isDecayingY,
+      wasScrollingSV,
+      handlesActive,
+      startHandleX,
+      startHandleY,
+      endHandleX,
+      endHandleY,
+      onTap,
+    ],
+  );
+
+  useEffect(() => {
+    return () => {
+      dispose();
+    };
+  }, [dispose]);
 
   return { gesture };
 }

@@ -20,6 +20,8 @@ export interface GestureSessionState {
   startedInMenu: boolean;
   startedOnHandle: boolean;
   lastTap: { time: number; x: number; y: number };
+  dragRafId: number | null;
+  pendingDrag: { x: number; y: number } | null;
 }
 
 export function createGestureSessionState(): GestureSessionState {
@@ -35,12 +37,14 @@ export function createGestureSessionState(): GestureSessionState {
     startedInMenu: false,
     startedOnHandle: false,
     lastTap: { time: 0, x: 0, y: 0 },
+    dragRafId: null,
+    pendingDrag: null,
   };
 }
 
 export interface CreateEditorGesturesOptions {
   stateManager: EditorStateManager;
-  state: GestureSessionState;
+  state?: GestureSessionState;
   directionalLockEnabled: boolean;
   scrollX: SharedValue<number>;
   scrollY: SharedValue<number>;
@@ -62,9 +66,14 @@ export interface CreateEditorGesturesOptions {
   onTap?: () => void;
 }
 
-export function createEditorGestures({
+export interface ManagedEditorGestures {
+  gesture: ComposedGestureType;
+  dispose: () => void;
+}
+
+export function createManagedEditorGestures({
   stateManager,
-  state,
+  state: providedState,
   directionalLockEnabled,
   scrollX,
   scrollY,
@@ -84,17 +93,41 @@ export function createEditorGestures({
   endHandleX,
   endHandleY,
   onTap,
-}: CreateEditorGesturesOptions): ComposedGestureType {
+}: CreateEditorGesturesOptions): ManagedEditorGestures {
+  const state = providedState ?? createGestureSessionState();
+
+  const clearScrollTargetOnJS = () => {
+    stateManager.clearScrollTarget();
+  };
+
   const startHandleDragOnJS = (handle: 'start' | 'end') => {
     stateManager.activeHandle = handle;
     stateManager.isDraggingSelection = true;
   };
 
   const handleDragUpdate = (x: number, y: number) => {
-    stateManager.handleHandleDrag(x, y);
+    state.pendingDrag = { x, y };
+    if (state.dragRafId !== null) return;
+    state.dragRafId = requestAnimationFrame(() => {
+      state.dragRafId = null;
+      const pt = state.pendingDrag;
+      state.pendingDrag = null;
+      if (pt && stateManager.isDraggingSelection) {
+        stateManager.handleHandleDrag(pt.x, pt.y);
+      }
+    });
   };
 
   const handleDragEnd = () => {
+    if (state.dragRafId !== null) {
+      cancelAnimationFrame(state.dragRafId);
+      state.dragRafId = null;
+    }
+    if (state.pendingDrag) {
+      const pt = state.pendingDrag;
+      state.pendingDrag = null;
+      stateManager.handleHandleDrag(pt.x, pt.y);
+    }
     stateManager.activeHandle = null;
     stateManager.isDraggingSelection = false;
     stateManager.invalidate();
@@ -163,6 +196,7 @@ export function createEditorGestures({
       scrollLock.value = 'none';
       if (!isDraggingHandle.value) {
         isScrolling.value = true;
+        runOnJS(clearScrollTargetOnJS)();
       }
     })
     .onUpdate((e) => {
@@ -271,6 +305,7 @@ export function createEditorGestures({
     .onStart((e) => {
       state.gestureOwner = 'selection';
       state.wasScrolling = isScrolling.value || isDecayingX.value || isDecayingY.value;
+      stateManager.clearScrollTarget();
       cancelAnimation(scrollX);
       cancelAnimation(scrollY);
       isDecayingX.value = false;
@@ -335,12 +370,12 @@ export function createEditorGestures({
   const tapGesture = Gesture.Tap()
     .onBegin(() => {
       "worklet";
-      wasScrollingSV.value = isScrolling.value || isDecayingX.value || isDecayingY.value;
+      wasScrollingSV.set(isScrolling.value || isDecayingX.value || isDecayingY.value);
     })
     .onEnd((e) => {
       "worklet";
       const wasScrolling = wasScrollingSV.value;
-      wasScrollingSV.value = false;
+      wasScrollingSV.set(false);
       cancelAnimation(scrollX);
       cancelAnimation(scrollY);
       isDecayingX.value = false;
@@ -349,5 +384,20 @@ export function createEditorGestures({
       runOnJS(handleTapOnJS)(e.x, e.y, wasScrolling);
     });
 
-  return Gesture.Exclusive(selectionPanGesture, panGesture, tapGesture);
+  const dispose = () => {
+    if (state.dragRafId !== null) {
+      cancelAnimationFrame(state.dragRafId);
+      state.dragRafId = null;
+    }
+    state.pendingDrag = null;
+  };
+
+  return {
+    gesture: Gesture.Exclusive(selectionPanGesture, panGesture, tapGesture),
+    dispose,
+  };
+}
+
+export function createEditorGestures(options: CreateEditorGesturesOptions): ComposedGestureType {
+  return createManagedEditorGestures(options).gesture;
 }

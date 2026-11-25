@@ -94,6 +94,7 @@ namespace margelo::nitro::editorengine {
       virtual void applyEdits(const std::vector<EditOperation>& edits) = 0;
       virtual std::string getLine(double lineNumber) = 0;
       virtual double getLineLength(double lineNumber) = 0;
+      virtual std::vector<double> getLineLengths(double startLine, double endLine) = 0;
       virtual LineInfo getLineInfo(double lineNumber) = 0;
       virtual std::vector<std::string> getLines(double startLine, double endLine) = 0;
       virtual void insertLine(double lineNumber, const std::string& text) = 0;
@@ -115,6 +116,7 @@ namespace margelo::nitro::editorengine {
       virtual void outdentLines(double startLine, double endLine) = 0;
       virtual std::optional<CursorPosition> findMatchingBracket(double line, double column) = 0;
       virtual std::vector<SyntaxToken> getSyntaxTokens(double startLine, double endLine) = 0;
+      virtual double getSyntaxStatus() = 0;
       virtual CursorPosition clampPosition(double line, double column) = 0;
       virtual bool isPositionValid(double line, double column) = 0;
       virtual std::string getContentHash() = 0;

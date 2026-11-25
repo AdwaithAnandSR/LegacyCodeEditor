@@ -160,6 +160,7 @@ void SyntaxEngine::workerLoop() {
             snapshot = std::move(jobSnapshot_);
             gen = jobGen_;
             hasJob_ = false;
+            workerBusy_ = true;
         }
 
         ts_parser_reset(bgParser);
@@ -171,6 +172,7 @@ void SyntaxEngine::workerLoop() {
         );
 
         std::lock_guard<std::mutex> lock(bgMutex_);
+        workerBusy_ = false;
         if (stopWorker_ || (hasJob_ && jobGen_ > gen)) {
             if (parsed) ts_tree_delete(parsed);
             continue;
@@ -220,20 +222,47 @@ void SyntaxEngine::adoptCompletedTree() {
         if (tree_) ts_tree_delete(tree_);
         tree_ = ready;
         hasDirtyTree_ = false;
+        bgCatchupPending_ = false;
+        pendingEdits_.clear();
+        pendingEditsOverflow_ = false;
+        cachedTokensValid_ = false;
+    } else if (!pendingEditsOverflow_ &&
+               !pendingEdits_.empty() &&
+               pendingEdits_.front().gen <= readyGen + 1 &&
+               pendingEdits_.back().gen == currentGen_) {
+        for (const auto& pe : pendingEdits_) {
+            if (pe.gen > readyGen) {
+                ts_tree_edit(ready, &pe.edit);
+            }
+        }
+        if (tree_) ts_tree_delete(tree_);
+        tree_ = ready;
+        hasDirtyTree_ = true;
+        bgCatchupPending_ = false;
+        pendingEdits_.clear();
+        cachedTokensValid_ = false;
     } else {
-        // Stale parse from an earlier edit generation
+        // Stale parse from an earlier edit generation with missing edits
         ts_tree_delete(ready);
+        if (hasDirtyTree_) {
+            bgCatchupPending_ = false;
+        }
     }
 }
 
 void SyntaxEngine::parseFull() {
     ++currentGen_;
+    cachedTokensValid_ = false;
+    pendingEdits_.clear();
+    pendingEditsOverflow_ = false;
+    bgCatchupPending_ = false;
     if (tree_) {
         ts_tree_delete(tree_);
         tree_ = nullptr;
     }
     {
         std::lock_guard<std::mutex> lock(bgMutex_);
+        hasJob_ = false;
         if (completedTree_) {
             ts_tree_delete(completedTree_);
             completedTree_ = nullptr;
@@ -263,6 +292,7 @@ void SyntaxEngine::parseFull() {
     if (!tree_) {
         ts_parser_reset(parser_);
         hasDirtyTree_ = true;
+        bgCatchupPending_ = true;
         enqueueBackgroundParse();
     }
 }
@@ -287,12 +317,16 @@ void SyntaxEngine::applyEditOnly(
     TSPoint newEndPoint
 ) {
     ++currentGen_;
+    cachedTokensValid_ = false;
     if (!pieceTable_) return;
     if (pieceTable_->length() > MAX_PARSE_BYTES) {
         if (tree_) {
             ts_tree_delete(tree_);
             tree_ = nullptr;
         }
+        pendingEdits_.clear();
+        pendingEditsOverflow_ = false;
+        bgCatchupPending_ = false;
         syntaxDisabledForLargeDoc_ = true;
         hasDirtyTree_ = false;
         return;
@@ -300,10 +334,8 @@ void SyntaxEngine::applyEditOnly(
     if (syntaxDisabledForLargeDoc_) {
         syntaxDisabledForLargeDoc_ = false;
         hasDirtyTree_ = true;
-        return;
-    }
-    if (!tree_) {
-        hasDirtyTree_ = true;
+        bgCatchupPending_ = false;
+        pendingEditsOverflow_ = true;
         return;
     }
 
@@ -315,7 +347,17 @@ void SyntaxEngine::applyEditOnly(
     edit.old_end_point = oldEndPoint;
     edit.new_end_point = newEndPoint;
 
-    ts_tree_edit(tree_, &edit);
+    if (tree_) {
+        ts_tree_edit(tree_, &edit);
+    }
+    if (!pendingEditsOverflow_) {
+        if (pendingEdits_.size() < 256) {
+            pendingEdits_.push_back(GenEdit{currentGen_, edit});
+        } else {
+            pendingEditsOverflow_ = true;
+            pendingEdits_.clear();
+        }
+    }
     hasDirtyTree_ = true;
 }
 
@@ -327,14 +369,19 @@ void SyntaxEngine::reparseEditedTree() {
             ts_tree_delete(tree_);
             tree_ = nullptr;
         }
+        pendingEdits_.clear();
+        pendingEditsOverflow_ = false;
+        bgCatchupPending_ = false;
         syntaxDisabledForLargeDoc_ = true;
         hasDirtyTree_ = false;
+        cachedTokensValid_ = false;
         return;
     }
     syntaxDisabledForLargeDoc_ = false;
 
     if (!tree_) {
         if (pieceTable_->length() > SYNC_FULL_PARSE_BYTES) {
+            bgCatchupPending_ = true;
             enqueueBackgroundParse();
         } else {
             parseFull();
@@ -352,12 +399,16 @@ void SyntaxEngine::reparseEditedTree() {
     if (new_tree) {
         ts_tree_delete(tree_);
         tree_ = new_tree;
+        bgCatchupPending_ = false;
+        pendingEdits_.clear();
+        pendingEditsOverflow_ = false;
+        cachedTokensValid_ = false;
     } else {
-        // Exceeded 8 ms frame budget: offload full parse to background worker
-        ts_tree_delete(tree_);
-        tree_ = nullptr;
+        // Exceeded 8 ms frame budget: keep edited tree_ alive (zero color flash)
+        // and offload a clean full parse to background worker.
         ts_parser_reset(parser_);
         hasDirtyTree_ = true;
+        bgCatchupPending_ = true;
         enqueueBackgroundParse();
     }
 }
@@ -379,26 +430,47 @@ void SyntaxEngine::applyEditAndParse(
     reparseEditedTree();
 }
 
+int SyntaxEngine::getSyntaxStatus() {
+    if (!pieceTable_ || syntaxDisabledForLargeDoc_) return 0;
+    std::lock_guard<std::mutex> lock(bgMutex_);
+    if (completedTree_) {
+        return 2; // Completed background parse ready to adopt/check
+    }
+    if (hasJob_ || workerBusy_ || bgCatchupPending_ || (hasDirtyTree_ && !tree_)) {
+        return 1; // Background parse pending or in flight
+    }
+    return 0;
+}
+
 std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLine) {
-    std::vector<SyntaxToken> tokens;
-    if (!pieceTable_) return tokens;
+    if (!pieceTable_) return {};
     adoptCompletedTree();
-    if (syntaxDisabledForLargeDoc_ || !query_) {
-        return tokenizeViewportFallback(startLine, endLine);
-    }
-    if (hasDirtyTree_) {
-        reparseEditedTree();
-    }
-    if (!tree_) {
-        return tokenizeViewportFallback(startLine, endLine);
-    }
 
     uint32_t minRow = static_cast<uint32_t>(std::max(0, startLine - 1));
     uint32_t maxRow = static_cast<uint32_t>(std::max(0, endLine - 1));
-    if (maxRow < minRow) return tokens;
+    if (maxRow < minRow) return {};
 
-    // Pre-check visible rows: skip oversized lines to keep frame times constant
-    const uint32_t rowSpan = maxRow - minRow + 1;
+    if (!syntaxDisabledForLargeDoc_ && query_ && hasDirtyTree_ && !bgCatchupPending_) {
+        reparseEditedTree();
+    }
+
+    if (cachedTokensValid_ && minRow == cachedMinRow_ && maxRow == cachedMaxRow_) {
+        return cachedTokens_;
+    }
+
+    if (syntaxDisabledForLargeDoc_ || !query_ || !tree_) {
+        cachedTokens_ = tokenizeViewportFallback(startLine, endLine);
+        cachedMinRow_ = minRow;
+        cachedMaxRow_ = maxRow;
+        cachedTokensValid_ = true;
+        return cachedTokens_;
+    }
+
+    // Sequential O(log P + rowSpan) line bounds lookup
+    auto lineBounds = pieceTable_->getLineByteBoundsRange(minRow, maxRow);
+    const uint32_t rowSpan = static_cast<uint32_t>(lineBounds.size());
+    if (rowSpan == 0) return {};
+
     struct RowInfo {
         bool initialized = false;
         bool oversized = false;
@@ -415,7 +487,7 @@ std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLin
 
     bool anyHighlightableRow = false;
     for (uint32_t i = 0; i < rowSpan; ++i) {
-        auto [bStart, bEnd] = pieceTable_->getLineByteBounds(minRow + i);
+        auto [bStart, bEnd] = lineBounds[i];
         if (bEnd > bStart && (bEnd - bStart) > MAX_TOKENIZE_LINE_BYTES) {
             rows[i].initialized = true;
             rows[i].oversized = true;
@@ -423,13 +495,21 @@ std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLin
             anyHighlightableRow = true;
         }
     }
-    if (!anyHighlightableRow) return tokens;
+    if (!anyHighlightableRow) {
+        cachedTokens_.clear();
+        cachedMinRow_ = minRow;
+        cachedMaxRow_ = maxRow;
+        cachedTokensValid_ = true;
+        return cachedTokens_;
+    }
 
     auto rowInfo = [&](uint32_t r) -> RowInfo& {
-        RowInfo& ri = rows[r - minRow];
+        uint32_t idx = r - minRow;
+        RowInfo& ri = rows[idx];
         if (ri.initialized) return ri;
         ri.initialized = true;
-        ri.text = pieceTable_->getLine(r);
+        auto [bStart, bEnd] = lineBounds[idx];
+        ri.text = (bEnd > bStart) ? pieceTable_->getRange(bStart, bEnd) : std::string();
         for (unsigned char c : ri.text) {
             if (c >= 0x80) {
                 ri.ascii = false;
@@ -460,10 +540,11 @@ std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLin
 
     TSNode root_node = ts_tree_root_node(tree_);
     TSQueryCursor* cursor = ts_query_cursor_new();
-    ts_query_cursor_set_match_limit(cursor, 2048);
+    ts_query_cursor_set_match_limit(cursor, 4096);
 
+    uint32_t effectiveMaxRow = minRow + rowSpan - 1;
     TSPoint start_point = {minRow, 0};
-    TSPoint end_point = {maxRow + 1, 0};
+    TSPoint end_point = {effectiveMaxRow + 1, 0};
     ts_query_cursor_set_point_range(cursor, start_point, end_point);
     ts_query_cursor_exec(cursor, query_, root_node);
 
@@ -489,7 +570,7 @@ std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLin
             int priority = (capIdx < capturePriorities_.size()) ? capturePriorities_[capIdx] : 0;
 
             uint32_t rStart = std::max(start.row, minRow);
-            uint32_t rEnd = std::min(end.row, maxRow);
+            uint32_t rEnd = std::min(end.row, effectiveMaxRow);
 
             for (uint32_t r = rStart; r <= rEnd; ++r) {
                 RowInfo& ri = rowInfo(r);
@@ -519,6 +600,7 @@ std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLin
         return (a.endCol - a.startCol) > (b.endCol - b.startCol);
     });
 
+    std::vector<SyntaxToken> tokens;
     tokens.reserve(rawTokens.size());
     double currentLine = -1;
     double lastEndCol = -1;
@@ -535,7 +617,11 @@ std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLin
         }
     }
 
-    return tokens;
+    cachedTokens_ = std::move(tokens);
+    cachedMinRow_ = minRow;
+    cachedMaxRow_ = maxRow;
+    cachedTokensValid_ = true;
+    return cachedTokens_;
 }
 
 std::vector<SyntaxToken> SyntaxEngine::tokenizeViewportFallback(int startLine, int endLine) {
@@ -557,11 +643,13 @@ std::vector<SyntaxToken> SyntaxEngine::tokenizeViewportFallback(int startLine, i
     if (lc == 0 || minRow >= lc) return tokens;
     maxRow = std::min<uint32_t>(maxRow, static_cast<uint32_t>(lc - 1));
 
-    for (uint32_t r = minRow; r <= maxRow; ++r) {
-        auto [bStart, bEnd] = pieceTable_->getLineByteBounds(r);
+    auto lineBounds = pieceTable_->getLineByteBoundsRange(minRow, maxRow);
+    for (uint32_t idxRow = 0; idxRow < lineBounds.size(); ++idxRow) {
+        auto [bStart, bEnd] = lineBounds[idxRow];
         if (bEnd <= bStart || (bEnd - bStart) > MAX_TOKENIZE_LINE_BYTES) continue;
 
-        std::string line = pieceTable_->getLine(r);
+        uint32_t r = minRow + idxRow;
+        std::string line = pieceTable_->getRange(bStart, bEnd);
         const size_t n = line.size();
         const double lineNum = static_cast<double>(r + 1);
 

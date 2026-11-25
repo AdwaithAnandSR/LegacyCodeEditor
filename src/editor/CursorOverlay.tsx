@@ -1,4 +1,3 @@
-/* eslint-disable react-hooks/immutability */
 import React, { useEffect } from "react";
 import { StyleSheet } from "react-native";
 import Animated, {
@@ -57,21 +56,23 @@ export function CursorOverlay({
   );
 
   useEffect(() => {
-    activeSV.value = active;
+    activeSV.set(active);
     if (!active) {
       cancelAnimation(opacity);
-      opacity.value = 0;
+      opacity.set(0);
       return;
     }
 
     cancelAnimation(opacity);
-    opacity.value = 1;
-    opacity.value = withDelay(
-      400,
-      withRepeat(
-        withTiming(0, { duration: EDITOR_THEME.cursorBlinkIntervalMs }),
-        -1,
-        true,
+    opacity.set(1);
+    opacity.set(
+      withDelay(
+        400,
+        withRepeat(
+          withTiming(0, { duration: EDITOR_THEME.cursorBlinkIntervalMs }),
+          -1,
+          true,
+        ),
       ),
     );
 

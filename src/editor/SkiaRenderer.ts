@@ -3,6 +3,8 @@ import {
   type SkCanvas,
   type SkPicture,
   PaintStyle,
+  FontStyle,
+  type SkFont,
   type SkPaint,
   type SkPath,
   type SkTypefaceFontProvider,
@@ -65,6 +67,25 @@ function adjustTokensForTabs(rawLine: string, tokens: SyntaxToken[]): SyntaxToke
   return out;
 }
 
+function sliceTokensForRange(
+  tokens: SyntaxToken[] | undefined,
+  rangeStart: number,
+  rangeEnd: number,
+): SyntaxToken[] | undefined {
+  if (!tokens || tokens.length === 0) return undefined;
+  let lo = 0;
+  let hi = tokens.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (tokens[mid].endColumn <= rangeStart) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo >= tokens.length || tokens[lo].startColumn >= rangeEnd) return undefined;
+  let end = lo;
+  while (end < tokens.length && tokens[end].startColumn < rangeEnd) end++;
+  return lo === 0 && end === tokens.length ? tokens : tokens.slice(lo, end);
+}
+
 function hashLineTokens(tokens: SyntaxToken[] | undefined, safeStart: number): number {
   if (!tokens || tokens.length === 0) return 0;
   let h = 2166136261;
@@ -93,6 +114,8 @@ const PAINTS = {
   background: makePaint(EDITOR_THEME.background),
   gutterBg: makePaint(EDITOR_THEME.gutterBackground),
   gutterBorder: makePaint(EDITOR_THEME.gutterBorder),
+  gutterTextActive: makePaint(EDITOR_THEME.lineNumberActiveColor),
+  gutterTextInactive: makePaint(EDITOR_THEME.lineNumberColor),
   currentLineHighlight: makePaint(EDITOR_THEME.currentLineHighlight),
   cursor: makePaint(EDITOR_THEME.cursorColor),
   selectionBg: makePaint(EDITOR_THEME.selectionColor),
@@ -140,9 +163,18 @@ const WATER_DROP_PATH: SkPath = parsedWaterDropPath;
 export interface SkiaRendererResources {
   fontProvider: SkTypefaceFontProvider;
   charWidth: number;
+  baselineOffset: number;
+  gutterFont: SkFont | null;
+  lineParagraphCache: Map<string, SkParagraph>;
+  lineNumberCache: Map<string, SkParagraph>;
+  cachedGutterPicture: SkPicture | null;
+  cachedGutterKey: string;
 }
 
-function measureCharWidth(fontProvider: SkTypefaceFontProvider): number {
+function measureFontMetrics(fontProvider: SkTypefaceFontProvider): {
+  charWidth: number;
+  baselineOffset: number;
+} {
   const para = Skia.ParagraphBuilder.Make(
     { textStyle: SYNTAX_TEXT_STYLES.default },
     fontProvider,
@@ -150,9 +182,14 @@ function measureCharWidth(fontProvider: SkTypefaceFontProvider): number {
     .addText("M")
     .build();
   para.layout(1e6);
-  const w = para.getMinIntrinsicWidth();
+  const charWidth = para.getMinIntrinsicWidth();
+  const metrics = para.getLineMetrics();
+  const baselineOffset =
+    metrics && metrics.length > 0 && Number.isFinite(metrics[0].baseline)
+      ? metrics[0].baseline
+      : EDITOR_THEME.fontSize * 0.85;
   (para as { dispose?: () => void }).dispose?.();
-  return w;
+  return { charWidth, baselineOffset };
 }
 
 function measureEmojiCells(fontProvider: SkTypefaceFontProvider, charWidth: number): number {
@@ -172,19 +209,57 @@ function measureEmojiCells(fontProvider: SkTypefaceFontProvider, charWidth: numb
 export function createRendererResources(
   fontProvider: SkTypefaceFontProvider,
 ): SkiaRendererResources {
-  const charWidth = measureCharWidth(fontProvider);
+  const { charWidth, baselineOffset } = measureFontMetrics(fontProvider);
   setEmojiCells(measureEmojiCells(fontProvider, charWidth));
-  return { fontProvider, charWidth };
+
+  let gutterFont: SkFont | null = null;
+  try {
+    const typeface = fontProvider.matchFamilyStyle(EDITOR_THEME.fontFamily, FontStyle.Normal);
+    if (typeface) {
+      gutterFont = Skia.Font(typeface, EDITOR_THEME.fontSize);
+    }
+  } catch {
+    gutterFont = null;
+  }
+
+  return {
+    fontProvider,
+    charWidth,
+    baselineOffset,
+    gutterFont,
+    lineParagraphCache: new Map(),
+    lineNumberCache: new Map(),
+    cachedGutterPicture: null,
+    cachedGutterKey: "",
+  };
 }
 
-// ── True LRU Paragraph Caches (with native SkParagraph disposal) ────────────
+export function disposeRendererResources(resources: SkiaRendererResources | null | undefined): void {
+  if (!resources) return;
+  for (const para of resources.lineParagraphCache.values()) {
+    (para as { dispose?: () => void }).dispose?.();
+  }
+  resources.lineParagraphCache.clear();
+
+  for (const para of resources.lineNumberCache.values()) {
+    (para as { dispose?: () => void }).dispose?.();
+  }
+  resources.lineNumberCache.clear();
+
+  if (resources.cachedGutterPicture) {
+    (resources.cachedGutterPicture as { dispose?: () => void }).dispose?.();
+    resources.cachedGutterPicture = null;
+    resources.cachedGutterKey = "";
+  }
+  if (resources.gutterFont) {
+    (resources.gutterFont as { dispose?: () => void }).dispose?.();
+    resources.gutterFont = null;
+  }
+}
+
+// ── True LRU Paragraph Caches (scoped per renderer lifecycle) ─────────────
 
 const MAX_PARAGRAPH_CACHE = 512;
-const lineParagraphCache = new Map<string, SkParagraph>();
-const lineNumberCache = new Map<string, SkParagraph>();
-
-let cachedGutterPicture: SkPicture | null = null;
-let cachedGutterKey = "";
 
 function lruGet(cache: Map<string, SkParagraph>, key: string): SkParagraph | undefined {
   const existing = cache.get(key);
@@ -208,20 +283,20 @@ function lruSet(cache: Map<string, SkParagraph>, key: string, para: SkParagraph)
 }
 
 function getCachedLineParagraph(
+  resources: SkiaRendererResources,
   text: string,
-  fontProvider: SkTypefaceFontProvider,
   tokens?: SyntaxToken[],
   safeStart: number = 0,
 ): SkParagraph {
   const tokenHash = hashLineTokens(tokens, safeStart);
-  const cacheKey = tokenHash === 0 ? text : `${text}|${tokenHash}`;
+  const cacheKey = tokenHash === 0 ? `0:${text}` : `${tokenHash}:${text}`;
 
-  const existing = lruGet(lineParagraphCache, cacheKey);
+  const existing = lruGet(resources.lineParagraphCache, cacheKey);
   if (existing) return existing;
 
   const builder = Skia.ParagraphBuilder.Make(
     { textStyle: SYNTAX_TEXT_STYLES.default },
-    fontProvider,
+    resources.fontProvider,
   );
 
   if (!text) {
@@ -257,18 +332,18 @@ function getCachedLineParagraph(
   const para = builder.build();
   para.layout(1e6);
 
-  lruSet(lineParagraphCache, cacheKey, para);
+  lruSet(resources.lineParagraphCache, cacheKey, para);
   return para;
 }
 
 function getCachedLineNumberParagraph(
+  resources: SkiaRendererResources,
   lineNum: number,
   isActive: boolean,
   gutterWidth: number,
-  fontProvider: SkTypefaceFontProvider,
 ): SkParagraph {
   const cacheKey = `${lineNum}:${isActive ? 1 : 0}:${gutterWidth}`;
-  const existing = lruGet(lineNumberCache, cacheKey);
+  const existing = lruGet(resources.lineNumberCache, cacheKey);
   if (existing) return existing;
 
   const para = Skia.ParagraphBuilder.Make(
@@ -280,13 +355,13 @@ function getCachedLineNumberParagraph(
         color: isActive ? LINE_NUMBER_ACTIVE_COLOR : LINE_NUMBER_INACTIVE_COLOR,
       },
     },
-    fontProvider,
+    resources.fontProvider,
   )
     .addText(String(lineNum))
     .build();
   para.layout(Math.max(20, gutterWidth - EDITOR_THEME.gutterPaddingRight));
 
-  lruSet(lineNumberCache, cacheKey, para);
+  lruSet(resources.lineNumberCache, cacheKey, para);
   return para;
 }
 
@@ -307,20 +382,18 @@ function fetchWindowedLines(
   windowColCount: number,
 ): FetchedLine[] {
   const count = Math.max(0, lastLine - firstLine + 1);
+  if (count === 0) return [];
   const result: FetchedLine[] = new Array(count);
 
-  // 1. Cheap O(pieces) length probe per visible line
-  const lengths: number[] = new Array(count);
-  for (let i = 0; i < count; i++) {
-    lengths[i] = state.engine.getLineLength(firstLine + i);
-  }
+  // 1. Single batched O(log P + count) length probe across JSI
+  const lengths = state.engine.getLineLengths(firstLine, lastLine);
 
   // 2. Batch-fetch contiguous runs of normal-length lines; slice long lines in C++
   let i = 0;
   while (i < count) {
-    if (lengths[i] > LONG_LINE_THRESHOLD) {
+    const lineLen = lengths[i] ?? 0;
+    if (lineLen > LONG_LINE_THRESHOLD) {
       const lineNum = firstLine + i;
-      const lineLen = lengths[i];
       const sCol = Math.min(windowStartCol, lineLen);
       const eCol = Math.min(lineLen, sCol + windowColCount);
       const slice =
@@ -336,7 +409,7 @@ function fetchWindowedLines(
       i++;
     } else {
       const runStart = i;
-      while (i < count && lengths[i] <= LONG_LINE_THRESHOLD) {
+      while (i < count && (lengths[i] ?? 0) <= LONG_LINE_THRESHOLD) {
         i++;
       }
       const batch = state.engine.getLines(firstLine + runStart, firstLine + i - 1);
@@ -344,7 +417,7 @@ function fetchWindowedLines(
         const text = batch[k] ?? "";
         result[runStart + k] = {
           isLong: false,
-          lineLen: lengths[runStart + k],
+          lineLen: lengths[runStart + k] ?? text.length,
           rawText: text,
           sliceStart: 0,
         };
@@ -371,7 +444,7 @@ function drawEditorContentToCanvas(
   windowColCount: number,
   gutterWidth: number,
 ) {
-  const { fontProvider, charWidth } = resources;
+  const { charWidth } = resources;
   const { lineHeight, contentPaddingLeft, cursorWidth } = EDITOR_THEME;
 
   // 1. Clear bounded window rect
@@ -397,7 +470,7 @@ function drawEditorContentToCanvas(
     }
   }
 
-  // 3. Fetch visible lines (normal lines batched; >4096-char lines sliced in C++)
+  // 3. Fetch visible lines (batched length probe + sequential lines; >4096-char lines sliced in C++)
   const fetchedLines = fetchWindowedLines(
     state,
     firstLine,
@@ -493,15 +566,17 @@ function drawEditorContentToCanvas(
     if (entry.isLong) {
       if (entry.lineLen > state.maxRenderedLineLength) {
         state.maxRenderedLineLength = entry.lineLen;
+        state.maxRenderedLineNum = lineNum;
         maxLenGrew = true;
       }
       if (entry.rawText.length === 0) continue;
 
       const safeInnerStart = snapToGraphemeBoundary(entry.rawText, 0);
-      const renderText = expandTabs(entry.rawText.substring(safeInnerStart), TAB_SIZE);
+      // Keep 1 cell per '\t' on >4096-char fallback lines to match EditorStateManager column math
+      const renderText = entry.rawText.substring(safeInnerStart).replace(/\t/g, " ");
       const docX = gutterWidth + contentPaddingLeft + (entry.sliceStart + safeInnerStart) * charWidth;
       const localX = docX - windowLeftX;
-      const para = getCachedLineParagraph(renderText, fontProvider);
+      const para = getCachedLineParagraph(resources, renderText);
       para.paint(canvas, localX, textY);
       continue;
     }
@@ -513,6 +588,7 @@ function drawEditorContentToCanvas(
       const lineCells = lineWidthCells(lineText);
       if (lineCells > state.maxRenderedLineLength) {
         state.maxRenderedLineLength = lineCells;
+        state.maxRenderedLineNum = lineNum;
         maxLenGrew = true;
       }
     }
@@ -535,10 +611,11 @@ function drawEditorContentToCanvas(
       renderText = lineText.substring(safeStart, safeEnd);
       const startCells = columnToCells(lineText, safeStart, TAB_SIZE);
       docX += startCells * charWidth;
+      lineTokens = sliceTokensForRange(lineTokens, safeStart, safeEnd);
     }
 
     const localX = docX - windowLeftX;
-    const para = getCachedLineParagraph(renderText, fontProvider, lineTokens, safeStart);
+    const para = getCachedLineParagraph(resources, renderText, lineTokens, safeStart);
     para.paint(canvas, localX, textY);
   }
 
@@ -603,17 +680,30 @@ function drawEditorGutterToCanvas(
   windowTopY: number,
   gutterWidth: number,
 ) {
-  const { fontProvider } = resources;
-  const { lineHeight } = EDITOR_THEME;
+  const { gutterFont, baselineOffset, charWidth } = resources;
+  const { lineHeight, gutterPaddingRight, fontSize } = EDITOR_THEME;
+
+  if (gutterFont && charWidth > 0) {
+    const rightX = gutterWidth - gutterPaddingRight;
+    const topOffset = (lineHeight - fontSize) / 2 + baselineOffset;
+    for (let lineNum = firstLine; lineNum <= lastLine; lineNum++) {
+      const localY = state.getLineY(lineNum) - windowTopY;
+      const str = String(lineNum);
+      const x = rightX - str.length * charWidth;
+      const paint = lineNum === state.cursorLine ? PAINTS.gutterTextActive : PAINTS.gutterTextInactive;
+      canvas.drawText(str, x, localY + topOffset, paint, gutterFont);
+    }
+    return;
+  }
 
   for (let lineNum = firstLine; lineNum <= lastLine; lineNum++) {
     const localY = state.getLineY(lineNum) - windowTopY;
-    const textY = localY + (lineHeight - EDITOR_THEME.fontSize) / 2;
+    const textY = localY + (lineHeight - fontSize) / 2;
     const lineNumPara = getCachedLineNumberParagraph(
+      resources,
       lineNum,
       lineNum === state.cursorLine,
       gutterWidth,
-      fontProvider,
     );
     lineNumPara.paint(canvas, 0, textY);
   }
@@ -677,9 +767,12 @@ export function createEditorPictures(
   );
 
   const gutterKey = `${firstLine}:${lastLine}:${state.cursorLine}:${windowHeight}:${gutterWidth}`;
-  if (!cachedGutterPicture || cachedGutterKey !== gutterKey) {
-    cachedGutterKey = gutterKey;
-    cachedGutterPicture = createPicture(
+  if (!resources.cachedGutterPicture || resources.cachedGutterKey !== gutterKey) {
+    if (resources.cachedGutterPicture) {
+      (resources.cachedGutterPicture as { dispose?: () => void }).dispose?.();
+    }
+    resources.cachedGutterKey = gutterKey;
+    resources.cachedGutterPicture = createPicture(
       (canvas) => {
         drawEditorGutterToCanvas(
           canvas,
@@ -697,7 +790,7 @@ export function createEditorPictures(
 
   return {
     contentPicture,
-    gutterPicture: cachedGutterPicture,
+    gutterPicture: resources.cachedGutterPicture,
     windowTopY,
     windowLeftX,
     gutterWidth,

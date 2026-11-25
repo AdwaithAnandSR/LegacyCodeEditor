@@ -1,4 +1,3 @@
-/* eslint-disable react-hooks/immutability */
 import { useRef, useEffect, useState, useMemo, useCallback } from "react";
 import {
   StyleSheet,
@@ -31,6 +30,7 @@ import { EditorStateManager } from "./EditorStateManager";
 import {
   createEditorPictures,
   createRendererResources,
+  disposeRendererResources,
 } from "./SkiaRenderer";
 import { useEditorInput, SENTINEL } from "./useEditorInput";
 import { useEditorScroll } from "./useEditorScroll";
@@ -147,14 +147,17 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
   const canvasWidthSV = useSharedValue(0);
   const canvasHeightSV = useSharedValue(0);
   useEffect(() => {
-    canvasWidthSV.value = canvasLayout.width;
-    canvasHeightSV.value = canvasLayout.height;
+    canvasWidthSV.set(canvasLayout.width);
+    canvasHeightSV.set(canvasLayout.height);
   }, [canvasLayout.width, canvasLayout.height, canvasWidthSV, canvasHeightSV]);
 
   useEffect(() => {
     if (resources) {
-      charWidthSV.value = resources.charWidth;
+      charWidthSV.set(resources.charWidth);
     }
+    return () => {
+      disposeRendererResources(resources);
+    };
   }, [resources, charWidthSV]);
 
   // ── GPU Transforms & Dynamic Gutter Clip Rects ─────────────────────────
@@ -190,8 +193,13 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
 
   const scheduleDraw = useCallback(
     (overrideScrollX?: number, overrideScrollY?: number) => {
-      if (overrideScrollX !== undefined) pendingScrollRef.current.x = overrideScrollX;
-      if (overrideScrollY !== undefined) pendingScrollRef.current.y = overrideScrollY;
+      if (overrideScrollX !== undefined || overrideScrollY !== undefined) {
+        if (overrideScrollX !== undefined) pendingScrollRef.current.x = overrideScrollX;
+        if (overrideScrollY !== undefined) pendingScrollRef.current.y = overrideScrollY;
+      } else {
+        // An explicit invalidation without scroll overrides must read live SharedValues.
+        pendingScrollRef.current = {};
+      }
       if (animFrameRef.current !== null) return;
 
       animFrameRef.current = requestAnimationFrame(() => {
@@ -215,6 +223,8 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
           windowRange.lastLine,
           targetScrollX,
         );
+
+        stateManager.syncSyntaxRefreshTimer();
 
         const recFirstLine = Math.max(
           1,
@@ -286,8 +296,8 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
       const colShifted =
         maxScrollX.value > 0 && Math.abs(curr.col - lastRecordedFirstCol.value) >= 35;
       if (lineShifted || colShifted) {
-        lastRecordedFirstLine.value = curr.line;
-        lastRecordedFirstCol.value = curr.col;
+        lastRecordedFirstLine.set(curr.line);
+        lastRecordedFirstCol.set(curr.col);
         runOnJS(triggerWindowShift)(curr.sx, curr.sy);
       }
     },
@@ -362,7 +372,15 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
     });
 
     stateManager.setOnCursorActivity(() => {
-      cursorActivity.value = cursorActivity.value + 1;
+      cursorActivity.set((v) => v + 1);
+    });
+    stateManager.setOnProgrammaticScrollEnd(notifyUIOnJS);
+    stateManager.setOnResetScroll(() => {
+      runOnUI(() => {
+        "worklet";
+        lastRecordedFirstLine.value = 1;
+        lastRecordedFirstCol.value = 0;
+      })();
     });
 
     syncOverlays();
@@ -374,6 +392,9 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
 
     return () => {
       cleanup();
+      stateManager.setOnCursorActivity(null);
+      stateManager.setOnProgrammaticScrollEnd(null);
+      stateManager.setOnResetScroll(null);
       if (animFrameRef.current !== null) {
         cancelAnimationFrame(animFrameRef.current);
         animFrameRef.current = null;
@@ -421,7 +442,7 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
               x={0}
               y={0}
               width={gutterWidthSV}
-              height={canvasLayout.height}
+              height={canvasHeightSV}
               color={EDITOR_THEME.gutterBackground}
             />
             <Line

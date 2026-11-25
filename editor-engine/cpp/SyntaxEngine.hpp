@@ -2,6 +2,7 @@
 
 #include <string>
 #include <vector>
+#include <deque>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
@@ -57,6 +58,7 @@ public:
     );
 
     std::vector<SyntaxToken> getSyntaxTokens(int startLine, int endLine);
+    int getSyntaxStatus();
     const std::vector<std::string>& getInternalErrors() const { return internalErrors_; }
 
 private:
@@ -71,13 +73,28 @@ private:
     std::vector<std::string> internalErrors_;
 
     // Background worker state (tree_ & parser_ stay strictly JS-thread owned)
+    struct GenEdit {
+        uint64_t gen;
+        TSInputEdit edit;
+    };
     uint64_t currentGen_ = 0;
     uint64_t lastEnqueuedGen_ = 0;
+    bool bgCatchupPending_ = false;
+    std::deque<GenEdit> pendingEdits_;
+    bool pendingEditsOverflow_ = false;
+
+    // Viewport token cache (JS-thread only; invalidated whenever tree/gen changes)
+    bool cachedTokensValid_ = false;
+    uint32_t cachedMinRow_ = 0;
+    uint32_t cachedMaxRow_ = 0;
+    std::vector<SyntaxToken> cachedTokens_;
+
     std::thread bgThread_;
     std::mutex bgMutex_;
     std::condition_variable bgCv_;
     bool stopWorker_ = false;
     bool hasJob_ = false;
+    bool workerBusy_ = false;
     uint64_t jobGen_ = 0;
     std::string jobSnapshot_;
     TSTree* completedTree_ = nullptr;

@@ -1,12 +1,13 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import { GestureDetector, Gesture } from 'react-native-gesture-handler';
-import Animated, { SharedValue, 
-  useSharedValue, 
-  useAnimatedStyle, 
-  withTiming, 
+import Animated, {
+  type SharedValue,
+  useSharedValue,
+  useAnimatedStyle,
+  withTiming,
   runOnJS,
-  withSpring
+  withSpring,
 } from 'react-native-reanimated';
 import { EDITOR_THEME } from './theme';
 
@@ -23,68 +24,73 @@ const OPTION_HEIGHT = 44;
 export function SwipeButton({ label, onTap, options, width }: SwipeButtonProps) {
   const isPressed = useSharedValue(false);
   const showPopup = useSharedValue(false);
+  const popupProgress = useSharedValue(0);
   const activeIndex = useSharedValue(-1);
-
-  const handleTap = () => {
-    onTap();
-  };
-
-  const handleSelect = (index: number) => {
-    if (index >= 0 && index < options.length) {
-      options[index].onSelect();
-    }
-  };
 
   const numOptions = options.length;
   const buttonWidth = width ?? 44;
 
-  const tapGesture = Gesture.Tap()
-    .onBegin(() => {
-      "worklet";
-      isPressed.value = true;
-    })
-    .onEnd(() => {
-      "worklet";
-      runOnJS(handleTap)();
-    })
-    .onFinalize(() => {
-      "worklet";
-      isPressed.value = false;
-    });
+  const gesture = useMemo(() => {
+    const handleTap = () => {
+      onTap();
+    };
 
-  const panGesture = Gesture.Pan()
-    .activateAfterLongPress(150)
-    .onStart(() => {
-      "worklet";
-      isPressed.value = true;
-      showPopup.value = true;
-    })
-    .onUpdate((e) => {
-      "worklet";
-      const popupWidth = numOptions * OPTION_WIDTH;
-      const xInPopup = e.x + (popupWidth - buttonWidth) / 2;
-
-      if (e.y < 0 && e.y > -80) {
-        const index = Math.floor(xInPopup / OPTION_WIDTH);
-        activeIndex.value = index >= 0 && index < numOptions ? index : -1;
-      } else {
-        activeIndex.value = -1;
+    const handleSelect = (index: number) => {
+      if (index >= 0 && index < options.length) {
+        options[index].onSelect();
       }
-    })
-    .onEnd(() => {
-      "worklet";
-      if (activeIndex.value !== -1) {
-        runOnJS(handleSelect)(activeIndex.value);
-      }
-    })
-    .onFinalize(() => {
-      "worklet";
-      isPressed.value = false;
-      showPopup.value = false;
-      activeIndex.value = -1;
-    });
+    };
 
-  const gesture = Gesture.Simultaneous(tapGesture, panGesture);
+    const tapGesture = Gesture.Tap()
+      .onBegin(() => {
+        "worklet";
+        isPressed.set(true);
+      })
+      .onEnd(() => {
+        "worklet";
+        runOnJS(handleTap)();
+      })
+      .onFinalize(() => {
+        "worklet";
+        isPressed.set(false);
+      });
+
+    const panGesture = Gesture.Pan()
+      .activateAfterLongPress(150)
+      .onStart(() => {
+        "worklet";
+        isPressed.set(true);
+        showPopup.set(true);
+        popupProgress.set(withSpring(1, { damping: 18, stiffness: 260 }));
+      })
+      .onUpdate((e) => {
+        "worklet";
+        const popupWidth = numOptions * OPTION_WIDTH;
+        const xInPopup = e.x + (popupWidth - buttonWidth) / 2;
+
+        if (e.y < 0 && e.y > -80) {
+          const index = Math.floor(xInPopup / OPTION_WIDTH);
+          activeIndex.set(index >= 0 && index < numOptions ? index : -1);
+        } else {
+          activeIndex.set(-1);
+        }
+      })
+      .onEnd(() => {
+        "worklet";
+        if (activeIndex.value !== -1) {
+          runOnJS(handleSelect)(activeIndex.value);
+        }
+      })
+      .onFinalize(() => {
+        "worklet";
+        isPressed.set(false);
+        showPopup.set(false);
+        popupProgress.set(withTiming(0, { duration: 120 }));
+        activeIndex.set(-1);
+      });
+
+    return Gesture.Simultaneous(tapGesture, panGesture);
+  }, [onTap, options, numOptions, buttonWidth, isPressed, showPopup, popupProgress, activeIndex]);
 
   const buttonStyle = useAnimatedStyle(() => {
     return {
@@ -94,11 +100,12 @@ export function SwipeButton({ label, onTap, options, width }: SwipeButtonProps) 
   });
 
   const popupStyle = useAnimatedStyle(() => {
+    const p = popupProgress.value;
     return {
-      opacity: withTiming(showPopup.value ? 1 : 0, { duration: 150 }),
+      opacity: p,
       transform: [
-        { translateY: withSpring(showPopup.value ? -OPTION_HEIGHT - 10 : 0) },
-        { scale: withSpring(showPopup.value ? 1 : 0.8) }
+        { translateY: p * (-OPTION_HEIGHT - 10) },
+        { scale: 0.8 + p * 0.2 },
       ],
       pointerEvents: showPopup.value ? 'auto' : 'none',
     };

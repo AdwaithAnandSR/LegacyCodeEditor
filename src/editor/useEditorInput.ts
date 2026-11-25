@@ -36,11 +36,113 @@ function getSentinelLength(str: string): number {
   return count;
 }
 
-const SENTINEL_RUN_REGEX = /(?:\u200B\u200C|\u200C\u200B)+|\u200B+/g;
+const SENTINEL_CHAR_REGEX = /[\u200B\u200C]+/g;
 
 function stripSentinelArtifacts(str: string): string {
-  if (!str.includes("\u200B")) return str;
-  return str.replace(SENTINEL_RUN_REGEX, "");
+  if (!str.includes("\u200B") && !str.includes("\u200C")) return str;
+  return str.replace(SENTINEL_CHAR_REGEX, "");
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+export interface InputDiffResult {
+  backspaceCount: number;
+  insertText: string;
+  forceReset: boolean;
+}
+
+/**
+ * Pure diff between the previous OS TextInput string and the new string,
+ * safe against sentinel characters and mid-buffer caret placement (e.g. spacebar slide).
+ */
+export function computeSentinelDiff(
+  prevStr: string,
+  text: string,
+  prevCaretOffset: number = prevStr.length,
+): InputDiffResult {
+  if (text === "") {
+    return { backspaceCount: 1, insertText: "", forceReset: true };
+  }
+
+  const prevSentinelLen = getSentinelLength(prevStr);
+
+  // Pure suffix deletion when caret was at the end of prevStr
+  if (
+    prevCaretOffset >= prevStr.length &&
+    prevStr.startsWith(text) &&
+    text.length < prevStr.length
+  ) {
+    if (prevStr.length > 180) {
+      return { backspaceCount: 1, insertText: "", forceReset: true };
+    }
+    const nonSentinelDeleted = Math.max(0, prevStr.length - Math.max(text.length, prevSentinelLen));
+    const sentinelDeleted = text.length < prevSentinelLen ? 1 : 0;
+    const deletedCount = Math.max(1, nonSentinelDeleted + sentinelDeleted);
+    return {
+      backspaceCount: deletedCount,
+      insertText: "",
+      forceReset: text.length < 50,
+    };
+  }
+
+  const minLen = Math.min(prevStr.length, text.length);
+  let commonPrefix = 0;
+  while (commonPrefix < minLen && prevStr[commonPrefix] === text[commonPrefix]) {
+    commonPrefix++;
+  }
+  if (commonPrefix > 0 && isHighSurrogate(prevStr.charCodeAt(commonPrefix - 1))) {
+    commonPrefix--;
+  }
+
+  if (prevStr.length > 180 && commonPrefix < prevSentinelLen) {
+    const textSentLen = getSentinelLength(text);
+    return {
+      backspaceCount: textSentLen > 0 && textSentLen < prevSentinelLen ? 1 : 0,
+      insertText: stripSentinelArtifacts(text),
+      forceReset: true,
+    };
+  }
+
+  const maxSuffix = minLen - commonPrefix;
+  let commonSuffix = 0;
+  while (
+    commonSuffix < maxSuffix &&
+    prevStr[prevStr.length - 1 - commonSuffix] === text[text.length - 1 - commonSuffix]
+  ) {
+    commonSuffix++;
+  }
+  if (commonSuffix > 0) {
+    const pIdx = prevStr.length - commonSuffix;
+    if (
+      isLowSurrogate(prevStr.charCodeAt(pIdx)) &&
+      pIdx - 1 >= commonPrefix &&
+      isHighSurrogate(prevStr.charCodeAt(pIdx - 1))
+    ) {
+      commonSuffix--;
+    }
+  }
+
+  const deletedSlice = prevStr.slice(commonPrefix, prevStr.length - commonSuffix);
+  const insertedSlice = text.slice(commonPrefix, text.length - commonSuffix);
+
+  const insertText = stripSentinelArtifacts(insertedSlice);
+  const deletedNonSent = stripSentinelArtifacts(deletedSlice).length;
+  const deletedHasSent = deletedSlice.length > deletedNonSent;
+  const backspaceCount = deletedNonSent + (deletedHasSent && deletedNonSent === 0 ? 1 : 0);
+
+  const forceReset =
+    commonPrefix < prevSentinelLen ||
+    commonSuffix > 0 ||
+    prevCaretOffset < prevStr.length ||
+    text.length > 180;
+
+  return { backspaceCount, insertText, forceReset };
 }
 
 export function useEditorInput(stateManager: EditorStateManager) {
@@ -52,6 +154,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
   const lastTextRef = useRef<string>(SENTINEL_A);
   const nativeTextRef = useRef<string>(SENTINEL_A); // Tracks the true OS buffer
   const lastSelectionRef = useRef<number>(SENTINEL_A.length);
+  const pendingResetTargetRef = useRef<number | null>(null);
   const suppressSelectionUntilRef = useRef<number>(0);
   
   const isKeyboardVisible = useRef(false);
@@ -103,6 +206,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
     // or if the input isn't fully controlled.
     const len = sentinelRef.current.length;
     lastSelectionRef.current = len;
+    pendingResetTargetRef.current = len;
     suppressSelectionUntilRef.current = Date.now() + 80;
     inputRef.current?.setNativeProps({
       text: sentinelRef.current,
@@ -120,110 +224,44 @@ export function useEditorInput(stateManager: EditorStateManager) {
   }, [stateManager, clearInput]);
 
   const handleTextChange = (text: string) => {
-      if (text === "") {
-        // OS respected clear and then user backspaced the sentinel
-        stateManager.backspace(1);
-        clearInput();
-        return;
-      }
+    if (text === "") {
+      // OS respected clear and then user backspaced the sentinel
+      stateManager.backspace(1);
+      clearInput();
+      return;
+    }
 
-      let prevStr = lastTextRef.current;
+    let prevStr = lastTextRef.current;
 
-      // If the OS ignored our clearInput() asynchronously, it will still use the old sentinel
-      const textSentinel = getSentinelType(text);
-      const prevSentinel = getSentinelType(prevStr);
-      if (textSentinel && prevSentinel && textSentinel !== prevSentinel) {
-        prevStr = nativeTextRef.current;
-      }
+    // If the OS ignored our clearInput() asynchronously, it will still use the old sentinel
+    const textSentinel = getSentinelType(text);
+    const prevSentinel = getSentinelType(prevStr);
+    if (textSentinel && prevSentinel && textSentinel !== prevSentinel) {
+      prevStr = nativeTextRef.current;
+    }
 
-      const prevSentinelLen = getSentinelLength(prevStr);
+    const { backspaceCount, insertText, forceReset } = computeSentinelDiff(
+      prevStr,
+      text,
+      lastSelectionRef.current,
+    );
 
-      // Pure deletion: new text is a prefix of the previous text
-      if (prevStr.startsWith(text) && text.length < prevStr.length) {
-        // Guard against stale multi-KB nativeTextRef after a large OS keyboard paste
-        if (prevStr.length > 180) {
-          stateManager.backspace(1);
-          clearInput();
-          return;
-        }
-        // Never count invisible sentinel chars as multiple document deletions:
-        // Android IMEs can chunk-delete 20-100 zero-width chars on a single backspace.
-        const nonSentinelDeleted = Math.max(0, prevStr.length - Math.max(text.length, prevSentinelLen));
-        const sentinelDeleted = text.length < prevSentinelLen ? 1 : 0;
-        const deletedCount = Math.max(1, nonSentinelDeleted + sentinelDeleted);
+    if (backspaceCount > 0 && insertText.length > 0) {
+      stateManager.replaceBeforeCursor(backspaceCount, insertText);
+    } else if (backspaceCount > 0) {
+      stateManager.backspace(backspaceCount);
+    } else if (insertText.length > 0) {
+      stateManager.insertAtCursor(insertText);
+    }
 
-        stateManager.backspace(deletedCount);
-        lastTextRef.current = text;
-        nativeTextRef.current = text;
-        lastSelectionRef.current = text.length;
-        // Re-arm sentinel when it drops below 50 chars to avoid running out
-        if (text.length < 50) {
-          clearInput();
-        }
-        return;
-      }
+    lastTextRef.current = text;
+    nativeTextRef.current = text;
+    lastSelectionRef.current = text.length;
 
-      const minLen = Math.min(prevStr.length, text.length);
-
-      // Fast-path skip over intact sentinel prefix when both strings share the same sentinel
-      let commonLen =
-        textSentinel && textSentinel === prevSentinel && minLen >= prevSentinelLen
-          ? prevSentinelLen
-          : 0;
-
-      while (commonLen < minLen && prevStr[commonLen] === text[commonLen]) {
-        commonLen++;
-      }
-      // Never split a surrogate pair: if the common prefix ends on a high surrogate the two texts
-      // differ only in the low surrogate (e.g. the keyboard swaps one emoji for another).
-      if (commonLen > 0) {
-        const lastCommon = prevStr.charCodeAt(commonLen - 1);
-        if (lastCommon >= 0xd800 && lastCommon <= 0xdbff) commonLen--;
-      }
-
-      let diffStr = "";
-      let backspaceCount = 0;
-      let forceReset = false;
-
-      if (commonLen < prevSentinelLen) {
-        const textSentLen = getSentinelLength(text);
-        const nonSentinelTail = prevStr.length > 180 ? 0 : Math.max(0, prevStr.length - prevSentinelLen);
-        if (textSentLen > 0) {
-          // Never count invisible sentinel characters toward backspaceCount
-          backspaceCount = nonSentinelTail + (textSentLen < prevSentinelLen ? 1 : 0);
-          diffStr = stripSentinelArtifacts(text.substring(textSentLen));
-        } else {
-          // Cursor jumped before sentinel (e.g. index 0); strip sentinel suffix cleanly
-          backspaceCount = nonSentinelTail;
-          diffStr = stripSentinelArtifacts(text);
-        }
-        forceReset = true;
-      } else {
-        backspaceCount = prevStr.length - commonLen;
-        diffStr = stripSentinelArtifacts(text.substring(commonLen));
-        if (text.length > 180) {
-          forceReset = true;
-        }
-      }
-
-      // Apply the diff to our engine atomically
-      if (backspaceCount > 0 && diffStr.length > 0) {
-        stateManager.replaceBeforeCursor(backspaceCount, diffStr);
-      } else if (backspaceCount > 0) {
-        stateManager.backspace(backspaceCount);
-      } else if (diffStr.length > 0) {
-        stateManager.insertAtCursor(diffStr);
-      }
-
-      // Sync refs
-      lastTextRef.current = text;
-      nativeTextRef.current = text;
-      lastSelectionRef.current = text.length;
-
-      if (forceReset) {
-        clearInput();
-      }
-    };
+    if (forceReset) {
+      clearInput();
+    }
+  };
 
   const handleKeyPress = (e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
       const { key } = e.nativeEvent;
@@ -233,6 +271,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
         case "ArrowLeft":
           if (normSel) {
             stateManager.setCursor(normSel.startLine, normSel.startColumn);
+            clearInput();
             stateManager.scrollToCursor();
             stateManager.invalidate();
           } else {
@@ -242,6 +281,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
         case "ArrowRight":
           if (normSel) {
             stateManager.setCursor(normSel.endLine, normSel.endColumn);
+            clearInput();
             stateManager.scrollToCursor();
             stateManager.invalidate();
           } else {
@@ -271,32 +311,37 @@ export function useEditorInput(stateManager: EditorStateManager) {
   ) => {
     const { start, end } = e.nativeEvent.selection;
     if (start !== end) return;
-    if (Date.now() < suppressSelectionUntilRef.current) {
-      lastSelectionRef.current = start;
-      return;
+
+    const now = Date.now();
+    if (pendingResetTargetRef.current !== null) {
+      if (start === pendingResetTargetRef.current) {
+        pendingResetTargetRef.current = null;
+        suppressSelectionUntilRef.current = 0;
+        lastSelectionRef.current = start;
+        return;
+      }
+      if (now < suppressSelectionUntilRef.current) {
+        return;
+      }
+      pendingResetTargetRef.current = null;
     }
+
+    const maxKnownLen = Math.max(nativeTextRef.current.length, lastTextRef.current.length);
+    if (start > maxKnownLen) return;
 
     const prev = lastSelectionRef.current;
     if (start === prev) return;
 
     const delta = start - prev;
-    lastSelectionRef.current = start;
 
-    // Ignore large jumps caused by OS buffer resets or focus restoration
-    if (Math.abs(delta) > 20) {
+    // Ignore OS focus/buffer resets (e.g. jump to 0 or huge non-slide jump)
+    if ((start === 0 && prev > 20) || Math.abs(delta) > 40) {
       clearInput();
       return;
     }
 
-    if (delta < 0) {
-      for (let i = 0; i < -delta; i++) {
-        stateManager.moveCursorLeft(true);
-      }
-    } else {
-      for (let i = 0; i < delta; i++) {
-        stateManager.moveCursorRight(true);
-      }
-    }
+    lastSelectionRef.current = start;
+    stateManager.moveCursorHorizontal(delta, true);
 
     // Re-arm sentinel if the user swiped near the left edge
     if (start < 20) {
