@@ -2,6 +2,10 @@
 
 #include <string>
 #include <vector>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <cstdint>
 #include <tree_sitter/api.h>
 #include "HybridEditorEngineSpec.hpp"
 
@@ -15,7 +19,8 @@ class SyntaxEngine {
 public:
     static constexpr size_t MAX_PARSE_BYTES = 2 * 1024 * 1024;       // 2 MB
     static constexpr size_t MAX_TOKENIZE_LINE_BYTES = 16 * 1024;     // 16 KB per line
-    static constexpr uint64_t PARSE_TIMEOUT_MICROS = 250000;         // 250 ms budget for large/initial parses
+    static constexpr size_t SYNC_FULL_PARSE_BYTES = 64 * 1024;       // 64 KB sync threshold
+    static constexpr uint64_t PARSE_TIMEOUT_MICROS = 8000;           // 8 ms JS-thread frame budget
 
     explicit SyntaxEngine(const PieceTable* pieceTable);
     ~SyntaxEngine();
@@ -65,6 +70,22 @@ private:
     std::vector<int> capturePriorities_;
     std::vector<std::string> internalErrors_;
 
+    // Background worker state (tree_ & parser_ stay strictly JS-thread owned)
+    uint64_t currentGen_ = 0;
+    uint64_t lastEnqueuedGen_ = 0;
+    std::thread bgThread_;
+    std::mutex bgMutex_;
+    std::condition_variable bgCv_;
+    bool stopWorker_ = false;
+    bool hasJob_ = false;
+    uint64_t jobGen_ = 0;
+    std::string jobSnapshot_;
+    TSTree* completedTree_ = nullptr;
+    uint64_t completedGen_ = 0;
+
+    void workerLoop();
+    void enqueueBackgroundParse();
+    void adoptCompletedTree();
     std::vector<SyntaxToken> tokenizeViewportFallback(int startLine, int endLine);
     static const char* readCallback(void* payload, uint32_t byte_index, TSPoint position, uint32_t* bytes_read);
 };

@@ -109,9 +109,20 @@ SyntaxEngine::SyntaxEngine(const PieceTable* pieceTable) : pieceTable_(pieceTabl
             capturePriorities_[i] = getCapturePriority(captureNames_[i]);
         }
     }
+    bgThread_ = std::thread(&SyntaxEngine::workerLoop, this);
 }
 
 SyntaxEngine::~SyntaxEngine() {
+    {
+        std::lock_guard<std::mutex> lock(bgMutex_);
+        stopWorker_ = true;
+        hasJob_ = false;
+    }
+    bgCv_.notify_one();
+    if (bgThread_.joinable()) {
+        bgThread_.join();
+    }
+    if (completedTree_) ts_tree_delete(completedTree_);
     if (query_) ts_query_delete(query_);
     if (tree_) ts_tree_delete(tree_);
     if (parser_) ts_parser_delete(parser_);
@@ -134,10 +145,99 @@ const char* SyntaxEngine::readCallback(void* payload, uint32_t byte_index, TSPoi
     return chunk.first;
 }
 
+void SyntaxEngine::workerLoop() {
+    TSParser* bgParser = ts_parser_new();
+    ts_parser_set_language(bgParser, tree_sitter_javascript());
+    ts_parser_set_timeout_micros(bgParser, 0); // Unlimited budget off the JS thread
+
+    while (true) {
+        std::string snapshot;
+        uint64_t gen = 0;
+        {
+            std::unique_lock<std::mutex> lock(bgMutex_);
+            bgCv_.wait(lock, [this]() { return stopWorker_ || hasJob_; });
+            if (stopWorker_) break;
+            snapshot = std::move(jobSnapshot_);
+            gen = jobGen_;
+            hasJob_ = false;
+        }
+
+        ts_parser_reset(bgParser);
+        TSTree* parsed = ts_parser_parse_string(
+            bgParser,
+            nullptr,
+            snapshot.data(),
+            static_cast<uint32_t>(snapshot.size())
+        );
+
+        std::lock_guard<std::mutex> lock(bgMutex_);
+        if (stopWorker_ || (hasJob_ && jobGen_ > gen)) {
+            if (parsed) ts_tree_delete(parsed);
+            continue;
+        }
+        if (completedTree_) {
+            ts_tree_delete(completedTree_);
+            completedTree_ = nullptr;
+        }
+        if (parsed) {
+            completedTree_ = parsed;
+            completedGen_ = gen;
+        }
+    }
+
+    ts_parser_delete(bgParser);
+}
+
+void SyntaxEngine::enqueueBackgroundParse() {
+    if (!pieceTable_ || pieceTable_->length() > MAX_PARSE_BYTES) return;
+    if (lastEnqueuedGen_ == currentGen_) return;
+    lastEnqueuedGen_ = currentGen_;
+
+    std::string snapshot = pieceTable_->getText();
+    {
+        std::lock_guard<std::mutex> lock(bgMutex_);
+        jobSnapshot_ = std::move(snapshot);
+        jobGen_ = currentGen_;
+        hasJob_ = true;
+    }
+    bgCv_.notify_one();
+}
+
+void SyntaxEngine::adoptCompletedTree() {
+    TSTree* ready = nullptr;
+    uint64_t readyGen = 0;
+    {
+        std::lock_guard<std::mutex> lock(bgMutex_);
+        if (completedTree_) {
+            ready = completedTree_;
+            readyGen = completedGen_;
+            completedTree_ = nullptr;
+        }
+    }
+    if (!ready) return;
+
+    if (readyGen == currentGen_) {
+        if (tree_) ts_tree_delete(tree_);
+        tree_ = ready;
+        hasDirtyTree_ = false;
+    } else {
+        // Stale parse from an earlier edit generation
+        ts_tree_delete(ready);
+    }
+}
+
 void SyntaxEngine::parseFull() {
+    ++currentGen_;
     if (tree_) {
         ts_tree_delete(tree_);
         tree_ = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(bgMutex_);
+        if (completedTree_) {
+            ts_tree_delete(completedTree_);
+            completedTree_ = nullptr;
+        }
     }
     hasDirtyTree_ = false;
 
@@ -147,6 +247,12 @@ void SyntaxEngine::parseFull() {
     }
     syntaxDisabledForLargeDoc_ = false;
 
+    if (pieceTable_->length() > SYNC_FULL_PARSE_BYTES) {
+        hasDirtyTree_ = true;
+        enqueueBackgroundParse();
+        return;
+    }
+
     ts_parser_reset(parser_);
     TSInput input;
     input.payload = this;
@@ -155,8 +261,9 @@ void SyntaxEngine::parseFull() {
 
     tree_ = ts_parser_parse(parser_, nullptr, input);
     if (!tree_) {
-        // Timed out: leave tree_ null so viewport fallback highlights visible lines without permanent lockout
         ts_parser_reset(parser_);
+        hasDirtyTree_ = true;
+        enqueueBackgroundParse();
     }
 }
 
@@ -179,6 +286,7 @@ void SyntaxEngine::applyEditOnly(
     TSPoint oldEndPoint,
     TSPoint newEndPoint
 ) {
+    ++currentGen_;
     if (!pieceTable_) return;
     if (pieceTable_->length() > MAX_PARSE_BYTES) {
         if (tree_) {
@@ -189,7 +297,6 @@ void SyntaxEngine::applyEditOnly(
         hasDirtyTree_ = false;
         return;
     }
-    // Recover automatically if edits/undo brought the document back under MAX_PARSE_BYTES
     if (syntaxDisabledForLargeDoc_) {
         syntaxDisabledForLargeDoc_ = false;
         hasDirtyTree_ = true;
@@ -214,7 +321,6 @@ void SyntaxEngine::applyEditOnly(
 
 void SyntaxEngine::reparseEditedTree() {
     if (!hasDirtyTree_) return;
-    hasDirtyTree_ = false;
 
     if (!pieceTable_ || pieceTable_->length() > MAX_PARSE_BYTES) {
         if (tree_) {
@@ -222,15 +328,21 @@ void SyntaxEngine::reparseEditedTree() {
             tree_ = nullptr;
         }
         syntaxDisabledForLargeDoc_ = true;
+        hasDirtyTree_ = false;
         return;
     }
     syntaxDisabledForLargeDoc_ = false;
 
     if (!tree_) {
-        parseFull();
+        if (pieceTable_->length() > SYNC_FULL_PARSE_BYTES) {
+            enqueueBackgroundParse();
+        } else {
+            parseFull();
+        }
         return;
     }
 
+    hasDirtyTree_ = false;
     TSInput input;
     input.payload = this;
     input.read = readCallback;
@@ -241,10 +353,12 @@ void SyntaxEngine::reparseEditedTree() {
         ts_tree_delete(tree_);
         tree_ = new_tree;
     } else {
-        // Parse timed out; release stale tree so viewport fallback takes over cleanly
+        // Exceeded 8 ms frame budget: offload full parse to background worker
         ts_tree_delete(tree_);
         tree_ = nullptr;
         ts_parser_reset(parser_);
+        hasDirtyTree_ = true;
+        enqueueBackgroundParse();
     }
 }
 
@@ -268,6 +382,7 @@ void SyntaxEngine::applyEditAndParse(
 std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLine) {
     std::vector<SyntaxToken> tokens;
     if (!pieceTable_) return tokens;
+    adoptCompletedTree();
     if (syntaxDisabledForLargeDoc_ || !query_) {
         return tokenizeViewportFallback(startLine, endLine);
     }

@@ -423,11 +423,9 @@ export class EditorStateManager {
     return this._cachedLineCount;
   }
 
-  /** Normalize incoming newlines to match the document's active lineEnding. */
+  /** Newline normalization is now handled in C++ inside HybridEditorEngine (zero JS regex stall). */
   private normalizeNewlines(text: string): string {
-    if (!text.includes("\r") && !text.includes("\n")) return text;
-    const eol = this.engine.lineEnding === "crlf" ? "\r\n" : "\n";
-    return text.replace(/\r\n|\r|\n/g, eol);
+    return text;
   }
 
   /** Dynamic gutter width that expands cleanly for 100k / 1M+ line files. */

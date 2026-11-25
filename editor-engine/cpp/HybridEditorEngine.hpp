@@ -1335,6 +1335,44 @@ private:
         return (lineEnding_ == LineEnding::CRLF) ? "\r\n" : "\n";
     }
 
+    std::string normalizeNewlines(const std::string& text) const {
+        const bool wantCrlf = (lineEnding_ == LineEnding::CRLF);
+        if (!wantCrlf) {
+            if (text.find('\r') == std::string::npos) return text;
+            std::string out;
+            out.reserve(text.size());
+            for (size_t i = 0; i < text.size(); ++i) {
+                if (text[i] == '\r') {
+                    if (i + 1 < text.size() && text[i + 1] == '\n') {
+                        continue;
+                    }
+                    out.push_back('\n');
+                } else {
+                    out.push_back(text[i]);
+                }
+            }
+            return out;
+        }
+        if (text.find('\r') == std::string::npos && text.find('\n') == std::string::npos) {
+            return text;
+        }
+        std::string out;
+        out.reserve(text.size() + 16);
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (text[i] == '\r') {
+                out.append("\r\n");
+                if (i + 1 < text.size() && text[i + 1] == '\n') {
+                    ++i;
+                }
+            } else if (text[i] == '\n') {
+                out.append("\r\n");
+            } else {
+                out.push_back(text[i]);
+            }
+        }
+        return out;
+    }
+
     std::string computeHash(const std::string& content) const {
         uint64_t hash = 14695981039346656037ULL;
         for (char c : content) {
@@ -1463,13 +1501,14 @@ public:
         if (text.empty()) {
             return clampPosition(line, column);
         }
+        const std::string normalized = normalizeNewlines(text);
         size_t offset = toOffset(line, column);
         TSPoint startPt = pieceTable_.byteOffsetToTSPoint(offset);
 
-        recordEdit(offset, "", text);
-        pieceTable_.insert(offset, text);
+        recordEdit(offset, "", normalized);
+        pieceTable_.insert(offset, normalized);
 
-        size_t newOffset = offset + text.size();
+        size_t newOffset = offset + normalized.size();
         TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOffset);
         if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPt, startPt, newPt);
         return toPosition(newOffset);
@@ -1507,22 +1546,23 @@ public:
         if (norm.startLine == norm.endLine && norm.startColumn == norm.endColumn && newText.empty()) {
             return CursorPosition{norm.startLine, norm.startColumn};
         }
+        const std::string normalized = normalizeNewlines(newText);
         size_t startOff = toOffset(norm.startLine, norm.startColumn);
         size_t endOff = toOffset(norm.endLine, norm.endColumn);
         TSPoint startPt = pieceTable_.byteOffsetToTSPoint(startOff);
         TSPoint oldEndPt = (endOff > startOff) ? pieceTable_.byteOffsetToTSPoint(endOff) : startPt;
 
         std::string deleted = (endOff > startOff) ? pieceTable_.getRange(startOff, endOff) : "";
-        recordEdit(startOff, deleted, newText);
+        recordEdit(startOff, deleted, normalized);
 
         if (endOff > startOff) {
             pieceTable_.remove(startOff, endOff - startOff);
         }
-        if (!newText.empty()) {
-            pieceTable_.insert(startOff, newText);
+        if (!normalized.empty()) {
+            pieceTable_.insert(startOff, normalized);
         }
 
-        size_t newOffset = startOff + newText.size();
+        size_t newOffset = startOff + normalized.size();
         TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOffset);
         if (syntaxEngine_) syntaxEngine_->markDirtyEdit(startOff, endOff, newOffset, startPt, oldEndPt, newPt);
         return toPosition(newOffset);
@@ -1753,9 +1793,8 @@ public:
         std::vector<SearchResult> results;
         if (query.empty()) return results;
 
-        std::string content = pieceTable_.getText();
-
         if (isRegex) {
+            std::string content = pieceTable_.getText();
             try {
                 auto flags = std::regex::ECMAScript | std::regex::multiline;
                 if (!caseSensitive) flags |= std::regex::icase;
@@ -1789,7 +1828,7 @@ public:
             }
         } else {
             const size_t qLen = query.size();
-            const size_t cLen = content.size();
+            const size_t cLen = pieceTable_.length();
             if (qLen <= cLen) {
                 auto charEq = [caseSensitive](char a, char b) -> bool {
                     if (caseSensitive) return a == b;
@@ -1797,41 +1836,56 @@ public:
                            std::tolower(static_cast<unsigned char>(b));
                 };
 
-                size_t pos = 0;
-                while (pos + qLen <= cLen) {
-                    if (results.size() >= searchCap_) break;
+                constexpr size_t BASE_CHUNK = 65536;
+                const size_t stepChunk = std::max(BASE_CHUNK, qLen * 2);
+                size_t docPos = 0;
 
-                    bool matched = true;
-                    for (size_t k = 0; k < qLen; ++k) {
-                        if (!charEq(content[pos + k], query[k])) {
-                            matched = false;
-                            break;
+                while (docPos + qLen <= cLen && results.size() < searchCap_) {
+                    const size_t winStart = (docPos > 0) ? (docPos - 1) : 0;
+                    const size_t chunkEnd = std::min(cLen, docPos + stepChunk);
+                    const size_t winEnd = std::min(cLen, chunkEnd + qLen + 1);
+                    std::string buf = pieceTable_.getRange(winStart, winEnd);
+
+                    size_t rel = docPos - winStart;
+                    while (winStart + rel < chunkEnd && rel + qLen <= buf.size()) {
+                        if (results.size() >= searchCap_) break;
+
+                        bool matched = true;
+                        for (size_t k = 0; k < qLen; ++k) {
+                            if (!charEq(buf[rel + k], query[k])) {
+                                matched = false;
+                                break;
+                            }
                         }
-                    }
 
-                    if (!matched) {
-                        pos++;
-                        continue;
-                    }
-
-                    if (wholeWord) {
-                        bool leftOk = (pos == 0) || !isWordChar(content[pos - 1]);
-                        bool rightOk = (pos + qLen >= cLen) || !isWordChar(content[pos + qLen]);
-                        if (!leftOk || !rightOk) {
-                            pos++;
+                        if (!matched) {
+                            rel++;
                             continue;
                         }
+
+                        const size_t absPos = winStart + rel;
+                        if (wholeWord) {
+                            bool leftOk = (absPos == 0) || !isWordChar(buf[rel - 1]);
+                            bool rightOk = (absPos + qLen >= cLen) ||
+                                           (rel + qLen < buf.size() && !isWordChar(buf[rel + qLen]));
+                            if (!leftOk || !rightOk) {
+                                rel++;
+                                continue;
+                            }
+                        }
+
+                        CursorPosition startPos = toPosition(absPos);
+                        CursorPosition endPos = toPosition(absPos + qLen);
+
+                        results.push_back(SearchResult{
+                            TextRange{startPos.line, startPos.column, endPos.line, endPos.column},
+                            buf.substr(rel, qLen)
+                        });
+
+                        rel += qLen;
                     }
 
-                    CursorPosition startPos = toPosition(pos);
-                    CursorPosition endPos = toPosition(pos + qLen);
-
-                    results.push_back(SearchResult{
-                        TextRange{startPos.line, startPos.column, endPos.line, endPos.column},
-                        content.substr(pos, qLen)
-                    });
-
-                    pos += qLen;
+                    docPos = std::max(chunkEnd, winStart + rel);
                 }
             }
         }
