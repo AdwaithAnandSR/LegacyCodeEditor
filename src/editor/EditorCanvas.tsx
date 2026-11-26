@@ -405,7 +405,7 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stateManager, resources, scheduleDraw]);
 
-  const { inputRef, handleTextChange, handleKeyPress, handleSelectionChange, focus } =
+  const { inputRef, handleChange, handleKeyPress, handleSelectionChange, focus } =
     useEditorInput(stateManager);
 
   const { gesture } = useEditorScroll({
@@ -475,7 +475,7 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
               ref={inputRef}
               style={styles.ghostInput}
               defaultValue={SENTINEL}
-              onChangeText={handleTextChange}
+              onChange={handleChange}
               onKeyPress={handleKeyPress}
               onSelectionChange={handleSelectionChange}
               autoCapitalize="none"

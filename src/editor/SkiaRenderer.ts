@@ -14,9 +14,11 @@ import {
 } from "@shopify/react-native-skia";
 import type { EditorStateManager } from "./EditorStateManager";
 import {
+  cellsToColumn,
   columnToCells,
   expandTabs,
   lineWidthCells,
+  nextGraphemeColumn,
   setEmojiCells,
   EMOJI_CELLS_MAX,
   snapToGraphemeBoundary,
@@ -41,6 +43,10 @@ function adjustTokensForTabs(rawLine: string, tokens: SyntaxToken[]): SyntaxToke
   const len = rawLine.length;
 
   const advanceTo = (target: number): number => {
+    if (target < rawIdx) {
+      rawIdx = 0;
+      visCol = 0;
+    }
     const clamped = Math.min(target, len);
     while (rawIdx < clamped) {
       if (rawLine.charCodeAt(rawIdx) === 9) {
@@ -94,11 +100,11 @@ function hashLineTokens(tokens: SyntaxToken[] | undefined, safeStart: number): n
     h = Math.imul(h ^ (t.startColumn - safeStart), 16777619);
     h = Math.imul(h ^ (t.endColumn - safeStart), 16777619);
     const type = t.tokenType;
-    const c0 = type.length > 0 ? type.charCodeAt(0) : 0;
-    const c1 = type.length > 1 ? type.charCodeAt(1) : 0;
-    h = Math.imul(h ^ ((c0 << 8) | c1), 16777619);
+    for (let j = 0; j < type.length; j++) {
+      h = Math.imul(h ^ type.charCodeAt(j), 16777619);
+    }
   }
-  return h >>> 0;
+  return (h >>> 0) || 1;
 }
 
 // ── Cached Paints & Styles ───────────────────────────────────────────────────
@@ -165,10 +171,31 @@ export interface SkiaRendererResources {
   charWidth: number;
   baselineOffset: number;
   gutterFont: SkFont | null;
+  gutterFontInitialized: boolean;
   lineParagraphCache: Map<string, SkParagraph>;
   lineNumberCache: Map<string, SkParagraph>;
   cachedGutterPicture: SkPicture | null;
   cachedGutterKey: string;
+}
+
+function createGutterFont(fontProvider: SkTypefaceFontProvider): SkFont | null {
+  try {
+    const typeface = fontProvider.matchFamilyStyle(EDITOR_THEME.fontFamily, FontStyle.Normal);
+    if (typeface) {
+      return Skia.Font(typeface, EDITOR_THEME.fontSize);
+    }
+  } catch {
+    // Fall back to SkParagraph gutter rendering when SkFont creation fails
+  }
+  return null;
+}
+
+function ensureGutterFont(resources: SkiaRendererResources): SkFont | null {
+  if (!resources.gutterFontInitialized) {
+    resources.gutterFont = createGutterFont(resources.fontProvider);
+    resources.gutterFontInitialized = true;
+  }
+  return resources.gutterFont;
 }
 
 function measureFontMetrics(fontProvider: SkTypefaceFontProvider): {
@@ -212,21 +239,12 @@ export function createRendererResources(
   const { charWidth, baselineOffset } = measureFontMetrics(fontProvider);
   setEmojiCells(measureEmojiCells(fontProvider, charWidth));
 
-  let gutterFont: SkFont | null = null;
-  try {
-    const typeface = fontProvider.matchFamilyStyle(EDITOR_THEME.fontFamily, FontStyle.Normal);
-    if (typeface) {
-      gutterFont = Skia.Font(typeface, EDITOR_THEME.fontSize);
-    }
-  } catch {
-    gutterFont = null;
-  }
-
   return {
     fontProvider,
     charWidth,
     baselineOffset,
-    gutterFont,
+    gutterFont: createGutterFont(fontProvider),
+    gutterFontInitialized: true,
     lineParagraphCache: new Map(),
     lineNumberCache: new Map(),
     cachedGutterPicture: null,
@@ -246,15 +264,16 @@ export function disposeRendererResources(resources: SkiaRendererResources | null
   }
   resources.lineNumberCache.clear();
 
-  if (resources.cachedGutterPicture) {
-    (resources.cachedGutterPicture as { dispose?: () => void }).dispose?.();
-    resources.cachedGutterPicture = null;
-    resources.cachedGutterKey = "";
-  }
+  // Never manually dispose cachedGutterPicture here: gutterPictureSV may still hold a
+  // reference to it on the Reanimated UI thread; dropping JS refs lets JSI GC release it safely.
+  resources.cachedGutterPicture = null;
+  resources.cachedGutterKey = "";
+
   if (resources.gutterFont) {
     (resources.gutterFont as { dispose?: () => void }).dispose?.();
     resources.gutterFont = null;
   }
+  resources.gutterFontInitialized = false;
 }
 
 // ── True LRU Paragraph Caches (scoped per renderer lifecycle) ─────────────
@@ -307,7 +326,7 @@ function getCachedLineParagraph(
     let currentIdx = 0;
     for (let i = 0; i < tokens.length; i++) {
       const token = tokens[i];
-      const tStart = Math.max(0, token.startColumn - safeStart);
+      const tStart = Math.max(currentIdx, token.startColumn - safeStart);
       const tEnd = Math.min(text.length, token.endColumn - safeStart);
 
       if (tEnd <= tStart || tStart >= text.length) continue;
@@ -394,7 +413,10 @@ function fetchWindowedLines(
     const lineLen = lengths[i] ?? 0;
     if (lineLen > LONG_LINE_THRESHOLD) {
       const lineNum = firstLine + i;
-      const sCol = Math.min(windowStartCol, lineLen);
+      const rawStart = Math.min(windowStartCol, lineLen);
+      const sCol = rawStart > 0
+        ? state.engine.getPositionAt(state.engine.getOffsetAt(lineNum, rawStart)).column
+        : 0;
       const eCol = Math.min(lineLen, sCol + windowColCount);
       const slice =
         eCol > sCol
@@ -571,9 +593,19 @@ function drawEditorContentToCanvas(
       }
       if (entry.rawText.length === 0) continue;
 
-      const safeInnerStart = snapToGraphemeBoundary(entry.rawText, 0);
+      let safeInnerStart = snapToGraphemeBoundary(entry.rawText, 0);
+      if (safeInnerStart < entry.rawText.length) {
+        const firstCode = entry.rawText.charCodeAt(safeInnerStart);
+        if (firstCode >= 0xdc00 && firstCode <= 0xdfff) safeInnerStart++;
+      }
+      let safeInnerEnd = entry.rawText.length;
+      if (safeInnerEnd > safeInnerStart) {
+        const lastCode = entry.rawText.charCodeAt(safeInnerEnd - 1);
+        if (lastCode >= 0xd800 && lastCode <= 0xdbff) safeInnerEnd--;
+      }
+      if (safeInnerEnd <= safeInnerStart) continue;
       // Keep 1 cell per '\t' on >4096-char fallback lines to match EditorStateManager column math
-      const renderText = entry.rawText.substring(safeInnerStart).replace(/\t/g, " ");
+      const renderText = entry.rawText.substring(safeInnerStart, safeInnerEnd).replace(/\t/g, " ");
       const docX = gutterWidth + contentPaddingLeft + (entry.sliceStart + safeInnerStart) * charWidth;
       const localX = docX - windowLeftX;
       const para = getCachedLineParagraph(resources, renderText);
@@ -603,11 +635,13 @@ function drawEditorContentToCanvas(
     let docX = gutterWidth + contentPaddingLeft;
 
     if (lineText.length > windowColCount && charWidth > 0) {
-      safeStart = snapToGraphemeBoundary(lineText, Math.min(windowStartCol, lineText.length));
-      const safeEnd = snapToGraphemeBoundary(
-        lineText,
-        Math.min(lineText.length, safeStart + windowColCount),
-      );
+      const targetStart = windowStartCol > 0 ? cellsToColumn(lineText, windowStartCol, TAB_SIZE) : 0;
+      safeStart = snapToGraphemeBoundary(lineText, Math.min(targetStart, lineText.length));
+      const targetEnd = cellsToColumn(lineText, windowStartCol + windowColCount, TAB_SIZE);
+      let safeEnd = snapToGraphemeBoundary(lineText, Math.min(lineText.length, targetEnd));
+      if (safeEnd < lineText.length) {
+        safeEnd = nextGraphemeColumn(lineText, safeEnd);
+      }
       renderText = lineText.substring(safeStart, safeEnd);
       const startCells = columnToCells(lineText, safeStart, TAB_SIZE);
       docX += startCells * charWidth;
@@ -680,7 +714,8 @@ function drawEditorGutterToCanvas(
   windowTopY: number,
   gutterWidth: number,
 ) {
-  const { gutterFont, baselineOffset, charWidth } = resources;
+  const { baselineOffset, charWidth } = resources;
+  const gutterFont = ensureGutterFont(resources);
   const { lineHeight, gutterPaddingRight, fontSize } = EDITOR_THEME;
 
   if (gutterFont && charWidth > 0) {
@@ -768,9 +803,8 @@ export function createEditorPictures(
 
   const gutterKey = `${firstLine}:${lastLine}:${state.cursorLine}:${windowHeight}:${gutterWidth}`;
   if (!resources.cachedGutterPicture || resources.cachedGutterKey !== gutterKey) {
-    if (resources.cachedGutterPicture) {
-      (resources.cachedGutterPicture as { dispose?: () => void }).dispose?.();
-    }
+    // Do not call dispose() on the replaced SkPicture while the UI thread may still read it
+    // from gutterPictureSV; let JSI/Hermes GC release it once UI swaps to the new picture.
     resources.cachedGutterKey = gutterKey;
     resources.cachedGutterPicture = createPicture(
       (canvas) => {

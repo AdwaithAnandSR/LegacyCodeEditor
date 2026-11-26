@@ -108,17 +108,24 @@ export function columnToVisual(lineText: string, col: number, tabSize: number = 
 export function visualToColumn(lineText: string, visualCol: number, tabSize: number = TAB_SIZE): number {
   if (!lineText || visualCol <= 0) return 0;
   let curVisual = 0;
-  for (let i = 0; i < lineText.length; i++) {
-    const advance = lineText[i] === '\t' ? (tabSize - (curVisual % tabSize)) : 1;
+  let i = 0;
+  while (i < lineText.length) {
+    const isPair =
+      i + 1 < lineText.length &&
+      isHighSurrogate(lineText.charCodeAt(i)) &&
+      isLowSurrogate(lineText.charCodeAt(i + 1));
+    const step = isPair ? 2 : 1;
+    const advance = lineText[i] === '\t' ? (tabSize - (curVisual % tabSize)) : step;
     if (curVisual + advance / 2 >= visualCol) {
       return i;
     }
     curVisual += advance;
+    i += step;
     if (curVisual >= visualCol) {
-      return i + 1;
+      return i;
     }
   }
-  return lineText.length + Math.max(0, visualCol - curVisual);
+  return lineText.length;
 }
 
 /** Width of one emoji in monospace cells. Measured at startup (setEmojiCells), 2 until then. */
@@ -199,7 +206,7 @@ export function cellsToColumn(lineText: string, cells: number, tabSize: number =
     if (cur >= cells) return end;
     i = end;
   }
-  return len + Math.max(0, Math.round(cells - cur));
+  return len;
 }
 
 /** Pixel width, in cells, of an already tab-expanded line. Used for the horizontal scroll range. */
@@ -444,7 +451,10 @@ export class EditorStateManager {
     if (lineLen <= LONG_LINE_THRESHOLD) {
       return { text: this.getLineCached(lineNum), startCol: 0, lineLen };
     }
-    const startCol = Math.max(0, col - radius);
+    const rawStart = Math.max(0, col - radius);
+    const startCol = rawStart > 0
+      ? this.engine.getPositionAt(this.engine.getOffsetAt(lineNum, rawStart)).column
+      : 0;
     const endCol = Math.min(lineLen, col + radius);
     const text = this.engine.getTextInRange({
       startLine: lineNum,
@@ -956,23 +966,41 @@ export class EditorStateManager {
     this.invalidate();
   }
 
+  private clampAndSnapColumn(line: number, col: number): number {
+    const lineLen = this.engine.getLineLength(line);
+    const clamped = Math.max(0, Math.min(col, lineLen));
+    if (clamped === 0 || clamped === lineLen) return clamped;
+    const slice = this.getLineSliceAround(line, clamped, 32);
+    return slice.startCol + snapToGraphemeBoundary(slice.text, clamped - slice.startCol);
+  }
+
   indent() {
+    if (this._disposed) return;
     const normSel = this.getNormalizedSelection();
-    const indentStr = " ".repeat(INDENT_WIDTH);
+    const indentStr = this.engine.insertSpaces
+      ? " ".repeat(Math.max(1, Math.floor(this.engine.tabSize)))
+      : "\t";
     if (normSel && normSel.startLine !== normSel.endLine) {
       const sel = this.selection!;
+      const beforeStartLen = this.engine.getLineLength(sel.startLine);
+      const beforeEndLen = this.engine.getLineLength(sel.endLine);
+      const beforeCursorLen = this.engine.getLineLength(this.cursorLine);
       this.engine.indentLines(normSel.startLine, normSel.endLine);
       this.invalidateLineCache();
       // Keep the multi-line selection so Tab can be pressed repeatedly.
       // Column 0 stays 0 so whole-line selections stay whole-line.
-      const shift = (c: number) => (c === 0 ? 0 : c + INDENT_WIDTH);
+      const shift = (line: number, c: number, beforeLen: number) => {
+        if (c === 0) return 0;
+        const delta = Math.max(0, this.engine.getLineLength(line) - beforeLen);
+        return this.clampAndSnapColumn(line, c + delta);
+      };
       this.selection = {
         startLine: sel.startLine,
-        startColumn: shift(sel.startColumn),
+        startColumn: shift(sel.startLine, sel.startColumn, beforeStartLen),
         endLine: sel.endLine,
-        endColumn: shift(sel.endColumn),
+        endColumn: shift(sel.endLine, sel.endColumn, beforeEndLen),
       };
-      this.cursorColumn = shift(this.cursorColumn);
+      this.cursorColumn = shift(this.cursorLine, this.cursorColumn, beforeCursorLen);
     } else {
       if (normSel) {
         const newPos = this.engine.replaceText(normSel, indentStr);
@@ -994,11 +1022,12 @@ export class EditorStateManager {
   private removableIndent(line: number): number {
     const lineLen = this.engine.getLineLength(line);
     if (lineLen === 0) return 0;
+    const maxProbe = Math.max(1, Math.floor(this.engine.tabSize));
     const prefix = this.engine.getTextInRange({
       startLine: line,
       startColumn: 0,
       endLine: line,
-      endColumn: Math.min(lineLen, INDENT_WIDTH),
+      endColumn: Math.min(lineLen, maxProbe),
     });
     if (prefix.startsWith("\t")) return 1;
     let n = 0;
@@ -1012,19 +1041,19 @@ export class EditorStateManager {
     if (normSel && normSel.startLine !== normSel.endLine) {
       this.maybeResetMaxLineWidth(true);
       const sel = this.selection!;
-      // Compute new columns BEFORE the engine edits the text.
-      const cut = (line: number, col: number) => Math.max(0, col - this.removableIndent(line));
-      const newSel = {
-        startLine: sel.startLine,
-        startColumn: cut(sel.startLine, sel.startColumn),
-        endLine: sel.endLine,
-        endColumn: cut(sel.endLine, sel.endColumn),
-      };
-      const newCursorColumn = cut(this.cursorLine, this.cursorColumn);
+      // Compute removed indent per line BEFORE mutating text, then clamp/snap after mutation.
+      const cutStart = this.removableIndent(sel.startLine);
+      const cutEnd = this.removableIndent(sel.endLine);
+      const cutCursor = this.removableIndent(this.cursorLine);
       this.engine.outdentLines(normSel.startLine, normSel.endLine);
       this.invalidateLineCache();
-      this.selection = newSel;
-      this.cursorColumn = newCursorColumn;
+      this.selection = {
+        startLine: sel.startLine,
+        startColumn: this.clampAndSnapColumn(sel.startLine, Math.max(0, sel.startColumn - cutStart)),
+        endLine: sel.endLine,
+        endColumn: this.clampAndSnapColumn(sel.endLine, Math.max(0, sel.endColumn - cutEnd)),
+      };
+      this.cursorColumn = this.clampAndSnapColumn(this.cursorLine, Math.max(0, this.cursorColumn - cutCursor));
     } else {
       this.maybeResetMaxLineWidth(false);
       const removed = this.removableIndent(this.cursorLine);
@@ -1032,7 +1061,8 @@ export class EditorStateManager {
         this.engine.outdentLine(this.cursorLine);
         this.invalidateLineCache();
       }
-      this.setCursorTrusted(this.cursorLine, Math.max(0, this.cursorColumn - removed));
+      const nextCol = this.clampAndSnapColumn(this.cursorLine, Math.max(0, this.cursorColumn - removed));
+      this.setCursorTrusted(this.cursorLine, nextCol);
     }
     this._syntaxRefreshAttempts = 0;
     this.resetBlink();
@@ -1250,15 +1280,21 @@ export class EditorStateManager {
     this.moveCursorHorizontal(1, skipClearOSBuffer);
   }
 
-  moveCursorUp() {
+  private moveCursorVertical(delta: -1 | 1) {
     if (this._disposed) return;
     this.selection = null;
-    if (this.cursorLine > 1) {
-      this.cursorLine--;
+    const canMove = delta < 0 ? this.cursorLine > 1 : this.cursorLine < this.lineCount;
+    if (canMove) {
+      const targetVisual = this.getVisualColumn(this.cursorLine, this.cursorColumn);
+      this.cursorLine += delta;
       const lineLen = this.engine.getLineLength(this.cursorLine);
-      const targetCol = Math.min(this.cursorColumn, lineLen);
-      const slice = this.getLineSliceAround(this.cursorLine, targetCol, 32);
-      this.cursorColumn = slice.startCol + snapToGraphemeBoundary(slice.text, targetCol - slice.startCol);
+      if (lineLen > LONG_LINE_THRESHOLD) {
+        this.cursorColumn = this.clampAndSnapColumn(this.cursorLine, Math.round(targetVisual));
+      } else {
+        const lineText = this.getLineCached(this.cursorLine);
+        const mappedCol = cellsToColumn(lineText, targetVisual, TAB_SIZE);
+        this.cursorColumn = snapToGraphemeBoundary(lineText, Math.min(mappedCol, lineLen));
+      }
     }
     this.resetBlink();
     this.clearOSBuffer?.();
@@ -1266,20 +1302,12 @@ export class EditorStateManager {
     this.invalidate();
   }
 
+  moveCursorUp() {
+    this.moveCursorVertical(-1);
+  }
+
   moveCursorDown() {
-    if (this._disposed) return;
-    this.selection = null;
-    if (this.cursorLine < this.lineCount) {
-      this.cursorLine++;
-      const lineLen = this.engine.getLineLength(this.cursorLine);
-      const targetCol = Math.min(this.cursorColumn, lineLen);
-      const slice = this.getLineSliceAround(this.cursorLine, targetCol, 32);
-      this.cursorColumn = slice.startCol + snapToGraphemeBoundary(slice.text, targetCol - slice.startCol);
-    }
-    this.resetBlink();
-    this.clearOSBuffer?.();
-    this.scrollToCursor();
-    this.invalidate();
+    this.moveCursorVertical(1);
   }
 
   // ── Scroll ───────────────────────────────────────────────────────────────
@@ -1588,10 +1616,23 @@ export class EditorStateManager {
         newSelection.endLine = pos.line;
         newSelection.endColumn = pos.column;
     }
+
+    if (
+      !isZeroWidth &&
+      (newSelection.startLine > newSelection.endLine ||
+        (newSelection.startLine === newSelection.endLine && newSelection.startColumn > newSelection.endColumn))
+    ) {
+      newSelection = {
+        startLine: newSelection.endLine,
+        startColumn: newSelection.endColumn,
+        endLine: newSelection.startLine,
+        endColumn: newSelection.startColumn,
+      };
+      this.activeHandle = this.activeHandle === 'start' ? 'end' : 'start';
+    }
     
     this.selection = newSelection;
-    this.setCursor(this.activeHandle === 'start' ? newSelection.startLine : newSelection.endLine, 
-                   this.activeHandle === 'start' ? newSelection.startColumn : newSelection.endColumn, true);
+    this.setCursor(pos.line, pos.column, true);
     this.scrollToCursor(false, true);
     this.invalidate();
   }
@@ -1819,6 +1860,9 @@ export class EditorStateManager {
   handleSelectionEnd() {
     this.isDraggingSelection = false;
     this._initialWordSelection = null;
+    if (this.selection) {
+      this.selection = this.getNormalizedSelection() ?? this.selection;
+    }
     this.clearOSBuffer?.();
     this.invalidate();
   }

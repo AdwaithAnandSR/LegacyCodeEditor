@@ -1604,6 +1604,21 @@ private:
         return uc < 0xF0;
     }
 
+    static bool isWordBoundaryLeft(const std::string& text, size_t idx) {
+        if (idx == 0 || idx > text.size()) return true;
+        size_t lead = idx - 1;
+        // Walk back to the UTF-8 lead byte so 4-byte emoji trailing bytes (0x80..0xBF) aren't misclassified
+        for (size_t hops = 0; hops < 3 && lead > 0 && (static_cast<unsigned char>(text[lead]) & 0xC0) == 0x80; ++hops) {
+            --lead;
+        }
+        return !isWordChar(text[lead]);
+    }
+
+    static bool isWordBoundaryRight(const std::string& text, size_t idx) {
+        if (idx >= text.size()) return true;
+        return !isWordChar(text[idx]);
+    }
+
     static bool isOpenBracket(char c) {
         return c == '(' || c == '[' || c == '{';
     }
@@ -1791,6 +1806,13 @@ public:
         undoManager_.beginGroup();
 
         std::vector<EditOperation> sorted = edits;
+        for (auto& edit : sorted) {
+            if (edit.range.startLine > edit.range.endLine ||
+                (edit.range.startLine == edit.range.endLine && edit.range.startColumn > edit.range.endColumn)) {
+                std::swap(edit.range.startLine, edit.range.endLine);
+                std::swap(edit.range.startColumn, edit.range.endColumn);
+            }
+        }
         std::sort(sorted.begin(), sorted.end(), [](const EditOperation& a, const EditOperation& b) {
             if (a.range.startLine != b.range.startLine) return a.range.startLine > b.range.startLine;
             return a.range.startColumn > b.range.startColumn;
@@ -1853,11 +1875,17 @@ public:
     }
 
     LineInfo getLineInfo(double lineNumber) override {
-        size_t idx = static_cast<size_t>(std::max(1.0, lineNumber)) - 1;
+        size_t lc = pieceTable_.lineCount();
+        if (lc == 0) return LineInfo{1.0, 0.0, 0.0, ""};
+        size_t clampedLine = static_cast<size_t>(std::max(1.0, lineNumber));
+        size_t idx = clampedLine - 1;
+        if (idx >= lc) {
+            return LineInfo{static_cast<double>(clampedLine), 0.0, 0.0, ""};
+        }
         std::string text = pieceTable_.getLine(idx);
         size_t startOffset = pieceTable_.getLineStartOffset(idx);
         return LineInfo{
-            lineNumber,
+            static_cast<double>(idx + 1),
             static_cast<double>(startOffset),
             static_cast<double>(utf8_util::utf16Length(text)),
             text
@@ -2043,9 +2071,8 @@ public:
                     if (matchLen == 0) continue;
 
                     if (wholeWord) {
-                        bool leftOk = (matchStart == 0) || !isWordChar(content[matchStart - 1]);
-                        bool rightOk = (matchStart + matchLen >= content.size()) ||
-                                       !isWordChar(content[matchStart + matchLen]);
+                        bool leftOk = isWordBoundaryLeft(content, matchStart);
+                        bool rightOk = isWordBoundaryRight(content, matchStart + matchLen);
                         if (!leftOk || !rightOk) continue;
                     }
 
@@ -2071,7 +2098,7 @@ public:
         size_t docPos = 0;
 
         while (docPos + qLen <= cLen && matches.size() < cap) {
-            const size_t winStart = (docPos > 0) ? (docPos - 1) : 0;
+            const size_t winStart = (docPos > 0) ? (docPos - std::min<size_t>(docPos, 4)) : 0;
             const size_t chunkEnd = std::min(cLen, docPos + stepChunk);
             const size_t winEnd = std::min(cLen, chunkEnd + qLen + 1);
             std::string buf = pieceTable_.getRange(winStart, winEnd);
@@ -2095,9 +2122,8 @@ public:
 
                 const size_t absPos = winStart + rel;
                 if (wholeWord) {
-                    bool leftOk = (absPos == 0) || !isWordChar(buf[rel - 1]);
-                    bool rightOk = (absPos + qLen >= cLen) ||
-                                   (rel + qLen < buf.size() && !isWordChar(buf[rel + qLen]));
+                    bool leftOk = (absPos == 0) || isWordBoundaryLeft(buf, rel);
+                    bool rightOk = (absPos + qLen >= cLen) || isWordBoundaryRight(buf, rel + qLen);
                     if (!leftOk || !rightOk) {
                         rel++;
                         continue;
