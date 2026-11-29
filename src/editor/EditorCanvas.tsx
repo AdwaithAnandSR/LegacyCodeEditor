@@ -1,15 +1,3 @@
-/**
- * EditorCanvas – the main React component that composes everything.
- *
- * This component is thin glue:
- *   1. Initialises the EditorStateManager (via useState lazy initializer)
- *   2. Loads fonts and creates SkiaRendererResources (via useMemo)
- *   3. Renders a <Canvas> with windowed Picture layers for 60/120fps imperative GPU drawing
- *   4. Translates content & gutter layers via Reanimated UI-thread SharedValues
- *   5. Overlays a hidden <TextInput> for keyboard input
- *   6. Wraps in <GestureDetector> for UI-thread scroll & gestures
- */
-
 import { useRef, useEffect, useState, useMemo, useCallback } from "react";
 import {
   StyleSheet,
@@ -26,6 +14,7 @@ import {
   Line,
   useFonts,
   createPicture,
+  vec,
 } from "@shopify/react-native-skia";
 import { GestureDetector } from "react-native-gesture-handler";
 import {
@@ -33,6 +22,7 @@ import {
   useDerivedValue,
   useAnimatedReaction,
   runOnJS,
+  runOnUI,
 } from "react-native-reanimated";
 import type { SkPicture } from "@shopify/react-native-skia";
 
@@ -40,6 +30,7 @@ import { EditorStateManager } from "./EditorStateManager";
 import {
   createEditorPictures,
   createRendererResources,
+  disposeRendererResources,
 } from "./SkiaRenderer";
 import { useEditorInput, SENTINEL } from "./useEditorInput";
 import { useEditorScroll } from "./useEditorScroll";
@@ -48,29 +39,36 @@ import { CursorOverlay } from "./CursorOverlay";
 import { EDITOR_THEME } from "./theme";
 import { KeyboardAccessoryBar } from "./KeyboardAccessoryBar";
 
-// ── Types ────────────────────────────────────────────────────────────────────
-
 export interface EditorCanvasProps {
-  /** Initial content to load into the editor. */
   initialContent?: string;
 }
-
-// ── Component ────────────────────────────────────────────────────────────────
 
 const INITIAL_PICTURE = createPicture(() => {}, { width: 1, height: 1 });
 
 export function EditorCanvas({ initialContent = "" }: EditorCanvasProps) {
   const [stateManager, setStateManager] = useState<EditorStateManager | null>(null);
+  const loadedContentRef = useRef(initialContent);
 
   useEffect(() => {
-    // Defer the heavy C++ Nitro initialization
+    let created: EditorStateManager | null = null;
     const timer = setTimeout(() => {
       const sm = new EditorStateManager();
-      sm.loadContent(initialContent);
+      sm.loadContent(loadedContentRef.current);
+      created = sm;
       setStateManager(sm);
     }, 0);
-    return () => clearTimeout(timer);
-  }, [initialContent]);
+    return () => {
+      clearTimeout(timer);
+      created?.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!stateManager) return;
+    if (loadedContentRef.current === initialContent) return;
+    loadedContentRef.current = initialContent;
+    stateManager.loadContent(initialContent);
+  }, [initialContent, stateManager]);
 
   if (!stateManager) {
     return <View style={styles.container} />;
@@ -80,31 +78,24 @@ export function EditorCanvas({ initialContent = "" }: EditorCanvasProps) {
 }
 
 function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager }) {
-  // ── 2. Load fonts ──────────────────────────────────────────────────────
   const fontProvider = useFonts({
     SpaceMono: [require("../../assets/fonts/SpaceMono-Regular.ttf")],
   });
 
-  // ── 3. Build renderer resources once fonts are ready ───────────────────
   const resources = useMemo(
     () => (fontProvider ? createRendererResources(fontProvider) : null),
-    [fontProvider]
+    [fontProvider],
   );
 
-  // ── 4. Canvas size tracking (via ref to avoid stale closures) ────────
   const canvasSizeRef = useRef({ width: 0, height: 0 });
   const [canvasLayout, setCanvasLayout] = useState({ width: 0, height: 0 });
   const layoutTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const handleLayout = (e: LayoutChangeEvent) => {
     const { width, height } = e.nativeEvent.layout;
-
     const widthChanged = canvasSizeRef.current.width !== width;
     const heightChanged = canvasSizeRef.current.height !== height;
-
-    if (!widthChanged && !heightChanged) {
-      return;
-    }
+    if (!widthChanged && !heightChanged) return;
 
     canvasSizeRef.current = { width, height };
     setCanvasLayout({ width, height });
@@ -123,7 +114,7 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
     }
   };
 
-  // ── 5. UI-Thread Scroll & Windowed Picture State ────────────────────────
+  // ── UI-Thread Shared Values ────────────────────────────────────────────
   const scrollX = useSharedValue(0);
   const scrollY = useSharedValue(0);
   const maxScrollX = useSharedValue(0);
@@ -132,49 +123,200 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
 
   const contentPictureSV = useSharedValue<SkPicture>(INITIAL_PICTURE);
   const gutterPictureSV = useSharedValue<SkPicture>(INITIAL_PICTURE);
+  const windowTopYSV = useSharedValue(0);
+  const windowLeftXSV = useSharedValue(0);
+  const gutterWidthSV = useSharedValue<number>(EDITOR_THEME.gutterWidth);
 
   const cursorDocX = useSharedValue(0);
   const cursorDocY = useSharedValue(0);
   const cursorVisible = useSharedValue(false);
   const cursorActivity = useSharedValue(0);
+
+  const handlesActive = useSharedValue(false);
+  const startHandleX = useSharedValue(0);
+  const startHandleY = useSharedValue(0);
+  const endHandleX = useSharedValue(0);
+  const endHandleY = useSharedValue(0);
+
   const lastRecordedFirstLine = useSharedValue(1);
+  const lastRecordedFirstCol = useSharedValue(0);
+  const charWidthSV = useSharedValue(0);
 
   const [isAppActive, setIsAppActive] = useState(true);
 
-  // UI-thread GPU transforms
+  const canvasWidthSV = useSharedValue(0);
+  const canvasHeightSV = useSharedValue(0);
+  useEffect(() => {
+    canvasWidthSV.set(canvasLayout.width);
+    canvasHeightSV.set(canvasLayout.height);
+  }, [canvasLayout.width, canvasLayout.height, canvasWidthSV, canvasHeightSV]);
+
+  useEffect(() => {
+    if (resources) {
+      charWidthSV.set(resources.charWidth);
+    }
+    return () => {
+      disposeRendererResources(resources);
+    };
+  }, [resources, charWidthSV]);
+
+  // ── GPU Transforms & Dynamic Gutter Clip Rects ─────────────────────────
   const contentTransform = useDerivedValue(() => [
-    { translateX: -scrollX.value },
-    { translateY: -scrollY.value },
+    { translateX: windowLeftXSV.value - scrollX.value },
+    { translateY: windowTopYSV.value - scrollY.value },
   ]);
 
   const gutterTransform = useDerivedValue(() => [
-    { translateY: -scrollY.value },
+    { translateY: windowTopYSV.value - scrollY.value },
   ]);
 
-  const contentClipRect = useMemo(
-    () => ({
-      x: EDITOR_THEME.gutterWidth,
-      y: 0,
-      width: Math.max(0, canvasLayout.width - EDITOR_THEME.gutterWidth),
-      height: canvasLayout.height,
-    }),
-    [canvasLayout.width, canvasLayout.height]
+  const contentClipRect = useDerivedValue(() => ({
+    x: gutterWidthSV.value,
+    y: 0,
+    width: Math.max(0, canvasWidthSV.value - gutterWidthSV.value),
+    height: canvasHeightSV.value,
+  }));
+
+  const gutterClipRect = useDerivedValue(() => ({
+    x: 0,
+    y: 0,
+    width: gutterWidthSV.value,
+    height: canvasHeightSV.value,
+  }));
+
+  const gutterBorderP1 = useDerivedValue(() => vec(gutterWidthSV.value, 0));
+  const gutterBorderP2 = useDerivedValue(() => vec(gutterWidthSV.value, canvasHeightSV.value));
+
+  // ── Unified Single-rAF Draw Pipeline with Atomic UI Commit ─────────────
+  const pendingScrollRef = useRef<{ x?: number; y?: number }>({});
+  const animFrameRef = useRef<number | null>(null);
+
+  const scheduleDraw = useCallback(
+    (overrideScrollX?: number, overrideScrollY?: number) => {
+      if (overrideScrollX !== undefined || overrideScrollY !== undefined) {
+        if (overrideScrollX !== undefined) pendingScrollRef.current.x = overrideScrollX;
+        if (overrideScrollY !== undefined) pendingScrollRef.current.y = overrideScrollY;
+      } else {
+        // An explicit invalidation without scroll overrides must read live SharedValues.
+        pendingScrollRef.current = {};
+      }
+      if (animFrameRef.current !== null) return;
+
+      animFrameRef.current = requestAnimationFrame(() => {
+        animFrameRef.current = null;
+        const overrides = pendingScrollRef.current;
+        pendingScrollRef.current = {};
+
+        const size = canvasSizeRef.current;
+        if (!resources || size.width <= 0 || size.height <= 0) return;
+
+        const targetScrollX = overrides.x ?? scrollX.value;
+        const targetScrollY = overrides.y ?? scrollY.value;
+
+        const windowRange = stateManager.getWindowedRange(40, targetScrollY);
+        const pictures = createEditorPictures(
+          stateManager,
+          resources,
+          size.width,
+          size.height,
+          windowRange.firstLine,
+          windowRange.lastLine,
+          targetScrollX,
+        );
+
+        stateManager.syncSyntaxRefreshTimer();
+
+        const recFirstLine = Math.max(
+          1,
+          Math.floor(Math.max(0, targetScrollY - EDITOR_THEME.contentPaddingTop) / EDITOR_THEME.lineHeight) + 1,
+        );
+        const recFirstCol =
+          resources.charWidth > 0 ? Math.max(0, Math.floor(targetScrollX / resources.charWidth)) : 0;
+
+        runOnUI(
+          (
+            cPic: SkPicture,
+            gPic: SkPicture,
+            topY: number,
+            leftX: number,
+            gWidth: number,
+            firstLine: number,
+            firstCol: number,
+          ) => {
+            "worklet";
+            windowTopYSV.value = topY;
+            windowLeftXSV.value = leftX;
+            gutterWidthSV.value = gWidth;
+            contentPictureSV.value = cPic;
+            gutterPictureSV.value = gPic;
+            lastRecordedFirstLine.value = firstLine;
+            lastRecordedFirstCol.value = firstCol;
+          },
+        )(
+          pictures.contentPicture,
+          pictures.gutterPicture,
+          pictures.windowTopY,
+          pictures.windowLeftX,
+          pictures.gutterWidth,
+          recFirstLine,
+          recFirstCol,
+        );
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [stateManager, resources],
   );
 
-  const gutterClipRect = useMemo(
-    () => ({
-      x: 0,
-      y: 0,
-      width: EDITOR_THEME.gutterWidth,
-      height: canvasLayout.height,
-    }),
-    [canvasLayout.height]
+  // ── Symmetric Vertical + Horizontal Window-Shift Reaction ──────────────
+  const triggerWindowShift = useCallback(
+    (sx: number, sy: number) => {
+      scheduleDraw(sx, sy);
+    },
+    [scheduleDraw],
   );
 
-  const gutterBorderP1 = useMemo(() => ({ x: EDITOR_THEME.gutterWidth, y: 0 }), []);
-  const gutterBorderP2 = useMemo(
-    () => ({ x: EDITOR_THEME.gutterWidth, y: canvasLayout.height }),
-    [canvasLayout.height]
+  useAnimatedReaction(
+    () => {
+      const firstVisLine = Math.max(
+        1,
+        Math.floor(Math.max(0, scrollY.value - EDITOR_THEME.contentPaddingTop) / EDITOR_THEME.lineHeight) + 1,
+      );
+      const cw = charWidthSV.value;
+      const firstVisCol = cw > 0 ? Math.max(0, Math.floor(scrollX.value / cw)) : 0;
+      return {
+        line: firstVisLine,
+        col: firstVisCol,
+        sx: scrollX.value,
+        sy: scrollY.value,
+      };
+    },
+    (curr) => {
+      "worklet";
+      const lineShifted = Math.abs(curr.line - lastRecordedFirstLine.value) >= 10;
+      const colShifted =
+        maxScrollX.value > 0 && Math.abs(curr.col - lastRecordedFirstCol.value) >= 35;
+      if (lineShifted || colShifted) {
+        lastRecordedFirstLine.set(curr.line);
+        lastRecordedFirstCol.set(curr.col);
+        runOnJS(triggerWindowShift)(curr.sx, curr.sy);
+      }
+    },
+    [triggerWindowShift],
+  );
+
+  const notifyUIOnJS = useCallback(() => {
+    stateManager.notifyUI();
+  }, [stateManager]);
+
+  useAnimatedReaction(
+    () => isScrolling.value,
+    (curr, prev) => {
+      "worklet";
+      if (!curr && prev) {
+        runOnJS(notifyUIOnJS)();
+      }
+    },
+    [notifyUIOnJS],
   );
 
   useEffect(() => {
@@ -184,57 +326,65 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
       stateManager.setCharWidth(resources.charWidth);
     }
 
-    const syncCursor = () => {
+    const syncOverlays = () => {
       const pos = stateManager.getCursorDocPosition();
-      cursorDocX.value = pos.docX;
-      cursorDocY.value = pos.docY;
-      cursorVisible.value = pos.visible;
-    };
-
-    let isDrawScheduled = false;
-    let animFrameId: number | null = null;
-
-    const performDraw = () => {
-      isDrawScheduled = false;
-      const size = canvasSizeRef.current;
-      if (resources && size.width > 0 && size.height > 0) {
-        const windowRange = stateManager.getWindowedRange(25);
-        const pictures = createEditorPictures(
-          stateManager,
-          resources,
-          size.width,
-          size.height,
-          windowRange.firstLine,
-          windowRange.lastLine,
-        );
-        contentPictureSV.value = pictures.contentPicture;
-        gutterPictureSV.value = pictures.gutterPicture;
-        lastRecordedFirstLine.value = Math.max(
-          1,
-          Math.floor(
-            Math.max(0, scrollY.value - EDITOR_THEME.contentPaddingTop) /
-              EDITOR_THEME.lineHeight
-          ) + 1
-        );
-      }
-      syncCursor();
+      const handles = stateManager.getHandleDocPositions();
+      const gWidth = stateManager.gutterWidth;
+      runOnUI(
+        (
+          dx: number,
+          dy: number,
+          vis: boolean,
+          gw: number,
+          hAct: boolean,
+          sx: number,
+          sy: number,
+          ex: number,
+          ey: number,
+        ) => {
+          "worklet";
+          cursorDocX.value = dx;
+          cursorDocY.value = dy;
+          cursorVisible.value = vis;
+          gutterWidthSV.value = gw;
+          handlesActive.value = hAct;
+          startHandleX.value = sx;
+          startHandleY.value = sy;
+          endHandleX.value = ex;
+          endHandleY.value = ey;
+        },
+      )(
+        pos.docX,
+        pos.docY,
+        pos.visible,
+        gWidth,
+        handles.active,
+        handles.startX,
+        handles.startY,
+        handles.endX,
+        handles.endY,
+      );
     };
 
     const cleanup = stateManager.setInvalidate(() => {
-      syncCursor();
-      if (isDrawScheduled) return;
-      isDrawScheduled = true;
-      animFrameId = requestAnimationFrame(performDraw);
+      syncOverlays();
+      scheduleDraw();
     });
 
     stateManager.setOnCursorActivity(() => {
-      syncCursor();
-      cursorActivity.value = cursorActivity.value + 1;
+      cursorActivity.set((v) => v + 1);
+    });
+    stateManager.setOnProgrammaticScrollEnd(notifyUIOnJS);
+    stateManager.setOnResetScroll(() => {
+      runOnUI(() => {
+        "worklet";
+        lastRecordedFirstLine.value = 1;
+        lastRecordedFirstCol.value = 0;
+      })();
     });
 
-    // Initial position sync and draw
-    syncCursor();
-    performDraw();
+    syncOverlays();
+    scheduleDraw();
 
     const appStateSub = AppState.addEventListener("change", (nextState) => {
       setIsAppActive(nextState === "active");
@@ -242,74 +392,22 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
 
     return () => {
       cleanup();
-      if (animFrameId !== null) cancelAnimationFrame(animFrameId);
+      stateManager.setOnCursorActivity(null);
+      stateManager.setOnProgrammaticScrollEnd(null);
+      stateManager.setOnResetScroll(null);
+      if (animFrameRef.current !== null) {
+        cancelAnimationFrame(animFrameRef.current);
+        animFrameRef.current = null;
+      }
       appStateSub.remove();
-      stateManager.dispose();
       if (layoutTimeoutRef.current) clearTimeout(layoutTimeoutRef.current);
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stateManager, resources]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stateManager, resources, scheduleDraw]);
 
-  // Window shift reaction: re-record pictures when scrolling crosses window buffer bounds
-  const isShiftPending = useRef(false);
-  const triggerWindowShift = useCallback(() => {
-    if (isShiftPending.current) return;
-    isShiftPending.current = true;
-    requestAnimationFrame(() => {
-      isShiftPending.current = false;
-      const size = canvasSizeRef.current;
-      if (resources && size.width > 0 && size.height > 0) {
-        const windowRange = stateManager.getWindowedRange(25);
-        const pictures = createEditorPictures(
-          stateManager,
-          resources,
-          size.width,
-          size.height,
-          windowRange.firstLine,
-          windowRange.lastLine,
-        );
-        contentPictureSV.value = pictures.contentPicture;
-        gutterPictureSV.value = pictures.gutterPicture;
-      }
-    });
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stateManager, resources]);
-
-  useAnimatedReaction(
-    () => {
-      const firstVis = Math.floor(
-        Math.max(0, scrollY.value - EDITOR_THEME.contentPaddingTop) /
-          EDITOR_THEME.lineHeight
-      ) + 1;
-      return Math.max(1, firstVis);
-    },
-    (currentFirstLine) => {
-      "worklet";
-      if (Math.abs(currentFirstLine - lastRecordedFirstLine.value) >= 15) {
-        // eslint-disable-next-line react-hooks/immutability
-        lastRecordedFirstLine.value = currentFirstLine;
-        runOnJS(triggerWindowShift)();
-      }
-    },
-    [triggerWindowShift]
-  );
-
-  // UI-thread scroll finish reaction to notify UI components (floating context menu)
-  useAnimatedReaction(
-    () => isScrolling.value,
-    (curr, prev) => {
-      "worklet";
-      if (!curr && prev) {
-        runOnJS(() => stateManager.notifyUI())();
-      }
-    }
-  );
-
-  // ── 6. Input hook ──────────────────────────────────────────────────────
-  const { inputRef, handleTextChange, handleKeyPress, focus } =
+  const { inputRef, handleChange, handleKeyPress, handleSelectionChange, focus } =
     useEditorInput(stateManager);
 
-  // ── 7. Scroll / tap gesture (UI-thread momentum) ────────────────────────
   const { gesture } = useEditorScroll({
     stateManager,
     scrollX,
@@ -317,29 +415,34 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
     maxScrollX,
     maxScrollY,
     isScrolling,
+    handlesActive,
+    startHandleX,
+    startHandleY,
+    endHandleX,
+    endHandleY,
     onTap: focus,
   });
 
-  // ── 8. Loading state ──────────────────────────────────────────────────
   if (!fontProvider || !resources) {
     return <View style={styles.container} />;
   }
 
-  // ── 9. Render ─────────────────────────────────────────────────────────
   return (
     <View style={{ flex: 1 }}>
       <GestureDetector gesture={gesture}>
-        <View style={styles.container} onLayout={handleLayout}>
+        <View onLayout={handleLayout} style={styles.container}>
           <Canvas style={StyleSheet.absoluteFill}>
-            <Group clip={contentClipRect} transform={contentTransform}>
-              <Picture picture={contentPictureSV} />
+            <Group clip={contentClipRect}>
+              <Group transform={contentTransform}>
+                <Picture picture={contentPictureSV} />
+              </Group>
             </Group>
 
             <Rect
               x={0}
               y={0}
-              width={EDITOR_THEME.gutterWidth}
-              height={canvasLayout.height}
+              width={gutterWidthSV}
+              height={canvasHeightSV}
               color={EDITOR_THEME.gutterBackground}
             />
             <Line
@@ -349,8 +452,10 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
               strokeWidth={1}
             />
 
-            <Group clip={gutterClipRect} transform={gutterTransform}>
-              <Picture picture={gutterPictureSV} />
+            <Group clip={gutterClipRect}>
+              <Group transform={gutterTransform}>
+                <Picture picture={gutterPictureSV} />
+              </Group>
             </Group>
           </Canvas>
 
@@ -359,6 +464,7 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
             docY={cursorDocY}
             scrollX={scrollX}
             scrollY={scrollY}
+            gutterWidth={gutterWidthSV}
             visible={cursorVisible}
             active={isAppActive}
             activityCount={cursorActivity}
@@ -369,15 +475,16 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
               ref={inputRef}
               style={styles.ghostInput}
               defaultValue={SENTINEL}
-              onChangeText={handleTextChange}
+              onChange={handleChange}
               onKeyPress={handleKeyPress}
+              onSelectionChange={handleSelectionChange}
               autoCapitalize="none"
               autoCorrect={false}
-              spellCheck={false}
               autoComplete="off"
-              caretHidden={true}
-              multiline={true}
+              spellCheck={false}
               blurOnSubmit={false}
+              caretHidden
+              multiline
             />
           </View>
 
@@ -388,8 +495,6 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
     </View>
   );
 }
-
-// ── Styles ───────────────────────────────────────────────────────────────────
 
 const styles = StyleSheet.create({
   container: {

@@ -1,18 +1,31 @@
 import { useRef, useEffect, useCallback } from "react";
-import { Keyboard } from "react-native";
-import type { TextInput, NativeSyntheticEvent, TextInputKeyPressEventData, KeyboardEvent } from "react-native";
+import { Keyboard, Platform } from "react-native";
+import type {
+  TextInput,
+  NativeSyntheticEvent,
+  TextInputChangeEventData,
+  TextInputKeyPressEventData,
+  TextInputSelectionChangeEventData,
+  KeyboardEvent,
+} from "react-native";
 import type { EditorStateManager } from "./EditorStateManager";
 
-// We use 100-character invisible buffers. 
-// We strictly avoid \u200D (ZWJ) and \u200E (LRM) because Android keyboards group 
+// We use 160-character invisible buffers with the caret resting in the center (offset 80),
+// giving 80 characters of immediate bidirectional spacebar-slide headroom left AND right.
+// We strictly avoid \u200D (ZWJ) and \u200E (LRM) because Android keyboards group
 // them into grapheme clusters, causing a single backspace to chunk-delete 4 chars at once!
 // \u200B (Zero Width Space) and \u200C (Zero Width Non-Joiner) are completely safe.
 const REPEATER_A = "\u200B\u200C";
 const REPEATER_B = "\u200C\u200B";
-const SENTINEL_A = REPEATER_A.repeat(50); // 100 chars
-const SENTINEL_B = REPEATER_B.repeat(50); // 100 chars
+const SENTINEL_HALF_REPEATS = 40;
+const SENTINEL_CENTER = SENTINEL_HALF_REPEATS * 2; // 80 chars left, 80 chars right
+const SENTINEL_A = REPEATER_A.repeat(SENTINEL_HALF_REPEATS * 2); // 160 chars
+const SENTINEL_B = REPEATER_B.repeat(SENTINEL_HALF_REPEATS * 2); // 160 chars
+const BUFFER_MAX_LEN = 240;
+const REARM_EDGE_MARGIN = 15;
 
 export const SENTINEL = SENTINEL_A;
+export const SENTINEL_INITIAL_SELECTION = SENTINEL_CENTER;
 
 function getSentinelType(str: string): 'A' | 'B' | null {
   if (str.length === 0) return null;
@@ -30,25 +43,269 @@ function getSentinelLength(str: string): number {
   return count;
 }
 
+const SENTINEL_CHAR_REGEX = /[\u200B\u200C]+/g;
+
+function stripSentinelArtifacts(str: string): string {
+  if (!str.includes("\u200B") && !str.includes("\u200C")) return str;
+  return str.replace(SENTINEL_CHAR_REGEX, "");
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+/** Count logical caret steps between two UTF-16 offsets (surrogate pairs count as 1). */
+function countSlideSteps(buf: string, from: number, to: number): number {
+  const a = Math.max(0, Math.min(from, to));
+  const b = Math.min(buf.length, Math.max(from, to));
+  let steps = 0;
+  let i = a;
+  while (i < b) {
+    if (
+      i + 1 < b &&
+      isHighSurrogate(buf.charCodeAt(i)) &&
+      isLowSurrogate(buf.charCodeAt(i + 1))
+    ) {
+      i += 2;
+    } else {
+      i += 1;
+    }
+    steps++;
+  }
+  return to < from ? -steps : steps;
+}
+
+const MULTI_UNIT_INPUT_REGEX = /[\uD800-\uDFFF\u200D]/;
+
+export interface InputDiffResult {
+  backspaceCount: number;
+  insertText: string;
+  forceReset: boolean;
+  nextCaret: number;
+}
+
+const LOW_HEADROOM_THRESHOLD = 20;
+
+/**
+ * Pure diff between the previous OS TextInput string and the new string,
+ * safe against sentinel characters and mid-buffer caret placement (e.g. spacebar slide).
+ */
+export function computeSentinelDiff(
+  prevStr: string,
+  text: string,
+  prevCaretOffset: number = prevStr.length,
+): InputDiffResult {
+  if (text === "") {
+    return { backspaceCount: 1, insertText: "", forceReset: true, nextCaret: 0 };
+  }
+
+  const prevSentinelLen = getSentinelLength(prevStr);
+
+  // Pure suffix deletion when caret was at the end of prevStr
+  if (
+    prevCaretOffset >= prevStr.length &&
+    prevStr.startsWith(text) &&
+    text.length < prevStr.length
+  ) {
+    if (prevStr.length > BUFFER_MAX_LEN) {
+      return { backspaceCount: 1, insertText: "", forceReset: true, nextCaret: text.length };
+    }
+    const nonSentinelDeleted = Math.max(0, prevStr.length - Math.max(text.length, prevSentinelLen));
+    const sentinelDeleted = text.length < prevSentinelLen ? 1 : 0;
+    const deletedCount = Math.max(1, nonSentinelDeleted + sentinelDeleted);
+    return {
+      backspaceCount: deletedCount,
+      insertText: "",
+      forceReset: text.length < LOW_HEADROOM_THRESHOLD,
+      nextCaret: text.length,
+    };
+  }
+
+  const minLen = Math.min(prevStr.length, text.length);
+
+  // Anchor unchanged trailing suffix relative to prevCaretOffset first so periodic sentinel
+  // chars (\u200B\u200C) before vs after the caret cannot shift commonPrefix by +1 on alternating deletes.
+  const tailLen = Math.max(0, prevStr.length - prevCaretOffset);
+  let lockedSuffix = 0;
+  if (tailLen > 0 && text.length >= tailLen) {
+    let matches = true;
+    for (let k = 0; k < tailLen; k++) {
+      if (prevStr[prevStr.length - 1 - k] !== text[text.length - 1 - k]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      lockedSuffix = tailLen;
+      const pIdx = prevStr.length - lockedSuffix;
+      if (
+        pIdx > 0 &&
+        isLowSurrogate(prevStr.charCodeAt(pIdx)) &&
+        isHighSurrogate(prevStr.charCodeAt(pIdx - 1))
+      ) {
+        lockedSuffix--;
+      }
+    }
+  }
+
+  const maxPrefix = Math.max(0, minLen - lockedSuffix);
+  let commonPrefix = 0;
+  while (commonPrefix < maxPrefix && prevStr[commonPrefix] === text[commonPrefix]) {
+    commonPrefix++;
+  }
+  if (commonPrefix > 0 && isHighSurrogate(prevStr.charCodeAt(commonPrefix - 1))) {
+    commonPrefix--;
+  }
+
+  if (prevStr.length > BUFFER_MAX_LEN && commonPrefix < prevSentinelLen) {
+    const textSentLen = getSentinelLength(text);
+    return {
+      backspaceCount: textSentLen > 0 && textSentLen < prevSentinelLen ? 1 : 0,
+      insertText: stripSentinelArtifacts(text),
+      forceReset: true,
+      nextCaret: text.length,
+    };
+  }
+
+  const maxSuffix = minLen - commonPrefix;
+  let commonSuffix = Math.min(lockedSuffix, maxSuffix);
+  while (
+    commonSuffix < maxSuffix &&
+    prevStr[prevStr.length - 1 - commonSuffix] === text[text.length - 1 - commonSuffix]
+  ) {
+    commonSuffix++;
+  }
+  if (commonSuffix > 0) {
+    const pIdx = prevStr.length - commonSuffix;
+    if (
+      isLowSurrogate(prevStr.charCodeAt(pIdx)) &&
+      pIdx - 1 >= commonPrefix &&
+      isHighSurrogate(prevStr.charCodeAt(pIdx - 1))
+    ) {
+      commonSuffix--;
+    }
+  }
+
+  const deletedSlice = prevStr.slice(commonPrefix, prevStr.length - commonSuffix);
+  const insertedSlice = text.slice(commonPrefix, text.length - commonSuffix);
+
+  const insertText = stripSentinelArtifacts(insertedSlice);
+  const deletedNonSent = stripSentinelArtifacts(deletedSlice).length;
+  const deletedHasSent = deletedSlice.length > deletedNonSent;
+  const backspaceCount = deletedNonSent + (deletedHasSent && deletedNonSent === 0 ? 1 : 0);
+  const nextCaret = Math.max(0, text.length - commonSuffix);
+  const rightHeadroom = Math.max(0, text.length - nextCaret);
+  const commonSuffixHasUserText =
+    commonSuffix > 0 &&
+    stripSentinelArtifacts(text.slice(text.length - commonSuffix)).length > 0;
+
+  // Keep rapid typing and bidirectional spacebar sliding uninterrupted while plenty of headroom
+  // remains on both sides and only invisible sentinel chars sit to the right of the caret.
+  const forceReset =
+    nextCaret < LOW_HEADROOM_THRESHOLD ||
+    rightHeadroom < LOW_HEADROOM_THRESHOLD ||
+    text.length > BUFFER_MAX_LEN ||
+    prevStr.length > BUFFER_MAX_LEN ||
+    MULTI_UNIT_INPUT_REGEX.test(insertText) ||
+    (commonSuffixHasUserText && (insertText.length > 0 || deletedNonSent > 0));
+
+  return { backspaceCount, insertText, forceReset, nextCaret };
+}
+
+type TextInputWithCommands = TextInput & {
+  setSelection?: (start: number, end: number) => void;
+};
+
+interface PendingReset {
+  text: string;
+  target: number;
+  startedAt: number;
+  preResetSelection: number;
+  preResetTextLen: number;
+  dispatched: boolean;
+  allowLocalSlide: boolean;
+  slidAfterReset: boolean;
+  seq: number;
+}
+
+interface RecentReset {
+  settledAt: number;
+  fromSelection: number;
+  target: number;
+}
+
+interface SentinelBufferSnapshot {
+  text: string;
+  caret: number;
+}
+
 export function useEditorInput(stateManager: EditorStateManager) {
-  const inputRef = useRef<TextInput | null>(null);
+  const inputRef = useRef<TextInputWithCommands | null>(null);
   const focusTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  
-  // We alternate between two distinct long invisible strings
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const resetRafRef = useRef<number | null>(null);
+  const backspaceFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Alternate between two distinct long invisible strings so we can detect unapplied resets.
   const sentinelRef = useRef<string>(SENTINEL_A);
-  const lastTextRef = useRef<string>(SENTINEL_A);
-  const nativeTextRef = useRef<string>(SENTINEL_A); // Tracks the true OS buffer
-  
+  const nativeTextRef = useRef<string>(SENTINEL_A);
+  const lastSelectionRef = useRef<number>(SENTINEL_CENTER);
+  const pendingResetRef = useRef<PendingReset | null>(null);
+  const recentResetRef = useRef<RecentReset | null>(null);
+  const previousSentinelBufferRef = useRef<SentinelBufferSnapshot | null>(null);
+  const resetSeqRef = useRef<number>(0);
+  const textChangeSeqRef = useRef<number>(0);
+  const selectionChangeSeqRef = useRef<number>(0);
+  const pendingFallbackBackspacesRef = useRef<number>(0);
+
   const isKeyboardVisible = useRef(false);
 
+  const cancelResetTimers = useCallback(() => {
+    if (resetTimerRef.current) {
+      clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = null;
+    }
+    if (resetRafRef.current !== null) {
+      cancelAnimationFrame(resetRafRef.current);
+      resetRafRef.current = null;
+    }
+  }, []);
+
+  const settleReset = useCallback(
+    (reset: PendingReset, nextSelection?: number) => {
+      cancelResetTimers();
+      nativeTextRef.current = reset.text;
+      if (nextSelection !== undefined) {
+        lastSelectionRef.current = nextSelection;
+      }
+      recentResetRef.current = {
+        settledAt: Date.now(),
+        fromSelection: reset.preResetSelection,
+        target: reset.target,
+      };
+      pendingResetRef.current = null;
+    },
+    [cancelResetTimers],
+  );
+
   useEffect(() => {
+    inputRef.current?.setSelection?.(SENTINEL_CENTER, SENTINEL_CENTER);
     return () => {
       if (focusTimeoutRef.current) {
         clearTimeout(focusTimeoutRef.current);
         focusTimeoutRef.current = null;
       }
+      cancelResetTimers();
+      if (backspaceFallbackTimerRef.current) {
+        clearTimeout(backspaceFallbackTimerRef.current);
+        backspaceFallbackTimerRef.current = null;
+      }
     };
-  }, []);
+  }, [cancelResetTimers]);
 
   useEffect(() => {
     const sub1 = Keyboard.addListener("keyboardDidShow", (e: KeyboardEvent) => {
@@ -62,7 +319,9 @@ export function useEditorInput(stateManager: EditorStateManager) {
       isKeyboardVisible.current = false;
       stateManager.isKeyboardVisible = false;
       stateManager.keyboardHeight = 0;
-      stateManager.invalidate();
+      // maxScrollY just shrank: pull the scroll offset back inside the new bounds.
+      // scrollTo() clamps and calls invalidate() itself.
+      stateManager.scrollTo(stateManager.scrollOffset.y);
     });
     return () => {
       sub1.remove();
@@ -70,21 +329,125 @@ export function useEditorInput(stateManager: EditorStateManager) {
     };
   }, [stateManager]);
 
+  const dispatchNativeReset = useCallback(
+    (reset: PendingReset) => {
+      if (pendingResetRef.current?.seq !== reset.seq) return;
+      const input = inputRef.current;
+      if (!input) return;
+
+      reset.dispatched = true;
+      const target = reset.target;
+      const preLen = nativeTextRef.current.length;
+      const preSel = lastSelectionRef.current;
+      reset.preResetSelection = preSel;
+      reset.preResetTextLen = preLen;
+      reset.allowLocalSlide =
+        reset.allowLocalSlide ||
+        (preLen === reset.text.length && Math.abs(preSel - target) <= 5);
+
+      // Keep a snapshot of the previous buffer so an edit racing ahead of Fabric's mount
+      // still diffs against the buffer the OS actually modified.
+      previousSentinelBufferRef.current = {
+        text: nativeTextRef.current,
+        caret: preSel,
+      };
+
+      // Move caret to the end of the current buffer before replacing text so Android
+      // updateExtraData and iOS _setAttributedString compute offsetFromEnd === 0 cleanly
+      // before applying `selection: { start: target, end: target }`.
+      if (preLen > 0 && preSel < preLen) {
+        input.setSelection?.(preLen, preLen);
+      }
+
+      input.setNativeProps({
+        text: reset.text,
+        selection: { start: target, end: target },
+      });
+
+      if (Platform.OS === "ios") {
+        // On iOS Fabric, setNativeProps + setSelection suppress delegate callbacks
+        // (_comingFromJS = YES, notifyDelegate = NO), so update JS mirror state now
+        // and confirm final selection on the next frame if no user input intervened.
+        settleReset(reset, target);
+
+        const tcSeq = textChangeSeqRef.current;
+        const scSeq = selectionChangeSeqRef.current;
+        resetRafRef.current = requestAnimationFrame(() => {
+          resetRafRef.current = null;
+          if (
+            resetSeqRef.current === reset.seq &&
+            textChangeSeqRef.current === tcSeq &&
+            selectionChangeSeqRef.current === scSeq
+          ) {
+            inputRef.current?.setSelection?.(target, target);
+          }
+        });
+        return;
+      }
+
+      if (resetRafRef.current !== null) {
+        cancelAnimationFrame(resetRafRef.current);
+      }
+      resetRafRef.current = requestAnimationFrame(() => {
+        resetRafRef.current = null;
+        const active = pendingResetRef.current;
+        if (!active || active.seq !== reset.seq) return;
+
+        // Guarantee caret sits at `target` once the Fabric text commit has mounted, and
+        // settle JS state even when ReactTextSelectionWatcher suppresses duplicate events.
+        inputRef.current?.setSelection?.(target, target);
+        settleReset(active, target);
+      });
+    },
+    [settleReset],
+  );
+
   // DO NOT REMOVE THIS useCallback:
   // clearInput requires a strictly stable reference identity because it is synchronized with the
   // external imperative EditorStateManager via useEffect below. Without useCallback, every render pass
   // causes the effect cleanup to execute, unbinding setClearOSBuffer(undefined) and rebinding,
   // causing lifecycle churn and breaking external buffer clearance during fast typing or menu actions.
-  const clearInput = useCallback(() => {
-    // Flip the sentinel between the two long invisible strings
-    sentinelRef.current = sentinelRef.current === SENTINEL_A ? SENTINEL_B : SENTINEL_A;
-    lastTextRef.current = sentinelRef.current;
-    
-    // Attempt to clear the native OS buffer
-    // On some Android keyboards, this is asynchronously ignored if the user is typing fast
-    // or if the input isn't fully controlled.
-    inputRef.current?.setNativeProps({ text: sentinelRef.current });
-  }, []);
+  const clearInput = useCallback(
+    (deferNativeReset = false, allowLocalSlide = false) => {
+      // Flip relative to the last text the OS REPORTED (not our own unacked request), so rapid
+      // resets cannot fold onto a sentinel the OS is still holding.
+      const nextSentinel = getSentinelType(nativeTextRef.current) === "A" ? SENTINEL_B : SENTINEL_A;
+      sentinelRef.current = nextSentinel;
+
+      cancelResetTimers();
+
+      const target = SENTINEL_CENTER;
+      const preLen = nativeTextRef.current.length;
+      const preSel = lastSelectionRef.current;
+      const seq = ++resetSeqRef.current;
+      const reset: PendingReset = {
+        text: nextSentinel,
+        target,
+        startedAt: Date.now(),
+        preResetSelection: preSel,
+        preResetTextLen: preLen,
+        dispatched: false,
+        allowLocalSlide:
+          allowLocalSlide ||
+          (preLen === nextSentinel.length && Math.abs(preSel - target) <= 5),
+        slidAfterReset: false,
+        seq,
+      };
+      pendingResetRef.current = reset;
+
+      if (deferNativeReset) {
+        // Defer one tick so React TextInput commits its updated mostRecentEventCount after onChange
+        // returns, preventing Android ReactEditText.canUpdateWithEventCount from dropping the reset.
+        resetTimerRef.current = setTimeout(() => {
+          resetTimerRef.current = null;
+          dispatchNativeReset(reset);
+        }, 0);
+      } else {
+        dispatchNativeReset(reset);
+      }
+    },
+    [cancelResetTimers, dispatchNativeReset],
+  );
 
   useEffect(() => {
     stateManager.setClearOSBuffer(clearInput);
@@ -95,135 +458,293 @@ export function useEditorInput(stateManager: EditorStateManager) {
     };
   }, [stateManager, clearInput]);
 
-  const handleTextChange = (text: string) => {
-      if (text === "") {
-        // OS respected clear and then user backspaced the sentinel
-        stateManager.backspace(1);
-        clearInput();
-        return;
+  const handleTextChange = (text: string, nativeCaret?: number) => {
+    textChangeSeqRef.current++;
+    pendingFallbackBackspacesRef.current = 0;
+    if (backspaceFallbackTimerRef.current) {
+      clearTimeout(backspaceFallbackTimerRef.current);
+      backspaceFallbackTimerRef.current = null;
+    }
+
+    if (text === "") {
+      nativeTextRef.current = "";
+      lastSelectionRef.current = 0;
+      pendingResetRef.current = null;
+      previousSentinelBufferRef.current = null;
+      cancelResetTimers();
+      stateManager.backspace(1);
+      clearInput(true);
+      return;
+    }
+
+    const textSentinel = getSentinelType(text);
+    const pending = pendingResetRef.current;
+
+    let prevStr = nativeTextRef.current;
+    let prevCaret = lastSelectionRef.current;
+    let wasPending = pending !== null;
+
+    // If Android applied our pending reset sentinel, diff against that reset buffer directly.
+    if (pending) {
+      if (textSentinel && textSentinel === getSentinelType(pending.text)) {
+        prevStr = pending.text;
+        prevCaret = pending.slidAfterReset ? lastSelectionRef.current : pending.target;
+        pendingResetRef.current = null;
+        previousSentinelBufferRef.current = null;
+        wasPending = false;
+        cancelResetTimers();
+      } else if (!pending.dispatched) {
+        // Pending reset hasn't even been sent to native yet; we'll re-schedule cleanly
+        // after this edit rather than duplicating or dropping it.
       }
+    } else if (
+      textSentinel &&
+      previousSentinelBufferRef.current &&
+      textSentinel !== getSentinelType(nativeTextRef.current) &&
+      textSentinel === getSentinelType(previousSentinelBufferRef.current.text)
+    ) {
+      prevStr = previousSentinelBufferRef.current.text;
+      prevCaret = previousSentinelBufferRef.current.caret;
+      wasPending = true;
+    } else {
+      previousSentinelBufferRef.current = null;
+    }
 
-      let prevStr = lastTextRef.current;
-      
-      // If the OS ignored our clearInput() asynchronously, it will still use the old sentinel
-      const textSentinel = getSentinelType(text);
-      const prevSentinel = getSentinelType(prevStr);
-      if (textSentinel && prevSentinel && textSentinel !== prevSentinel) {
-        prevStr = nativeTextRef.current;
-      }
+    const { backspaceCount, insertText, forceReset, nextCaret } = computeSentinelDiff(
+      prevStr,
+      text,
+      prevCaret,
+    );
 
-      // Pure deletion: new text is a prefix of the previous text
-      if (prevStr.startsWith(text) && text.length < prevStr.length) {
-        const deletedCount = prevStr.length - text.length;
-        stateManager.backspace(deletedCount);
-        lastTextRef.current = text;
-        nativeTextRef.current = text;
-        // Re-arm sentinel when it drops below 50 chars to avoid running out
-        if (text.length < 50) {
-          clearInput();
-        }
-        return;
-      }
+    if (backspaceCount > 0 && insertText.length > 0) {
+      stateManager.replaceBeforeCursor(backspaceCount, insertText);
+    } else if (backspaceCount > 0) {
+      stateManager.backspace(backspaceCount);
+    } else if (insertText.length > 0) {
+      stateManager.insertAtCursor(insertText);
+    }
 
-      let commonLen = 0;
-      const minLen = Math.min(prevStr.length, text.length);
-      while (commonLen < minLen && prevStr[commonLen] === text[commonLen]) {
-        commonLen++;
-      }
+    const resolvedCaret =
+      nativeCaret !== undefined && nativeCaret >= 0 && nativeCaret <= text.length
+        ? nativeCaret
+        : nextCaret;
 
-      let diffStr = "";
-      let backspaceCount = 0;
-      let forceReset = false;
+    nativeTextRef.current = text;
+    lastSelectionRef.current = resolvedCaret;
 
-      const prevSentinelLen = getSentinelLength(prevStr);
+    if (forceReset || wasPending) {
+      clearInput(true);
+    }
+  };
 
-      if (commonLen < prevSentinelLen) {
-        // The sentinel itself was replaced/tampered with (e.g. user selected all and typed new text)
-        backspaceCount = Math.max(0, prevStr.length - prevSentinelLen);
-        diffStr = text.replace(/[\u200B\u200C]/g, "");
-        forceReset = true; // We must restore the sentinel!
-      } else {
-        backspaceCount = prevStr.length - commonLen;
-        diffStr = text.substring(commonLen).replace(/[\u200B\u200C]/g, "");
-        if (text.length > 500) {
-          forceReset = true;
-        }
-      }
-
-      // Apply the diff to our engine
-      if (backspaceCount > 0) {
-        stateManager.backspace(backspaceCount);
-      }
-      if (diffStr.length > 0) {
-        stateManager.insertAtCursor(diffStr);
-      }
-
-      // Sync refs
-      lastTextRef.current = text;
-      nativeTextRef.current = text;
-
-      if (forceReset) {
-        clearInput();
-      }
+  const handleChange = (e: NativeSyntheticEvent<TextInputChangeEventData>) => {
+    const { text, selection } = e.nativeEvent as TextInputChangeEventData & {
+      selection?: { start: number; end: number };
     };
+    const nativeCaret =
+      selection &&
+      selection.start === selection.end &&
+      selection.start >= 0 &&
+      selection.start <= text.length
+        ? selection.start
+        : undefined;
+    handleTextChange(text, nativeCaret);
+  };
 
   const handleKeyPress = (e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
-      const { key } = e.nativeEvent;
-      const normSel = stateManager.getNormalizedSelection();
+    const { key } = e.nativeEvent;
+    const normSel = stateManager.getNormalizedSelection();
 
-      switch (key) {
-        case "ArrowLeft":
-          if (normSel) {
-            stateManager.setCursor(normSel.startLine, normSel.startColumn);
-            stateManager.scrollToCursor();
-            stateManager.invalidate();
-          } else {
-            stateManager.moveCursorLeft();
+    switch (key) {
+      case "Backspace":
+        // Recover if held Backspace reached caret 0 before clearInput landed on Android.
+        if (lastSelectionRef.current <= 0 || nativeTextRef.current.length === 0) {
+          const seq = textChangeSeqRef.current;
+          pendingFallbackBackspacesRef.current += 1;
+          if (!backspaceFallbackTimerRef.current) {
+            backspaceFallbackTimerRef.current = setTimeout(() => {
+              backspaceFallbackTimerRef.current = null;
+              const count = pendingFallbackBackspacesRef.current;
+              pendingFallbackBackspacesRef.current = 0;
+              if (
+                count > 0 &&
+                textChangeSeqRef.current === seq &&
+                (lastSelectionRef.current <= 0 || nativeTextRef.current.length === 0)
+              ) {
+                stateManager.backspace(count);
+                clearInput(false);
+              }
+            }, 24);
           }
-          break;
-        case "ArrowRight":
-          if (normSel) {
-            stateManager.setCursor(normSel.endLine, normSel.endColumn);
-            stateManager.scrollToCursor();
-            stateManager.invalidate();
-          } else {
-            stateManager.moveCursorRight();
-          }
-          break;
-        case "ArrowUp":
-          if (normSel) {
-            stateManager.clearSelection();
-          }
-          stateManager.moveCursorUp();
-          break;
-        case "ArrowDown":
-          if (normSel) {
-            stateManager.clearSelection();
-          }
-          stateManager.moveCursorDown();
-          break;
-        case "Tab":
-          stateManager.indent();
-          break;
+        }
+        break;
+      case "ArrowLeft":
+        if (normSel) {
+          stateManager.setCursor(normSel.startLine, normSel.startColumn);
+          clearInput();
+          stateManager.scrollToCursor();
+          stateManager.invalidate();
+        } else {
+          stateManager.moveCursorLeft();
+        }
+        break;
+      case "ArrowRight":
+        if (normSel) {
+          stateManager.setCursor(normSel.endLine, normSel.endColumn);
+          clearInput();
+          stateManager.scrollToCursor();
+          stateManager.invalidate();
+        } else {
+          stateManager.moveCursorRight();
+        }
+        break;
+      case "ArrowUp":
+        if (normSel) {
+          stateManager.clearSelection();
+        }
+        stateManager.moveCursorUp();
+        break;
+      case "ArrowDown":
+        if (normSel) {
+          stateManager.clearSelection();
+        }
+        stateManager.moveCursorDown();
+        break;
+      case "Tab":
+        stateManager.indent();
+        break;
+    }
+  };
+
+  const handleSelectionChange = (
+    e: NativeSyntheticEvent<TextInputSelectionChangeEventData>,
+  ) => {
+    selectionChangeSeqRef.current++;
+    const { start, end } = e.nativeEvent.selection;
+    if (start !== end) return;
+
+    const now = Date.now();
+    const pending = pendingResetRef.current;
+    if (pending !== null && pending.dispatched) {
+      const elapsed = now - pending.startedAt;
+      if (start === pending.target) {
+        settleReset(pending, start);
+        return;
       }
-    };
 
-  const focus = () => {
+      // Transient 0 or buffer-end jumps emitted mid-replace while reset is settling on Android
+      if (
+        start === 0 ||
+        start === pending.text.length ||
+        start === pending.preResetTextLen
+      ) {
+        return;
+      }
+
+      if (elapsed < 1500) {
+        if (pending.allowLocalSlide) {
+          const steps = countSlideSteps(pending.text, lastSelectionRef.current, start);
+          if (Math.abs(steps) <= REARM_EDGE_MARGIN && start <= pending.preResetTextLen) {
+            lastSelectionRef.current = start;
+            pending.slidAfterReset = true;
+            stateManager.moveCursorHorizontal(steps, true);
+          }
+        }
+        return;
+      }
+
+      pendingResetRef.current = null;
+    }
+
+    const maxKnownLen = nativeTextRef.current.length;
+    const deferReset = Boolean(pending && !pending.dispatched);
+    if (start > maxKnownLen) {
+      // Native holds a longer buffer than JS expected (e.g. an earlier reset was dropped):
+      // re-center native buffer instead of dropping all future slides.
+      clearInput(deferReset);
+      return;
+    }
+
+    const prev = lastSelectionRef.current;
+    if (start === prev) return;
+
+    // Ignore stale IME selection echoes from before a re-arm jump, as well as delayed
+    // transient 0 from Android SpannableStringBuilder.replace arriving just after settleReset.
+    const recent = recentResetRef.current;
+    const delta = start - prev;
+    if (recent && now - recent.settledAt < 250) {
+      if (start === 0 && prev > 35) {
+        return;
+      }
+      if (
+        Math.abs(recent.target - recent.fromSelection) > 35 &&
+        Math.abs(delta) > 35
+      ) {
+        if (Math.abs(start - recent.target) <= 35) {
+          lastSelectionRef.current = start;
+        }
+        return;
+      }
+    }
+
+    // Unexpected OS focus/buffer collapse jumping straight to left or right wall
+    if (start === 0 && prev > 35) {
+      lastSelectionRef.current = 0;
+      clearInput(deferReset);
+      return;
+    }
+    if (maxKnownLen > 0 && start === maxKnownLen && prev < maxKnownLen - 35) {
+      lastSelectionRef.current = maxKnownLen;
+      clearInput(deferReset);
+      return;
+    }
+
+    const moveSteps = countSlideSteps(nativeTextRef.current, prev, start);
+    lastSelectionRef.current = start;
+    stateManager.moveCursorHorizontal(moveSteps, true);
+
+    // Unconditionally re-center at physical buffer walls (0 or maxKnownLen) so sliding
+    // in either direction can never lock up, even under rapid <250ms sweeps.
+    const hitLeftWall = start === 0;
+    const hitRightWall = maxKnownLen > 0 && start >= maxKnownLen;
+    if (hitLeftWall || hitRightWall) {
+      clearInput(deferReset, true);
+      return;
+    }
+
+    // Soft re-arm near either margin when cooldown allows
+    if (
+      (start <= REARM_EDGE_MARGIN || start >= maxKnownLen - REARM_EDGE_MARGIN) &&
+      (!recent || now - recent.settledAt > 250)
+    ) {
+      clearInput(deferReset, true);
+    }
+  };
+
+  const focus = useCallback(() => {
     const input = inputRef.current;
     if (input) {
       if (input.isFocused() && !isKeyboardVisible.current) {
         input.blur();
         if (focusTimeoutRef.current) clearTimeout(focusTimeoutRef.current);
         focusTimeoutRef.current = setTimeout(() => {
-          input.focus();
           focusTimeoutRef.current = null;
+          input.focus();
+          clearInput();
         }, 10);
       } else {
         input.focus();
+        clearInput();
       }
-      clearInput();
     }
-  };
+  }, [clearInput]);
 
-  return { inputRef, handleTextChange, handleKeyPress, focus };
+  return {
+    inputRef,
+    handleChange,
+    handleTextChange,
+    handleKeyPress,
+    handleSelectionChange,
+    focus,
+  };
 }

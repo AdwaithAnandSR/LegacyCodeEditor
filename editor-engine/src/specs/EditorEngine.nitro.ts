@@ -149,6 +149,8 @@ export interface EditorEngine
   getLine(lineNumber: number): string;
   /** Get the length of a specific line (1-based), excluding line endings. */
   getLineLength(lineNumber: number): number;
+  /** Get UTF-16 lengths of multiple lines as an array (1-based, inclusive). */
+  getLineLengths(startLine: number, endLine: number): number[];
   /** Get detailed info about a specific line (1-based). */
   getLineInfo(lineNumber: number): LineInfo;
   /** Get text of multiple lines as an array (1-based, inclusive). */
@@ -198,10 +200,10 @@ export interface EditorEngine
 
   // ─── Undo / Redo ──────────────────────────────────────────────────────────
 
-  /** Undo the last edit operation. */
-  undo(): void;
-  /** Redo the last undone edit operation. */
-  redo(): void;
+  /** Undo the last edit operation. Returns where the cursor should go, or undefined if nothing to undo. */
+  undo(): CursorPosition | undefined;
+  /** Redo the last undone edit operation. Returns where the cursor should go, or undefined if nothing to redo. */
+  redo(): CursorPosition | undefined;
   /** Get the current undo/redo state. */
   getUndoRedoState(): UndoRedoState;
   /** Begin grouping subsequent edits into a single undo step. */
@@ -232,6 +234,8 @@ export interface EditorEngine
 
   /** Get the parsed syntax tokens for the given line range (1-based, inclusive). */
   getSyntaxTokens(startLine: number, endLine: number): SyntaxToken[];
+  /** Check background Tree-sitter status (0 = idle, 1 = parsing, 2 = completed tree ready). */
+  getSyntaxStatus(): number;
 
   // ─── Utilities ────────────────────────────────────────────────────────────
 

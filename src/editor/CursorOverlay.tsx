@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect } from "react";
 import { StyleSheet } from "react-native";
 import Animated, {
   useSharedValue,
@@ -17,6 +17,7 @@ export interface CursorOverlayProps {
   docY: SharedValue<number>;
   scrollX: SharedValue<number>;
   scrollY: SharedValue<number>;
+  gutterWidth: SharedValue<number>;
   visible: SharedValue<boolean>;
   active?: boolean;
   activityCount: SharedValue<number>;
@@ -27,42 +28,19 @@ export function CursorOverlay({
   docY,
   scrollX,
   scrollY,
+  gutterWidth,
   visible,
   active = true,
   activityCount,
 }: CursorOverlayProps) {
   const opacity = useSharedValue(1);
-  const opacityRef = useRef(opacity);
-
-  useEffect(() => {
-    const sv = opacityRef.current;
-    if (!active) {
-      cancelAnimation(sv);
-      sv.value = 0;
-      return;
-    }
-
-    cancelAnimation(sv);
-    sv.value = 1;
-    sv.value = withDelay(
-      400,
-      withRepeat(
-        withTiming(0, { duration: EDITOR_THEME.cursorBlinkIntervalMs }),
-        -1,
-        true
-      )
-    );
-
-    return () => {
-      cancelAnimation(sv);
-    };
-  }, [active]);
+  const activeSV = useSharedValue(active);
 
   useAnimatedReaction(
     () => activityCount.value,
     (curr, prev) => {
       "worklet";
-      if (curr !== prev) {
+      if (curr !== prev && activeSV.value) {
         cancelAnimation(opacity);
         opacity.value = 1;
         opacity.value = withDelay(
@@ -70,23 +48,46 @@ export function CursorOverlay({
           withRepeat(
             withTiming(0, { duration: EDITOR_THEME.cursorBlinkIntervalMs }),
             -1,
-            true
-          )
+            true,
+          ),
         );
       }
-    }
+    },
   );
+
+  useEffect(() => {
+    activeSV.set(active);
+    if (!active) {
+      cancelAnimation(opacity);
+      opacity.set(0);
+      return;
+    }
+
+    cancelAnimation(opacity);
+    opacity.set(1);
+    opacity.set(
+      withDelay(
+        400,
+        withRepeat(
+          withTiming(0, { duration: EDITOR_THEME.cursorBlinkIntervalMs }),
+          -1,
+          true,
+        ),
+      ),
+    );
+
+    return () => {
+      cancelAnimation(opacity);
+    };
+  }, [active, activeSV, opacity]);
 
   const animatedStyle = useAnimatedStyle(() => {
     const screenX = docX.value - scrollX.value;
     const screenY = docY.value - scrollY.value;
-    const isBehindGutter = screenX < EDITOR_THEME.gutterWidth;
+    const isBehindGutter = screenX < gutterWidth.value;
     return {
       opacity: visible.value && !isBehindGutter ? opacity.value : 0,
-      transform: [
-        { translateX: screenX },
-        { translateY: screenY },
-      ],
+      transform: [{ translateX: screenX }, { translateY: screenY }],
     };
   });
 

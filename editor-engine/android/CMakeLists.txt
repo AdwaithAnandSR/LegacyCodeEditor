@@ -15,6 +15,15 @@ add_library(${PACKAGE_NAME} SHARED
         ../cpp/parsers/javascript/scanner.c
 )
 
+# Optimize C++ engine and Tree-sitter parser even in Android Debug builds
+target_compile_options(${PACKAGE_NAME} PRIVATE -O2)
+set_source_files_properties(
+        ../cpp/tree-sitter/src/lib.c
+        ../cpp/parsers/javascript/parser.c
+        ../cpp/parsers/javascript/scanner.c
+        PROPERTIES COMPILE_FLAGS "-O3"
+)
+
 # Add Nitrogen specs :)
 include(${CMAKE_SOURCE_DIR}/../nitrogen/generated/android/NitroEditorEngine+autolinking.cmake)
 

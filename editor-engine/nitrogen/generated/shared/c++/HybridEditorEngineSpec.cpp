@@ -33,6 +33,7 @@ namespace margelo::nitro::editorengine {
       prototype.registerHybridMethod("applyEdits", &HybridEditorEngineSpec::applyEdits);
       prototype.registerHybridMethod("getLine", &HybridEditorEngineSpec::getLine);
       prototype.registerHybridMethod("getLineLength", &HybridEditorEngineSpec::getLineLength);
+      prototype.registerHybridMethod("getLineLengths", &HybridEditorEngineSpec::getLineLengths);
       prototype.registerHybridMethod("getLineInfo", &HybridEditorEngineSpec::getLineInfo);
       prototype.registerHybridMethod("getLines", &HybridEditorEngineSpec::getLines);
       prototype.registerHybridMethod("insertLine", &HybridEditorEngineSpec::insertLine);
@@ -54,6 +55,7 @@ namespace margelo::nitro::editorengine {
       prototype.registerHybridMethod("outdentLines", &HybridEditorEngineSpec::outdentLines);
       prototype.registerHybridMethod("findMatchingBracket", &HybridEditorEngineSpec::findMatchingBracket);
       prototype.registerHybridMethod("getSyntaxTokens", &HybridEditorEngineSpec::getSyntaxTokens);
+      prototype.registerHybridMethod("getSyntaxStatus", &HybridEditorEngineSpec::getSyntaxStatus);
       prototype.registerHybridMethod("clampPosition", &HybridEditorEngineSpec::clampPosition);
       prototype.registerHybridMethod("isPositionValid", &HybridEditorEngineSpec::isPositionValid);
       prototype.registerHybridMethod("getContentHash", &HybridEditorEngineSpec::getContentHash);
