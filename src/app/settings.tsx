@@ -12,16 +12,34 @@ import { StatusBar } from "expo-status-bar";
 import { router } from "expo-router";
 import type { LineEnding, SyntaxLanguage } from "editor-engine";
 
-import { useEditorPreferences } from "@/store/useEditorPreferences";
+import {
+  GestureOptionSelector,
+  type GestureOptionSelectorOption,
+} from "@/components/GestureOptionSelector";
+import {
+  useEditorPreferences,
+  type KeyboardAccessoryBarMode,
+} from "@/store/useEditorPreferences";
 import { documentStore } from "@/workspace/documentStore";
 import { languageDisplayName } from "@/workspace/languages";
 
-const LINE_ENDINGS: { value: LineEnding; label: string; description: string }[] = [
+const KEYBOARD_ACCESSORY_BAR_OPTIONS: readonly GestureOptionSelectorOption<KeyboardAccessoryBarMode>[] =
+  [
+    { value: "always", label: "Always", weight: 0.8 },
+    { value: "keyboard", label: "While keyboard active", weight: 1.65 },
+    { value: "never", label: "Never", weight: 0.75 },
+  ];
+
+const LINE_ENDING_OPTIONS: readonly GestureOptionSelectorOption<LineEnding>[] = [
   { value: "lf", label: "LF", description: "Unix / macOS / Linux" },
   { value: "crlf", label: "CRLF", description: "Windows" },
 ];
 
-const LANGUAGES: SyntaxLanguage[] = ["javascript", "typescript", "json"];
+const LANGUAGE_OPTIONS: readonly GestureOptionSelectorOption<SyntaxLanguage>[] = [
+  { value: "javascript", label: languageDisplayName("javascript") },
+  { value: "typescript", label: languageDisplayName("typescript") },
+  { value: "json", label: languageDisplayName("json") },
+];
 
 function syncOpenDocuments() {
   const preferences = useEditorPreferences.getState();
@@ -38,9 +56,16 @@ export default function SettingsScreen() {
   const insertSpaces = useEditorPreferences((state) => state.insertSpaces);
   const lineEnding = useEditorPreferences((state) => state.lineEnding);
   const defaultLanguage = useEditorPreferences((state) => state.defaultLanguage);
+  const keyboardAccessoryBarMode = useEditorPreferences(
+    (state) => state.keyboardAccessoryBarMode,
+  );
 
   const handleDirectionalLock = (enabled: boolean) => {
     useEditorPreferences.getState().setDirectionalLockEnabled(enabled);
+  };
+
+  const handleKeyboardAccessoryBarMode = (mode: KeyboardAccessoryBarMode) => {
+    useEditorPreferences.getState().setKeyboardAccessoryBarMode(mode);
   };
 
   const handleInsertSpaces = (enabled: boolean) => {
@@ -104,40 +129,28 @@ export default function SettingsScreen() {
             value={directionalLockEnabled}
             onValueChange={handleDirectionalLock}
           />
+          <View style={styles.divider} />
+          <Text style={styles.optionTitle}>Keyboard accessory bar</Text>
+          <GestureOptionSelector
+            options={KEYBOARD_ACCESSORY_BAR_OPTIONS}
+            value={keyboardAccessoryBarMode}
+            onChange={handleKeyboardAccessoryBarMode}
+            accessibilityLabel="Keyboard accessory bar visibility"
+          />
+          <Text style={styles.hint}>
+            Swipe or tap to choose when the typing shortcut bar appears in the editor.
+          </Text>
         </View>
 
         <Text style={styles.sectionLabel}>Line endings</Text>
         <View style={styles.card}>
           <Text style={styles.optionTitle}>New line character</Text>
-          <View style={styles.optionRow}>
-            {LINE_ENDINGS.map((option) => {
-              const selected = lineEnding === option.value;
-              return (
-                <Pressable
-                  key={option.value}
-                  style={[styles.optionPill, selected && styles.optionPillSelected]}
-                  onPress={() => handleLineEnding(option.value)}
-                  accessibilityRole="radio"
-                  accessibilityState={{ checked: selected }}
-                  accessibilityLabel={`${option.label}, ${option.description}`}
-                >
-                  <Text
-                    style={[styles.optionLabel, selected && styles.optionLabelSelected]}
-                  >
-                    {option.label}
-                  </Text>
-                  <Text
-                    style={[
-                      styles.optionDescription,
-                      selected && styles.optionDescriptionSelected,
-                    ]}
-                  >
-                    {option.description}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
+          <GestureOptionSelector
+            options={LINE_ENDING_OPTIONS}
+            value={lineEnding}
+            onChange={handleLineEnding}
+            accessibilityLabel="New line character"
+          />
           <Text style={styles.hint}>
             Applied to open documents when changed, and to newly created documents.
           </Text>
@@ -146,26 +159,12 @@ export default function SettingsScreen() {
         <Text style={styles.sectionLabel}>New files</Text>
         <View style={styles.card}>
           <Text style={styles.optionTitle}>Default syntax language</Text>
-          <View style={styles.optionRow}>
-            {LANGUAGES.map((language) => {
-              const selected = defaultLanguage === language;
-              return (
-                <Pressable
-                  key={language}
-                  style={[styles.optionPill, selected && styles.optionPillSelected]}
-                  onPress={() => handleDefaultLanguage(language)}
-                  accessibilityRole="radio"
-                  accessibilityState={{ checked: selected }}
-                >
-                  <Text
-                    style={[styles.optionLabel, selected && styles.optionLabelSelected]}
-                  >
-                    {languageDisplayName(language)}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
+          <GestureOptionSelector
+            options={LANGUAGE_OPTIONS}
+            value={defaultLanguage}
+            onChange={handleDefaultLanguage}
+            accessibilityLabel="Default syntax language"
+          />
           <Text style={styles.hint}>
             Used for new untitled files. Opened files detect their language from the
             extension.
@@ -301,42 +300,6 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: "500",
     marginBottom: 10,
-  },
-  optionRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 8,
-  },
-  optionPill: {
-    flexGrow: 1,
-    flexBasis: 88,
-    backgroundColor: "#333337",
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: "#444448",
-    paddingHorizontal: 10,
-    paddingVertical: 9,
-    alignItems: "center",
-  },
-  optionPillSelected: {
-    backgroundColor: "#0E7AD4",
-    borderColor: "#2F96EA",
-  },
-  optionLabel: {
-    color: "#D4D4D4",
-    fontSize: 13,
-    fontWeight: "600",
-  },
-  optionLabelSelected: {
-    color: "#FFFFFF",
-  },
-  optionDescription: {
-    color: "#9A9A9A",
-    fontSize: 10,
-    marginTop: 2,
-  },
-  optionDescriptionSelected: {
-    color: "#DCEBFA",
   },
   hint: {
     color: "#8C8C8C",

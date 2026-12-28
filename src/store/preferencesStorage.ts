@@ -1,11 +1,14 @@
 import { createMMKV } from "react-native-mmkv";
 import type { LineEnding, SyntaxLanguage } from "editor-engine";
 
+export type KeyboardAccessoryBarMode = "always" | "keyboard" | "never";
+
 export interface EditorPreferenceValues {
   directionalLockEnabled: boolean;
   insertSpaces: boolean;
   lineEnding: LineEnding;
   defaultLanguage: SyntaxLanguage;
+  keyboardAccessoryBarMode: KeyboardAccessoryBarMode;
 }
 
 export const DEFAULT_EDITOR_PREFERENCES: EditorPreferenceValues = {
@@ -13,6 +16,7 @@ export const DEFAULT_EDITOR_PREFERENCES: EditorPreferenceValues = {
   insertSpaces: true,
   lineEnding: "lf",
   defaultLanguage: "javascript",
+  keyboardAccessoryBarMode: "keyboard",
 };
 
 export const PREFERENCE_STORAGE_KEYS = {
@@ -20,6 +24,7 @@ export const PREFERENCE_STORAGE_KEYS = {
   insertSpaces: "editor.insertSpaces",
   lineEnding: "editor.lineEnding",
   defaultLanguage: "editor.defaultLanguage",
+  keyboardAccessoryBarMode: "editor.keyboardAccessoryBarMode",
 } as const satisfies Record<keyof EditorPreferenceValues, string>;
 
 export interface PreferenceStorage {
@@ -46,6 +51,12 @@ function isLineEnding(value: string | undefined): value is LineEnding {
 
 function isSyntaxLanguage(value: string | undefined): value is SyntaxLanguage {
   return value === "javascript" || value === "typescript" || value === "json";
+}
+
+function isKeyboardAccessoryBarMode(
+  value: string | undefined,
+): value is KeyboardAccessoryBarMode {
+  return value === "always" || value === "keyboard" || value === "never";
 }
 
 function readBoolean(
@@ -77,6 +88,10 @@ export function readEditorPreferences(
     storage,
     PREFERENCE_STORAGE_KEYS.defaultLanguage,
   );
+  const keyboardAccessoryBarMode = readString(
+    storage,
+    PREFERENCE_STORAGE_KEYS.keyboardAccessoryBarMode,
+  );
 
   return {
     directionalLockEnabled: readBoolean(
@@ -95,6 +110,9 @@ export function readEditorPreferences(
     defaultLanguage: isSyntaxLanguage(defaultLanguage)
       ? defaultLanguage
       : DEFAULT_EDITOR_PREFERENCES.defaultLanguage,
+    keyboardAccessoryBarMode: isKeyboardAccessoryBarMode(keyboardAccessoryBarMode)
+      ? keyboardAccessoryBarMode
+      : DEFAULT_EDITOR_PREFERENCES.keyboardAccessoryBarMode,
   };
 }
 

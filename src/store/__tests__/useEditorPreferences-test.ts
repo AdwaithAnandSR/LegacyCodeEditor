@@ -44,12 +44,14 @@ describe("editor preferences", () => {
     store.setInsertSpaces(false);
     store.setLineEnding("crlf");
     store.setDefaultLanguage("json");
+    store.setKeyboardAccessoryBarMode("never");
 
     expect(useEditorPreferences.getState()).toMatchObject({
       directionalLockEnabled: false,
       insertSpaces: false,
       lineEnding: "crlf",
       defaultLanguage: "json",
+      keyboardAccessoryBarMode: "never",
     });
 
     useEditorPreferences.getState().resetPreferences();
@@ -63,6 +65,7 @@ describe("editor preferences", () => {
     firstSession.getState().setInsertSpaces(false);
     firstSession.getState().setLineEnding("crlf");
     firstSession.getState().setDefaultLanguage("typescript");
+    firstSession.getState().setKeyboardAccessoryBarMode("always");
 
     const secondSession = createEditorPreferencesStore(storage);
     expect(secondSession.getState()).toMatchObject({
@@ -70,6 +73,7 @@ describe("editor preferences", () => {
       insertSpaces: false,
       lineEnding: "crlf",
       defaultLanguage: "typescript",
+      keyboardAccessoryBarMode: "always",
     });
 
     secondSession.getState().resetPreferences();
@@ -87,6 +91,7 @@ describe("editor preferences", () => {
       lineEnding: "crlf",
       directionalLockEnabled: true,
       defaultLanguage: "javascript",
+      keyboardAccessoryBarMode: "keyboard",
     });
 
     useEditorPreferences.getState().resetPreferences();

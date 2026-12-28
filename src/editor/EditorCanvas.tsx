@@ -38,6 +38,7 @@ import { FloatingMenu } from "./FloatingMenu";
 import { CursorOverlay } from "./CursorOverlay";
 import { EDITOR_THEME } from "./theme";
 import { KeyboardAccessoryBar } from "./KeyboardAccessoryBar";
+import { useEditorPreferences } from "@/store/useEditorPreferences";
 
 export interface EditorCanvasProps {
   initialContent?: string;
@@ -87,6 +88,10 @@ function StandaloneEditorCanvas({ initialContent }: { initialContent: string }) 
 }
 
 function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager }) {
+  const keyboardAccessoryBarMode = useEditorPreferences(
+    (state) => state.keyboardAccessoryBarMode,
+  );
+
   const fontProvider = useFonts({
     SpaceMono: [require("../../assets/fonts/SpaceMono-Regular.ttf")],
   });
@@ -509,7 +514,12 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
           <FloatingMenu stateManager={stateManager} isScrolling={isScrolling} />
         </View>
       </GestureDetector>
-      <KeyboardAccessoryBar stateManager={stateManager} />
+      {keyboardAccessoryBarMode !== "never" ? (
+        <KeyboardAccessoryBar
+          stateManager={stateManager}
+          alwaysVisible={keyboardAccessoryBarMode === "always"}
+        />
+      ) : null}
     </View>
   );
 }

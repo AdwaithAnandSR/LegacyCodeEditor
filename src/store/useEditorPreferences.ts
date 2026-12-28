@@ -8,17 +8,19 @@ import {
   readEditorPreferences,
   saveEditorPreference,
   type EditorPreferenceValues,
+  type KeyboardAccessoryBarMode,
   type PreferenceStorage,
 } from "./preferencesStorage";
 
 export { DEFAULT_EDITOR_PREFERENCES };
-export type { EditorPreferenceValues };
+export type { EditorPreferenceValues, KeyboardAccessoryBarMode };
 
 export interface EditorPreferencesState extends EditorPreferenceValues {
   setDirectionalLockEnabled: (enabled: boolean) => void;
   setInsertSpaces: (enabled: boolean) => void;
   setLineEnding: (lineEnding: LineEnding) => void;
   setDefaultLanguage: (language: SyntaxLanguage) => void;
+  setKeyboardAccessoryBarMode: (mode: KeyboardAccessoryBarMode) => void;
   resetPreferences: () => void;
 }
 
@@ -42,6 +44,10 @@ export function createEditorPreferencesStore(
     setDefaultLanguage: (language: SyntaxLanguage) => {
       saveEditorPreference(storage, "defaultLanguage", language);
       set({ defaultLanguage: language });
+    },
+    setKeyboardAccessoryBarMode: (mode: KeyboardAccessoryBarMode) => {
+      saveEditorPreference(storage, "keyboardAccessoryBarMode", mode);
+      set({ keyboardAccessoryBarMode: mode });
     },
     resetPreferences: () => {
       clearEditorPreferences(storage);

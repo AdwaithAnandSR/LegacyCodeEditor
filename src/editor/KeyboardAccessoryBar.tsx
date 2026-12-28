@@ -9,7 +9,10 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import Animated, { useAnimatedStyle } from 'react-native-reanimated';
-import { useReanimatedKeyboardAnimation } from 'react-native-keyboard-controller';
+import {
+  useKeyboardState,
+  useReanimatedKeyboardAnimation,
+} from 'react-native-keyboard-controller';
 import { SwipeButton } from './SwipeButton';
 import { EDITOR_THEME } from './theme';
 import type { EditorStateManager } from './EditorStateManager';
@@ -247,6 +250,8 @@ export interface KeyboardAccessoryBarProps {
   initialMode?: AccessoryVisibilityMode;
   /** Callback fired whenever the visibility mode changes */
   onModeChange?: (mode: AccessoryVisibilityMode) => void;
+  /** Keep the bar visible even when the keyboard is closed. Defaults to false. */
+  alwaysVisible?: boolean;
 }
 
 export function KeyboardAccessoryBar({
@@ -256,6 +261,7 @@ export function KeyboardAccessoryBar({
   customCatalog,
   initialMode = 'two',
   onModeChange,
+  alwaysVisible = false,
 }: KeyboardAccessoryBarProps) {
   const [isReady, setIsReady] = useState(false);
   const [isShiftActive, setIsShiftActive] = useState(false);
@@ -278,6 +284,7 @@ export function KeyboardAccessoryBar({
   }, []);
 
   const { height: keyboardHeight } = useReanimatedKeyboardAnimation();
+  const isKeyboardVisible = useKeyboardState((state) => state.isVisible);
   const animatedOverlayStyle = useAnimatedStyle(() => ({
     transform: [{ translateY: keyboardHeight.value }],
   }));
@@ -344,6 +351,10 @@ export function KeyboardAccessoryBar({
   const mode = currentStep.mode;
   const visibleRows = mode === 'two' ? 2 : mode === 'one' ? 1 : 0;
   const barHeight = visibleRows * ACCESSORY_ROW_HEIGHT;
+
+  if (!alwaysVisible && !isKeyboardVisible) {
+    return null;
+  }
 
   return (
     <>

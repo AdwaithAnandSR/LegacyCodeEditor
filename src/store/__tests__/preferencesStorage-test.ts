@@ -42,12 +42,14 @@ describe("editor preference storage", () => {
     storage.set(PREFERENCE_STORAGE_KEYS.insertSpaces, false);
     storage.set(PREFERENCE_STORAGE_KEYS.lineEnding, "crlf");
     storage.set(PREFERENCE_STORAGE_KEYS.defaultLanguage, "json");
+    storage.set(PREFERENCE_STORAGE_KEYS.keyboardAccessoryBarMode, "never");
 
     expect(readEditorPreferences(storage)).toEqual({
       directionalLockEnabled: false,
       insertSpaces: false,
       lineEnding: "crlf",
       defaultLanguage: "json",
+      keyboardAccessoryBarMode: "never",
     });
   });
 
@@ -57,12 +59,14 @@ describe("editor preference storage", () => {
     storage.set(PREFERENCE_STORAGE_KEYS.insertSpaces, "not a boolean");
     storage.set(PREFERENCE_STORAGE_KEYS.lineEnding, "cr");
     storage.set(PREFERENCE_STORAGE_KEYS.defaultLanguage, "python");
+    storage.set(PREFERENCE_STORAGE_KEYS.keyboardAccessoryBarMode, "sometimes");
 
     expect(readEditorPreferences(storage)).toEqual({
       directionalLockEnabled: false,
       insertSpaces: true,
       lineEnding: "lf",
       defaultLanguage: "javascript",
+      keyboardAccessoryBarMode: "keyboard",
     });
   });
 
