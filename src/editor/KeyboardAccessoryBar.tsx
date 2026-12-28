@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
-  LayoutAnimation,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -8,7 +7,14 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
-import Animated, { useAnimatedStyle } from 'react-native-reanimated';
+import Animated, {
+  Easing,
+  useAnimatedStyle,
+  useDerivedValue,
+  useReducedMotion,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 import {
   useKeyboardState,
   useReanimatedKeyboardAnimation,
@@ -27,6 +33,18 @@ export const ITEM_GAP = 6;
 
 const { accessory } = EDITOR_THEME;
 const OVERLAY_HEADROOM = 48;
+const ROW_TRANSITION = {
+  duration: 220,
+  easing: Easing.out(Easing.cubic),
+};
+const CHEVRON_TRANSITION = {
+  duration: 180,
+  easing: Easing.out(Easing.cubic),
+};
+
+function rowsForMode(mode: AccessoryVisibilityMode): number {
+  return mode === 'two' ? 2 : mode === 'one' ? 1 : 0;
+}
 
 export interface AccessoryButtonActionContext {
   stateManager: EditorStateManager;
@@ -283,11 +301,10 @@ export function KeyboardAccessoryBar({
     return () => clearTimeout(timer);
   }, []);
 
-  const { height: keyboardHeight } = useReanimatedKeyboardAnimation();
+  const { height: keyboardHeight, progress: keyboardProgress } =
+    useReanimatedKeyboardAnimation();
   const isKeyboardVisible = useKeyboardState((state) => state.isVisible);
-  const animatedOverlayStyle = useAnimatedStyle(() => ({
-    transform: [{ translateY: keyboardHeight.value }],
-  }));
+  const reduceMotion = useReducedMotion();
 
   const { width: windowWidth } = useWindowDimensions();
 
@@ -305,6 +322,71 @@ export function KeyboardAccessoryBar({
   const initialIndex = initialMode === 'one' ? 1 : initialMode === 'hidden' ? 2 : 0;
 
   const [cycleIndex, setCycleIndex] = useState(initialIndex);
+
+  const initialStep = CYCLE_STEPS[initialIndex];
+  const rows = useSharedValue(rowsForMode(initialStep.mode));
+  const chevronProgress = useSharedValue(initialStep.direction === 'up' ? 1 : 0);
+
+  const keyboardReveal = useDerivedValue(() =>
+    alwaysVisible ? 1 : Math.min(1, Math.max(0, keyboardProgress.value)),
+  );
+
+  const spacerStyle = useAnimatedStyle(() => ({
+    height: Math.max(0, rows.value) * ACCESSORY_ROW_HEIGHT,
+  }));
+
+  const overlayStyle = useAnimatedStyle(() => {
+    const reveal = keyboardReveal.value;
+    return {
+      height: Math.max(0, rows.value) * ACCESSORY_ROW_HEIGHT + OVERLAY_HEADROOM,
+      opacity: reveal,
+      transform: [{ translateY: keyboardHeight.value }],
+      pointerEvents: reveal > 0 ? 'box-none' : 'none',
+    };
+  });
+
+  const barContainerStyle = useAnimatedStyle(() => {
+    const rowCount = Math.max(0, rows.value);
+    return {
+      height: rowCount * ACCESSORY_ROW_HEIGHT,
+      opacity: Math.min(1, rowCount),
+      pointerEvents: rowCount > 0 ? 'auto' : 'none',
+    };
+  });
+
+  const rowTwoStyle = useAnimatedStyle(() => {
+    const secondRow = Math.min(1, Math.max(0, rows.value - 1));
+    return {
+      opacity: secondRow,
+      pointerEvents: secondRow > 0 ? 'auto' : 'none',
+    };
+  });
+
+  const handlePositionStyle = useAnimatedStyle(() => {
+    const rowCount = Math.min(2, Math.max(0, rows.value));
+    return {
+      bottom:
+        rowCount <= 1
+          ? 12 + rowCount * 40
+          : 52 + (rowCount - 1) * 44,
+    };
+  });
+
+  const firstHandleRowStyle = useAnimatedStyle(() => ({
+    opacity: Math.min(1, 0.3 + Math.max(0, rows.value) * 0.7),
+  }));
+
+  const secondHandleRowStyle = useAnimatedStyle(() => ({
+    opacity: 0.3 + Math.min(1, Math.max(0, rows.value - 1)) * 0.7,
+  }));
+
+  const chevronStyle = useAnimatedStyle(() => {
+    const progress = chevronProgress.value;
+    return {
+      transform: [{ rotate: `${45 - 180 * progress}deg` }],
+      marginTop: -3 + 6 * progress,
+    };
+  });
 
   const mergedCatalog = useMemo(
     () => (customCatalog ? { ...ACCESSORY_CATALOG, ...customCatalog } : ACCESSORY_CATALOG),
@@ -342,15 +424,25 @@ export function KeyboardAccessoryBar({
 
   const cycleVisibility = useCallback(() => {
     const nextIndex = (cycleIndex + 1) % CYCLE_STEPS.length;
-    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    const nextStep = CYCLE_STEPS[nextIndex];
+    const nextRows = rowsForMode(nextStep.mode);
+    const nextChevronProgress = nextStep.direction === 'up' ? 1 : 0;
+
+    rows.set(
+      reduceMotion ? nextRows : withTiming(nextRows, ROW_TRANSITION),
+    );
+    chevronProgress.set(
+      reduceMotion
+        ? nextChevronProgress
+        : withTiming(nextChevronProgress, CHEVRON_TRANSITION),
+    );
+
     setCycleIndex(nextIndex);
-    onModeChange?.(CYCLE_STEPS[nextIndex].mode);
-  }, [cycleIndex, onModeChange]);
+    onModeChange?.(nextStep.mode);
+  }, [cycleIndex, onModeChange, reduceMotion, rows, chevronProgress]);
 
   const currentStep = CYCLE_STEPS[cycleIndex];
   const mode = currentStep.mode;
-  const visibleRows = mode === 'two' ? 2 : mode === 'one' ? 1 : 0;
-  const barHeight = visibleRows * ACCESSORY_ROW_HEIGHT;
 
   if (!alwaysVisible && !isKeyboardVisible) {
     return null;
@@ -359,53 +451,51 @@ export function KeyboardAccessoryBar({
   return (
     <>
       {/* In-flow spacer so EditorCanvas flex layout adapts and resizes properly */}
-      {barHeight > 0 && <View style={{ height: barHeight }} />}
+      <Animated.View pointerEvents="none" style={spacerStyle} />
 
       {/* Floating overlay container to avoid hit-test clipping on iOS/Android */}
-      <Animated.View
-        style={[
-          styles.floatingOverlay,
-          { height: barHeight + OVERLAY_HEADROOM },
-          animatedOverlayStyle,
-        ]}
-        pointerEvents="box-none"
-      >
+      <Animated.View style={[styles.floatingOverlay, overlayStyle]}>
         {/* Capsule handle showing current row count and next expand/collapse direction */}
-        <Pressable
-          style={({ pressed }) => [
-            styles.handle,
-            { bottom: barHeight > 0 ? barHeight + 8 : 12 },
-            pressed && styles.handlePressed,
-          ]}
-          onPress={cycleVisibility}
-          accessibilityRole="button"
-          accessibilityLabel={currentStep.accessibilityLabel}
-          accessibilityState={{ expanded: mode !== 'hidden' }}
-          hitSlop={{ top: 10, bottom: 10, left: 12, right: 12 }}
+        <Animated.View
+          style={[styles.handlePositioner, handlePositionStyle]}
+          pointerEvents="box-none"
         >
-          <View style={styles.handleRows} pointerEvents="none">
-            <View
-              style={[styles.handleRow, visibleRows < 1 && styles.handleRowDim]}
-            />
-            <View
-              style={[styles.handleRow, visibleRows < 2 && styles.handleRowDim]}
-            />
-          </View>
-          <View style={styles.handleChevronWrap} pointerEvents="none">
-            <View
-              style={[
-                styles.handleChevron,
-                currentStep.direction === 'up'
-                  ? styles.handleChevronUp
-                  : styles.handleChevronDown,
-              ]}
-            />
-          </View>
-        </Pressable>
+          <Pressable
+            style={({ pressed }) => [
+              styles.handle,
+              pressed && styles.handlePressed,
+            ]}
+            onPress={cycleVisibility}
+            accessibilityRole="button"
+            accessibilityLabel={currentStep.accessibilityLabel}
+            accessibilityState={{ expanded: mode !== 'hidden' }}
+            hitSlop={{ top: 10, bottom: 10, left: 12, right: 12 }}
+          >
+            <View style={styles.handleRows} pointerEvents="none">
+              <Animated.View
+                style={[styles.handleRow, firstHandleRowStyle]}
+              />
+              <Animated.View
+                style={[styles.handleRow, secondHandleRowStyle]}
+              />
+            </View>
+            <View style={styles.handleChevronWrap} pointerEvents="none">
+              <Animated.View
+                style={[styles.handleChevron, chevronStyle]}
+              />
+            </View>
+          </Pressable>
+        </Animated.View>
 
         {/* Accessory dock */}
-        {isReady && barHeight > 0 && (
-          <View style={[styles.barContainer, { height: barHeight }]}>
+        {isReady && (
+          <Animated.View
+            style={[styles.barContainer, barContainerStyle]}
+            accessibilityElementsHidden={mode === 'hidden'}
+            importantForAccessibility={
+              mode === 'hidden' ? 'no-hide-descendants' : 'auto'
+            }
+          >
             <AccessoryRow
               items={resolvedRow1}
               itemWidth={itemWidth}
@@ -413,7 +503,13 @@ export function KeyboardAccessoryBar({
               isShiftActive={isShiftActive}
               isCtrlActive={isCtrlActive}
             />
-            {mode === 'two' && (
+            <Animated.View
+              style={rowTwoStyle}
+              accessibilityElementsHidden={mode !== 'two'}
+              importantForAccessibility={
+                mode === 'two' ? 'auto' : 'no-hide-descendants'
+              }
+            >
               <AccessoryRow
                 items={resolvedRow2}
                 itemWidth={itemWidth}
@@ -422,8 +518,8 @@ export function KeyboardAccessoryBar({
                 isCtrlActive={isCtrlActive}
                 secondary
               />
-            )}
-          </View>
+            </Animated.View>
+          </Animated.View>
         )}
       </Animated.View>
     </>
@@ -628,9 +724,15 @@ const styles = StyleSheet.create({
     overflow: 'visible',
     zIndex: 99,
   },
-  handle: {
+  handlePositioner: {
     position: 'absolute',
-    right: 10,
+    left: 0,
+    right: 0,
+    alignItems: 'flex-end',
+    paddingRight: 10,
+    zIndex: 20,
+  },
+  handle: {
     height: 26,
     paddingHorizontal: 11,
     borderRadius: 13,
@@ -646,7 +748,6 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.4,
     shadowRadius: 4,
     elevation: 8,
-    zIndex: 20,
   },
   handlePressed: {
     backgroundColor: accessory.handlePressed,
@@ -661,9 +762,6 @@ const styles = StyleSheet.create({
     borderRadius: 1,
     backgroundColor: accessory.handleIcon,
   },
-  handleRowDim: {
-    opacity: 0.3,
-  },
   handleChevronWrap: {
     width: 8,
     height: 8,
@@ -676,14 +774,6 @@ const styles = StyleSheet.create({
     borderRightWidth: 1.5,
     borderBottomWidth: 1.5,
     borderColor: accessory.handleIcon,
-  },
-  handleChevronDown: {
-    transform: [{ rotate: '45deg' }],
-    marginTop: -3,
-  },
-  handleChevronUp: {
-    transform: [{ rotate: '-135deg' }],
-    marginTop: 3,
   },
   // The dock sits above the handle so swipe option popups are never obscured.
   barContainer: {
