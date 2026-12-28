@@ -181,7 +181,7 @@ export default function SettingsScreen() {
         </Pressable>
 
         <Text style={styles.footer}>
-          Settings take effect immediately in the editor.
+          Settings are saved on this device and take effect immediately in the editor.
         </Text>
       </ScrollView>
     </SafeAreaView>

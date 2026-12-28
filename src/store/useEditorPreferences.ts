@@ -1,18 +1,20 @@
 import { create } from "zustand";
 import type { LineEnding, SyntaxLanguage } from "editor-engine";
 
-export const DEFAULT_EDITOR_PREFERENCES = {
-  directionalLockEnabled: true,
-  insertSpaces: true,
-  lineEnding: "lf" as LineEnding,
-  defaultLanguage: "javascript" as SyntaxLanguage,
-} as const;
+import {
+  DEFAULT_EDITOR_PREFERENCES,
+  clearEditorPreferences,
+  defaultPreferenceStorage,
+  readEditorPreferences,
+  saveEditorPreference,
+  type EditorPreferenceValues,
+  type PreferenceStorage,
+} from "./preferencesStorage";
 
-export interface EditorPreferencesState {
-  directionalLockEnabled: boolean;
-  insertSpaces: boolean;
-  lineEnding: LineEnding;
-  defaultLanguage: SyntaxLanguage;
+export { DEFAULT_EDITOR_PREFERENCES };
+export type { EditorPreferenceValues };
+
+export interface EditorPreferencesState extends EditorPreferenceValues {
   setDirectionalLockEnabled: (enabled: boolean) => void;
   setInsertSpaces: (enabled: boolean) => void;
   setLineEnding: (lineEnding: LineEnding) => void;
@@ -20,12 +22,32 @@ export interface EditorPreferencesState {
   resetPreferences: () => void;
 }
 
-export const useEditorPreferences = create<EditorPreferencesState>((set) => ({
-  ...DEFAULT_EDITOR_PREFERENCES,
-  setDirectionalLockEnabled: (enabled: boolean) =>
-    set({ directionalLockEnabled: enabled }),
-  setInsertSpaces: (enabled: boolean) => set({ insertSpaces: enabled }),
-  setLineEnding: (lineEnding: LineEnding) => set({ lineEnding }),
-  setDefaultLanguage: (language: SyntaxLanguage) => set({ defaultLanguage: language }),
-  resetPreferences: () => set({ ...DEFAULT_EDITOR_PREFERENCES }),
-}));
+export function createEditorPreferencesStore(
+  storage: PreferenceStorage = defaultPreferenceStorage,
+) {
+  return create<EditorPreferencesState>((set) => ({
+    ...readEditorPreferences(storage),
+    setDirectionalLockEnabled: (enabled: boolean) => {
+      saveEditorPreference(storage, "directionalLockEnabled", enabled);
+      set({ directionalLockEnabled: enabled });
+    },
+    setInsertSpaces: (enabled: boolean) => {
+      saveEditorPreference(storage, "insertSpaces", enabled);
+      set({ insertSpaces: enabled });
+    },
+    setLineEnding: (lineEnding: LineEnding) => {
+      saveEditorPreference(storage, "lineEnding", lineEnding);
+      set({ lineEnding });
+    },
+    setDefaultLanguage: (language: SyntaxLanguage) => {
+      saveEditorPreference(storage, "defaultLanguage", language);
+      set({ defaultLanguage: language });
+    },
+    resetPreferences: () => {
+      clearEditorPreferences(storage);
+      set({ ...DEFAULT_EDITOR_PREFERENCES });
+    },
+  }));
+}
+
+export const useEditorPreferences = createEditorPreferencesStore();
