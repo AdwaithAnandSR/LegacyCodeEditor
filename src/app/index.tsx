@@ -109,10 +109,13 @@ export default function EditorScreen() {
         name: picked.name,
         uri: picked.uri,
         content: picked.content,
+        canWrite: picked.canWrite,
       });
       setStatus({
         kind: "info",
-        message: `Opened ${picked.name} (${formatFileSize(picked.size)})`,
+        message: picked.canWrite
+          ? `Opened ${picked.name} (${formatFileSize(picked.size)})`
+          : `Opened ${picked.name} (read-only; Save creates a copy)`,
       });
     } catch (error) {
       setStatus({
@@ -134,20 +137,59 @@ export default function EditorScreen() {
       });
       return;
     }
+    if (!activeDoc.canWrite) {
+      setStatus({
+        kind: "info",
+        message: "This file is read-only. Choose a name to save a copy.",
+      });
+      setSaveModal({
+        documentId: activeDoc.id,
+        mode: "saveAs",
+        initialName: activeDoc.title,
+      });
+      return;
+    }
+    const uri = activeDoc.uri;
     setBusy(true);
     try {
       const content = activeDoc.stateManager.getContent();
-      writeTextToUri(activeDoc.uri, content);
+      writeTextToUri(uri, content);
       markDocumentSaved(activeDoc.id);
       setStatus({
         kind: "info",
         message: `Saved ${activeDoc.title} (${formatFileSize(utf8ByteLength(content))})`,
       });
     } catch (error) {
-      setStatus({
-        kind: "error",
-        message: getErrorMessage(error, "Could not save the file."),
-      });
+      const message = getErrorMessage(error, "Could not save the file.");
+      if (uri.startsWith("content://")) {
+        Alert.alert(
+          "Couldn't overwrite file",
+          `${message}\n\nSave a copy in the app's documents folder instead?`,
+          [
+            {
+              text: "Cancel",
+              style: "cancel",
+              onPress: () => setStatus({ kind: "error", message }),
+            },
+            {
+              text: "Save a Copy",
+              onPress: () => {
+                setStatus({
+                  kind: "info",
+                  message: "Choose a name for the copy.",
+                });
+                setSaveModal({
+                  documentId: activeDoc.id,
+                  mode: "saveAs",
+                  initialName: activeDoc.title,
+                });
+              },
+            },
+          ],
+        );
+      } else {
+        setStatus({ kind: "error", message });
+      }
     } finally {
       setBusy(false);
     }
@@ -165,6 +207,7 @@ export default function EditorScreen() {
           title: saved.name,
           uri: saved.uri,
           language,
+          canWrite: true,
         });
         setSaveModal(null);
         setStatus({
@@ -290,13 +333,16 @@ export default function EditorScreen() {
     },
   }));
 
+  const documentState = activeDoc
+    ? activeDoc.isDirty
+      ? "Unsaved changes"
+      : activeDoc.uri
+        ? "Saved"
+        : "Not saved yet"
+    : "";
   const subtitle = activeDoc
     ? `${languageDisplayName(activeDoc.language)} · ${
-        activeDoc.isDirty
-          ? "Unsaved changes"
-          : activeDoc.uri
-            ? "Saved"
-            : "Not saved yet"
+        activeDoc.canWrite ? documentState : `Read-only · ${documentState}`
       }`
     : "";
 

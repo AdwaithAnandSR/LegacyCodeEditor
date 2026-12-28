@@ -184,6 +184,29 @@ describe("document store creation and opening", () => {
     });
     expect(store.getState().documents.find((doc) => doc.id === id)?.language).toBe("json");
   });
+
+  test("tracks read-only external documents until saved as an editable copy", () => {
+    const { store } = makeStore();
+    const id = store.getState().openDocument({
+      name: "readonly.ts",
+      uri: "content://provider/readonly",
+      content: "const x = 1;",
+      canWrite: false,
+    });
+    expect(store.getState().documents.find((doc) => doc.id === id)?.canWrite).toBe(false);
+
+    store.getState().markDocumentSaved(id, {
+      title: "readonly-copy.ts",
+      uri: "file:///app/documents/readonly-copy.ts",
+      canWrite: true,
+    });
+    expect(store.getState().documents.find((doc) => doc.id === id)).toMatchObject({
+      title: "readonly-copy.ts",
+      uri: "file:///app/documents/readonly-copy.ts",
+      canWrite: true,
+      isDirty: false,
+    });
+  });
 });
 
 describe("document store preferences", () => {

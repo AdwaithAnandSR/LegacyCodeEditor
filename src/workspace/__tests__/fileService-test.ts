@@ -1,12 +1,14 @@
 import * as DocumentPicker from "expo-document-picker";
 import * as Sharing from "expo-sharing";
 
+import * as DocumentAccess from "../documentAccess";
 import {
   MAX_OPEN_FILE_BYTES,
   exportTextDocument,
   formatFileSize,
   getErrorMessage,
   pickTextDocument,
+  readTextDocumentContent,
   saveTextDocumentAs,
   utf8ByteLength,
   validateTextContent,
@@ -93,8 +95,15 @@ jest.mock("expo-sharing", () => ({
   shareAsync: jest.fn(),
 }));
 
+jest.mock("../documentAccess", () => ({
+  persistDocumentUriAccess: jest.fn(),
+  getDocumentUriAccess: jest.fn(),
+  releaseDocumentUriAccess: jest.fn(),
+}));
+
 const mockPicker = DocumentPicker as jest.Mocked<typeof DocumentPicker>;
 const mockSharing = Sharing as jest.Mocked<typeof Sharing>;
+const mockDocumentAccess = DocumentAccess as jest.Mocked<typeof DocumentAccess>;
 const fsState = (
   jest.requireMock("expo-file-system") as {
     __state: {
@@ -112,6 +121,10 @@ beforeEach(() => {
   fsState.failWriteUris.clear();
   mockSharing.isAvailableAsync.mockResolvedValue(true);
   mockSharing.shareAsync.mockResolvedValue();
+  mockDocumentAccess.persistDocumentUriAccess.mockReturnValue({
+    canRead: true,
+    canWrite: true,
+  });
 });
 
 describe("fileService helpers", () => {
@@ -169,6 +182,34 @@ describe("pickTextDocument", () => {
       name: "main.ts",
       content,
       size: utf8ByteLength(content),
+      canWrite: true,
+    });
+    expect(mockDocumentAccess.persistDocumentUriAccess).toHaveBeenCalledWith(
+      "content://provider/doc/1",
+    );
+  });
+
+  test("marks documents from read-only Android providers", async () => {
+    fsState.files.set("content://provider/doc/readonly", "hello");
+    mockDocumentAccess.persistDocumentUriAccess.mockReturnValueOnce({
+      canRead: true,
+      canWrite: false,
+    });
+    mockPicker.getDocumentAsync.mockResolvedValueOnce({
+      canceled: false,
+      assets: [
+        {
+          name: "readonly.txt",
+          uri: "content://provider/doc/readonly",
+          lastModified: 0,
+        },
+      ],
+    });
+
+    await expect(pickTextDocument()).resolves.toMatchObject({
+      name: "readonly.txt",
+      content: "hello",
+      canWrite: false,
     });
   });
 
@@ -217,6 +258,27 @@ describe("pickTextDocument", () => {
       code: "pick-failed",
       message: expect.stringContaining("picker unavailable"),
     });
+  });
+});
+
+describe("readTextDocumentContent", () => {
+  test("reads existing URIs and reports missing or binary files", async () => {
+    fsState.files.set("content://provider/doc/1", "const x = 1;");
+    await expect(
+      readTextDocumentContent("content://provider/doc/1", "main.ts"),
+    ).resolves.toEqual({ content: "const x = 1;", size: 12 });
+
+    await expect(
+      readTextDocumentContent("content://provider/doc/missing", "gone.ts"),
+    ).rejects.toMatchObject({
+      code: "read-failed",
+      message: expect.stringContaining("gone.ts"),
+    });
+
+    fsState.files.set("content://provider/doc/binary", "a\u0000b");
+    await expect(
+      readTextDocumentContent("content://provider/doc/binary", "binary.bin"),
+    ).rejects.toMatchObject({ code: "binary-file" });
   });
 });
 

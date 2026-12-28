@@ -2,6 +2,7 @@ import * as DocumentPicker from "expo-document-picker";
 import { Directory, File, Paths } from "expo-file-system";
 import * as Sharing from "expo-sharing";
 
+import { persistDocumentUriAccess } from "./documentAccess";
 import {
   mimeTypeForLanguage,
   normalizeDocumentName,
@@ -32,6 +33,12 @@ export class FileOperationError extends Error {
 export interface PickedTextDocument {
   uri: string;
   name: string;
+  content: string;
+  size: number;
+  canWrite: boolean;
+}
+
+export interface ReadTextDocument {
   content: string;
   size: number;
 }
@@ -119,13 +126,33 @@ export async function pickTextDocument(): Promise<PickedTextDocument | null> {
     throw new FileOperationError("too-large", ensureTooLargeMessage(asset.size));
   }
 
+  const access = persistDocumentUriAccess(asset.uri);
+  const { content, size } = await readTextDocumentContent(asset.uri, asset.name);
+
+  return {
+    uri: asset.uri,
+    name: sanitizeFileName(asset.name, "untitled"),
+    content,
+    size,
+    canWrite: access?.canWrite ?? true,
+  };
+}
+
+/**
+ * Read and validate a text document from any Expo FileSystem-compatible URI,
+ * including Android SAF `content://` documents.
+ */
+export async function readTextDocumentContent(
+  uri: string,
+  name: string,
+): Promise<ReadTextDocument> {
   let content: string;
   try {
-    content = await new File(asset.uri).text();
+    content = await new File(uri).text();
   } catch (error) {
     throw new FileOperationError(
       "read-failed",
-      `Could not read "${asset.name}": ${getErrorMessage(error, "unknown error")}`,
+      `Could not read "${name}": ${getErrorMessage(error, "unknown error")}`,
     );
   }
 
@@ -135,12 +162,7 @@ export async function pickTextDocument(): Promise<PickedTextDocument | null> {
   }
   validateTextContent(content);
 
-  return {
-    uri: asset.uri,
-    name: sanitizeFileName(asset.name, "untitled"),
-    content,
-    size: actualSize,
-  };
+  return { content, size: actualSize };
 }
 
 export function writeTextToUri(uri: string, content: string): void {

@@ -18,6 +18,8 @@ export interface EditorDocument {
   uri: string | null;
   language: SyntaxLanguage;
   isDirty: boolean;
+  /** False when the backing provider only grants read access to an external URI. */
+  canWrite: boolean;
   stateManager: EditorStateManager;
 }
 
@@ -30,6 +32,8 @@ export interface CreateDocumentOptions {
   saved?: boolean;
   /** When false, create the document in the background without activating it. */
   activate?: boolean;
+  /** Whether direct saves to the document URI are allowed. Defaults to true. */
+  canWrite?: boolean;
 }
 
 export interface OpenDocumentInput {
@@ -37,12 +41,14 @@ export interface OpenDocumentInput {
   uri: string;
   content: string;
   language?: SyntaxLanguage;
+  canWrite?: boolean;
 }
 
 export interface DocumentMetadataUpdate {
   title?: string;
   uri?: string | null;
   language?: SyntaxLanguage;
+  canWrite?: boolean;
 }
 
 export interface DocumentEnginePreferences {
@@ -134,6 +140,7 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
           uri: options.uri ?? null,
           language,
           isDirty: manager.isModified(),
+          canWrite: options.canWrite ?? true,
           stateManager: manager,
         };
 
@@ -161,6 +168,7 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
           uri: input.uri,
           language: input.language ?? detectLanguageFromFilename(input.name),
           saved: true,
+          canWrite: input.canWrite ?? true,
         });
       },
 
@@ -212,6 +220,7 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
                   title: updates.title ?? candidate.title,
                   uri: hasUriUpdate ? updates.uri ?? null : candidate.uri,
                   language: nextLanguage,
+                  canWrite: updates.canWrite ?? candidate.canWrite,
                   isDirty: false,
                 }
               : candidate,
