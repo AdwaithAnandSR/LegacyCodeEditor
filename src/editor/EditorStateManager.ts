@@ -668,6 +668,7 @@ export class EditorStateManager {
   private _onProgrammaticScrollEnd: (() => void) | null = null;
   private _onResetScroll: (() => void) | null = null;
   private _onDocumentChange: (() => void) | null = null;
+  private _onContentChange: (() => void) | null = null;
   private _lastModified = false;
   private _disposed = false;
 
@@ -677,6 +678,15 @@ export class EditorStateManager {
 
   setOnDocumentChange(cb: (() => void) | null) {
     this._onDocumentChange = cb;
+  }
+
+  /** Called after every edit operation (typing, deletion, paste, undo/redo, indent). */
+  setOnContentChange(cb: (() => void) | null) {
+    this._onContentChange = cb;
+  }
+
+  private notifyContentChanged() {
+    this._onContentChange?.();
   }
 
   setOnProgrammaticScrollEnd(cb: (() => void) | null) {
@@ -928,6 +938,7 @@ export class EditorStateManager {
     this.resetSyntaxRefreshPolling();
     this.scrollToCursor();
     this.invalidate();
+    this.notifyContentChanged();
   }
 
   /**
@@ -946,6 +957,7 @@ export class EditorStateManager {
       this.resetSyntaxRefreshPolling();
       this.scrollToCursor();
       this.invalidate();
+      this.notifyContentChanged();
       return;
     }
 
@@ -991,6 +1003,7 @@ export class EditorStateManager {
     this.resetSyntaxRefreshPolling();
     this.scrollToCursor();
     this.invalidate();
+    this.notifyContentChanged();
   }
 
   insertPair(openStr: string, closeStr: string) {
@@ -1011,6 +1024,7 @@ export class EditorStateManager {
     this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
+    this.notifyContentChanged();
   }
 
   copy(): string | null {
@@ -1032,6 +1046,7 @@ export class EditorStateManager {
     this.resetSyntaxRefreshPolling();
     this.clearOSBuffer?.();
     this.invalidate();
+    this.notifyContentChanged();
     return text;
   }
 
@@ -1055,6 +1070,7 @@ export class EditorStateManager {
     this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
+    this.notifyContentChanged();
   }
 
   undo() {
@@ -1068,6 +1084,7 @@ export class EditorStateManager {
     this.clearOSBuffer?.();
     this.scrollToCursor(true);
     this.invalidate();
+    this.notifyContentChanged();
   }
 
   redo() {
@@ -1081,6 +1098,7 @@ export class EditorStateManager {
     this.clearOSBuffer?.();
     this.scrollToCursor(true);
     this.invalidate();
+    this.notifyContentChanged();
   }
 
   private clampAndSnapColumn(line: number, col: number): number {
@@ -1135,6 +1153,7 @@ export class EditorStateManager {
     this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
+    this.notifyContentChanged();
   }
 
   /** How many leading columns outdentLine() would remove from this line. */
@@ -1188,6 +1207,7 @@ export class EditorStateManager {
     this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
+    this.notifyContentChanged();
   }
 
   /**
@@ -1204,6 +1224,7 @@ export class EditorStateManager {
       this.resetSyntaxRefreshPolling();
       this.scrollToCursor();
       this.invalidate();
+      this.notifyContentChanged();
       return;
     }
 
@@ -1263,6 +1284,7 @@ export class EditorStateManager {
     this.resetSyntaxRefreshPolling();
     this.scrollToCursor();
     this.invalidate();
+    this.notifyContentChanged();
   }
 
   /**
@@ -1280,6 +1302,7 @@ export class EditorStateManager {
       this.clearOSBuffer?.();
       this.scrollToCursor();
       this.invalidate();
+      this.notifyContentChanged();
       return;
     }
 
@@ -1314,6 +1337,7 @@ export class EditorStateManager {
     this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
+    this.notifyContentChanged();
   }
 
   /**
@@ -2125,6 +2149,7 @@ export class EditorStateManager {
     this._onProgrammaticScrollEnd = null;
     this._onResetScroll = null;
     this._onDocumentChange = null;
+    this._onContentChange = null;
     this._uiListeners.clear();
     this.engine.dispose();
   }

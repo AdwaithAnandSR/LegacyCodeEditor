@@ -466,6 +466,32 @@ describe("EditorStateManager syntax cache and polling", () => {
     expect(listener).toHaveBeenCalledTimes(2);
   });
 
+  test("notifies content-change listeners on edits but not cursor moves or saves", () => {
+    const { manager } = setup("abc");
+    const listener = jest.fn();
+    manager.setOnContentChange(listener);
+
+    manager.setCursor(1, 1);
+    manager.setLanguage("json");
+    manager.markSaved();
+    expect(listener).not.toHaveBeenCalled();
+
+    manager.insertAtCursor("x");
+    expect(manager.getContent()).toBe("axbc");
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    manager.backspace();
+    expect(manager.getContent()).toBe("abc");
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    manager.setCursor(1, 0);
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    manager.dispose();
+    manager.insertAtCursor("ignored");
+    expect(listener).toHaveBeenCalledTimes(2);
+  });
+
   test("applyPreferences updates indentation and line endings without editing content", () => {
     const { manager, engine } = setup("const a = 1;");
     const listener = jest.fn();

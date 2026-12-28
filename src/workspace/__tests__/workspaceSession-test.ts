@@ -1,0 +1,529 @@
+import type { SyntaxLanguage } from "editor-engine";
+
+import { useEditorPreferences } from "../../store/useEditorPreferences";
+import { createDocumentStore } from "../documentStore";
+import type { PersistedWorkspaceSession } from "../sessionStorage";
+import {
+  createWorkspaceSession,
+  type WorkspaceDraftStorage,
+  type WorkspaceSession,
+  type WorkspaceSessionMetadataStorage,
+} from "../workspaceSession";
+
+jest.mock("../../editor/EditorStateManager", () => ({
+  EditorStateManager: class MockEditorStateManager {},
+}));
+
+jest.mock("../fileService", () => ({
+  readTextDocumentContent: jest.fn(),
+}));
+
+jest.mock("../documentAccess", () => ({
+  getDocumentUriAccess: jest.fn(),
+  releaseDocumentUriAccess: jest.fn(),
+}));
+
+jest.mock("../sessionStorage", () => ({
+  readWorkspaceSession: jest.fn(),
+  writeWorkspaceSession: jest.fn(),
+  clearWorkspaceSession: jest.fn(),
+}));
+
+jest.mock("../recoveryStorage", () => ({
+  readRecoveryDraft: jest.fn(),
+  writeRecoveryDraft: jest.fn(),
+  removeRecoveryDraft: jest.fn(),
+}));
+
+class FakeManager {
+  content = "";
+  language: SyntaxLanguage = "javascript";
+  insertSpaces = true;
+  lineEnding: "lf" | "crlf" = "lf";
+  modified = false;
+  disposed = false;
+  cursorLine = 1;
+  cursorColumn = 0;
+  scrollOffset = { x: 0, y: 0 };
+  onChange: (() => void) | null = null;
+  onContentChange: (() => void) | null = null;
+
+  loadContent(content: string) {
+    this.content = content;
+    this.modified = false;
+  }
+
+  getContent() {
+    return this.content;
+  }
+
+  setLanguage(language: SyntaxLanguage) {
+    this.language = language;
+  }
+
+  applyPreferences(preferences: { insertSpaces?: boolean; lineEnding?: "lf" | "crlf" }) {
+    if (preferences.insertSpaces !== undefined) {
+      this.insertSpaces = preferences.insertSpaces;
+    }
+    if (preferences.lineEnding !== undefined) {
+      this.lineEnding = preferences.lineEnding;
+    }
+  }
+
+  markSaved() {
+    this.modified = false;
+    this.onChange?.();
+  }
+
+  isModified() {
+    return this.modified;
+  }
+
+  setOnDocumentChange(callback: (() => void) | null) {
+    this.onChange = callback;
+  }
+
+  setOnContentChange(callback: (() => void) | null) {
+    this.onContentChange = callback;
+  }
+
+  setCursor(line: number, column: number) {
+    this.cursorLine = line;
+    this.cursorColumn = column;
+  }
+
+  dispose() {
+    this.disposed = true;
+  }
+
+  edit(text: string) {
+    this.content += text;
+    this.modified = true;
+    this.onChange?.();
+    this.onContentChange?.();
+  }
+}
+
+interface HarnessOptions {
+  session?: PersistedWorkspaceSession | null;
+  drafts?: Record<string, string>;
+  files?: Record<string, string>;
+  debounceMs?: number;
+}
+
+const activeSessions: WorkspaceSession[] = [];
+
+function createHarness(options: HarnessOptions = {}) {
+  const managers: FakeManager[] = [];
+  const store = createDocumentStore({
+    createManager: () => {
+      const manager = new FakeManager();
+      managers.push(manager);
+      return manager as never;
+    },
+    createId: (() => {
+      let counter = 0;
+      return () => `doc-${++counter}`;
+    })(),
+  });
+
+  let stored: PersistedWorkspaceSession | null = options.session ?? null;
+  const drafts = new Map(Object.entries(options.drafts ?? {}));
+  const files = new Map(Object.entries(options.files ?? {}));
+
+  const metadata: WorkspaceSessionMetadataStorage = {
+    read: jest.fn(() => stored),
+    write: jest.fn((session: PersistedWorkspaceSession) => {
+      stored = session;
+    }),
+    clear: jest.fn(() => {
+      stored = null;
+    }),
+  };
+
+  const draftStorage: jest.Mocked<WorkspaceDraftStorage> = {
+    write: jest.fn((id: string, content: string) => {
+      drafts.set(id, content);
+    }),
+    read: jest.fn(async (id: string) => (drafts.has(id) ? drafts.get(id)! : null)),
+    remove: jest.fn((id: string) => {
+      drafts.delete(id);
+    }),
+  };
+
+  const readUriContent = jest.fn(async (uri: string) => {
+    const content = files.get(uri);
+    if (content === undefined) throw new Error(`Missing file: ${uri}`);
+    return content;
+  });
+  const getUriAccess = jest.fn((_uri: string) => ({ canRead: true, canWrite: true }));
+  const releaseUriAccess = jest.fn();
+
+  const session = createWorkspaceSession({
+    store,
+    metadata,
+    drafts: draftStorage,
+    readUriContent,
+    getUriAccess,
+    releaseUriAccess,
+    debounceMs: options.debounceMs ?? 800,
+  });
+  activeSessions.push(session);
+
+  return {
+    store,
+    managers,
+    metadata,
+    draftStorage,
+    drafts,
+    readUriContent,
+    getUriAccess,
+    releaseUriAccess,
+    session,
+    getMetadata: () => stored,
+    setMetadata: (next: PersistedWorkspaceSession | null) => {
+      stored = next;
+    },
+  };
+}
+
+beforeEach(() => {
+  jest.useFakeTimers();
+  useEditorPreferences.getState().resetPreferences();
+  activeSessions.length = 0;
+});
+
+afterEach(() => {
+  for (const session of activeSessions.splice(0)) {
+    session.stop();
+  }
+  jest.useRealTimers();
+  jest.restoreAllMocks();
+});
+
+describe("workspace session restore", () => {
+  test("restores clean files, dirty drafts, untitled drafts, and skips stale URIs", async () => {
+    const harness = createHarness({
+      session: {
+        version: 1,
+        activeId: "doc-2",
+        untitledCounter: 5,
+        documents: [
+          {
+            id: "doc-1",
+            title: "notes.ts",
+            uri: "file:///notes.ts",
+            language: "typescript",
+            isDirty: false,
+            canWrite: true,
+            hasDraft: false,
+            cursorLine: 2,
+            cursorColumn: 3,
+            scrollX: 10,
+            scrollY: 20,
+          },
+          {
+            id: "doc-2",
+            title: "external.ts",
+            uri: "content://provider/doc/2",
+            language: "typescript",
+            isDirty: true,
+            canWrite: true,
+            hasDraft: true,
+          },
+          {
+            id: "doc-3",
+            title: "missing.ts",
+            uri: "file:///missing.ts",
+            language: "typescript",
+            isDirty: false,
+            canWrite: true,
+            hasDraft: false,
+          },
+          {
+            id: "doc-4",
+            title: "sample.ts",
+            uri: null,
+            language: "typescript",
+            isDirty: false,
+            canWrite: true,
+            hasDraft: true,
+          },
+          {
+            id: "doc-5",
+            title: "revoked.json",
+            uri: "content://provider/revoked",
+            language: "json",
+            isDirty: false,
+            canWrite: true,
+            hasDraft: false,
+          },
+        ],
+      },
+      drafts: {
+        "doc-2": "draft content",
+        "doc-4": "sample content",
+      },
+      files: {
+        "file:///notes.ts": "disk content",
+      },
+    });
+    harness.getUriAccess.mockImplementation((uri: string) =>
+      uri === "content://provider/doc/2"
+        ? { canRead: true, canWrite: false }
+        : { canRead: true, canWrite: true },
+    );
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+
+    const result = await harness.session.restore();
+
+    expect(result).toEqual({
+      restoredCount: 3,
+      recoveredDirtyTitles: ["external.ts"],
+      skippedTitles: ["missing.ts", "revoked.json"],
+      lostChangesTitles: [],
+    });
+
+    const state = harness.store.getState();
+    expect(state.documents.map((doc) => doc.id)).toEqual(["doc-1", "doc-2", "doc-4"]);
+    expect(state.activeId).toBe("doc-2");
+    expect(state.untitledCounter).toBe(5);
+
+    const clean = state.documents[0];
+    expect(clean).toMatchObject({
+      title: "notes.ts",
+      uri: "file:///notes.ts",
+      isDirty: false,
+      forceDirty: false,
+      canWrite: true,
+    });
+    expect(clean.stateManager.getContent()).toBe("disk content");
+    expect(clean.stateManager.cursorLine).toBe(2);
+    expect(clean.stateManager.cursorColumn).toBe(3);
+    expect(clean.stateManager.scrollOffset).toEqual({ x: 10, y: 20 });
+
+    const dirty = state.documents[1];
+    expect(dirty).toMatchObject({
+      title: "external.ts",
+      uri: "content://provider/doc/2",
+      isDirty: true,
+      forceDirty: true,
+      canWrite: false,
+    });
+    expect(dirty.stateManager.getContent()).toBe("draft content");
+    expect(harness.readUriContent).not.toHaveBeenCalledWith(
+      "content://provider/doc/2",
+      "external.ts",
+    );
+
+    const untitled = state.documents[2];
+    expect(untitled).toMatchObject({
+      title: "sample.ts",
+      uri: null,
+      isDirty: false,
+      forceDirty: false,
+    });
+    expect(untitled.stateManager.getContent()).toBe("sample content");
+
+    expect(harness.releaseUriAccess).toHaveBeenCalledWith("content://provider/revoked");
+    expect(harness.drafts.has("doc-2")).toBe(true);
+    expect(harness.drafts.has("doc-4")).toBe(true);
+    expect(harness.drafts.has("doc-3")).toBe(false);
+
+    expect(harness.getMetadata()).toMatchObject({
+      version: 1,
+      activeId: "doc-2",
+      untitledCounter: 5,
+    });
+    expect(harness.getMetadata()?.documents.map((doc) => [doc.id, doc.hasDraft, doc.isDirty])).toEqual([
+      ["doc-1", false, false],
+      ["doc-2", true, true],
+      ["doc-4", true, false],
+    ]);
+    expect(warn).toHaveBeenCalled();
+  });
+
+  test("falls back to the saved file when a dirty draft is missing and reports lost changes", async () => {
+    const harness = createHarness({
+      session: {
+        version: 1,
+        activeId: "doc-1",
+        untitledCounter: 0,
+        documents: [
+          {
+            id: "doc-1",
+            title: "notes.ts",
+            uri: "file:///notes.ts",
+            language: "typescript",
+            isDirty: true,
+            canWrite: true,
+            hasDraft: true,
+          },
+        ],
+      },
+      drafts: {},
+      files: { "file:///notes.ts": "saved content" },
+    });
+
+    const result = await harness.session.restore();
+
+    expect(result).toEqual({
+      restoredCount: 1,
+      recoveredDirtyTitles: [],
+      skippedTitles: [],
+      lostChangesTitles: ["notes.ts"],
+    });
+    expect(harness.store.getState().documents[0]).toMatchObject({
+      isDirty: false,
+      forceDirty: false,
+    });
+    expect(harness.store.getState().documents[0].stateManager.getContent()).toBe("saved content");
+    expect(harness.draftStorage.remove).toHaveBeenCalledWith("doc-1");
+  });
+
+  test("does not overwrite an existing workspace when restore is called again", async () => {
+    const harness = createHarness({
+      session: {
+        version: 1,
+        activeId: "doc-1",
+        untitledCounter: 0,
+        documents: [
+          {
+            id: "doc-1",
+            title: "notes.ts",
+            uri: null,
+            language: "typescript",
+            isDirty: false,
+            canWrite: true,
+            hasDraft: false,
+          },
+        ],
+      },
+    });
+    await harness.session.restore();
+    const request = harness.session.restore();
+    await expect(request).resolves.toMatchObject({ restoredCount: 1 });
+    expect(harness.store.getState().documents).toHaveLength(1);
+  });
+});
+
+describe("workspace autosave and recovery", () => {
+  test("debounces draft writes, flushes on background, and clears drafts on save", async () => {
+    const harness = createHarness();
+    await harness.session.restore();
+
+    const id = harness.store.getState().createDocument({
+      title: "notes.ts",
+      content: "saved",
+      uri: "file:///notes.ts",
+      saved: true,
+    });
+    const manager = harness.managers[0];
+
+    manager.edit(" edited");
+    expect(harness.draftStorage.write).not.toHaveBeenCalled();
+
+    jest.advanceTimersByTime(799);
+    expect(harness.draftStorage.write).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(1);
+    expect(harness.draftStorage.write).toHaveBeenCalledWith(id, "saved edited");
+    expect(harness.drafts.get(id)).toBe("saved edited");
+    expect(harness.getMetadata()?.documents[0]).toMatchObject({
+      isDirty: true,
+      hasDraft: true,
+      uri: "file:///notes.ts",
+    });
+
+    manager.edit("!");
+    expect(harness.drafts.get(id)).toBe("saved edited");
+    harness.session.handleAppStateChange("background");
+    expect(harness.drafts.get(id)).toBe("saved edited!");
+    expect(harness.getMetadata()?.documents[0]).toMatchObject({
+      isDirty: true,
+      hasDraft: true,
+    });
+
+    harness.store.getState().markDocumentSaved(id);
+    expect(harness.drafts.has(id)).toBe(false);
+    expect(harness.store.getState().documents[0]).toMatchObject({
+      isDirty: false,
+      forceDirty: false,
+    });
+    expect(harness.getMetadata()?.documents[0]).toMatchObject({
+      isDirty: false,
+      hasDraft: false,
+    });
+  });
+
+  test("recovers an autosaved draft after a simulated process kill and keeps it dirty", async () => {
+    const first = createHarness({
+      files: { "file:///notes.ts": "saved" },
+    });
+    await first.session.restore();
+    const id = first.store.getState().createDocument({
+      title: "notes.ts",
+      content: "saved",
+      uri: "file:///notes.ts",
+      saved: true,
+    });
+    first.managers[0].edit(" changed");
+    jest.advanceTimersByTime(800);
+    expect(first.drafts.get(id)).toBe("saved changed");
+
+    first.session.stop();
+    const snapshot = JSON.parse(JSON.stringify(first.getMetadata())) as PersistedWorkspaceSession;
+    const draftsSnapshot = Object.fromEntries(first.drafts.entries());
+
+    const second = createHarness({
+      session: snapshot,
+      drafts: draftsSnapshot,
+      files: { "file:///notes.ts": "saved" },
+    });
+    const result = await second.session.restore();
+
+    expect(result.recoveredDirtyTitles).toEqual(["notes.ts"]);
+    expect(second.readUriContent).not.toHaveBeenCalled();
+    const restored = second.store.getState().documents[0];
+    expect(restored).toMatchObject({
+      id,
+      uri: "file:///notes.ts",
+      isDirty: true,
+      forceDirty: true,
+    });
+    expect(restored.stateManager.getContent()).toBe("saved changed");
+
+    second.store.getState().markDocumentSaved(id);
+    expect(second.store.getState().documents[0]).toMatchObject({
+      isDirty: false,
+      forceDirty: false,
+    });
+    expect(second.drafts.has(id)).toBe(false);
+    expect(second.getMetadata()?.documents[0]).toMatchObject({
+      isDirty: false,
+      hasDraft: false,
+    });
+  });
+
+  test("removes drafts and releases persisted URI access when a document closes or changes URI", async () => {
+    const harness = createHarness();
+    await harness.session.restore();
+    const id = harness.store.getState().createDocument({
+      title: "external.ts",
+      content: "base",
+      uri: "content://provider/doc/1",
+      saved: true,
+    });
+    harness.managers[0].edit(" edit");
+    jest.advanceTimersByTime(800);
+    expect(harness.drafts.has(id)).toBe(true);
+
+    harness.store.getState().markDocumentSaved(id, {
+      title: "external-copy.ts",
+      uri: "file:///app/documents/external-copy.ts",
+      canWrite: true,
+    });
+    expect(harness.drafts.has(id)).toBe(false);
+    expect(harness.releaseUriAccess).toHaveBeenCalledWith("content://provider/doc/1");
+    expect(harness.drafts.size).toBe(0);
+  });
+});

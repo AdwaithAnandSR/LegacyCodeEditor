@@ -1,5 +1,5 @@
 import { useStore } from "zustand";
-import { createStore } from "zustand/vanilla";
+import { createStore, type StoreApi } from "zustand/vanilla";
 import type { LineEnding, SyntaxLanguage } from "editor-engine";
 
 import { EditorStateManager } from "../editor/EditorStateManager";
@@ -18,18 +18,27 @@ export interface EditorDocument {
   uri: string | null;
   language: SyntaxLanguage;
   isDirty: boolean;
+  /**
+   * Keeps a recovered dirty draft marked dirty even though the restored manager
+   * starts from a clean baseline. Cleared when the document is saved.
+   */
+  forceDirty: boolean;
   /** False when the backing provider only grants read access to an external URI. */
   canWrite: boolean;
   stateManager: EditorStateManager;
 }
 
 export interface CreateDocumentOptions {
+  /** Preserve an existing document id (used when restoring a session). */
+  id?: string;
   title?: string;
   content?: string;
   uri?: string | null;
   language?: SyntaxLanguage;
   /** Whether the content should start in a clean, already-saved state. */
   saved?: boolean;
+  /** Mark a restored draft as dirty until it is explicitly saved. */
+  forceDirty?: boolean;
   /** When false, create the document in the background without activating it. */
   activate?: boolean;
   /** Whether direct saves to the document URI are allowed. Defaults to true. */
@@ -76,6 +85,10 @@ export interface DocumentStoreState {
   disposeAll: () => void;
 }
 
+export interface DocumentStore extends StoreApi<DocumentStoreState> {
+  setContentChangeHandler: (handler: ((id: string) => void) | null) => void;
+}
+
 export function untitledTitle(language: SyntaxLanguage, sequence: number): string {
   const extension = defaultExtensionForLanguage(language);
   return sequence === 1 ? `untitled${extension}` : `untitled-${sequence}${extension}`;
@@ -85,15 +98,24 @@ const defaultDependencies: DocumentStoreDependencies = {
   createManager: () => new EditorStateManager(),
 };
 
-export function createDocumentStore(deps: DocumentStoreDependencies = defaultDependencies) {
+export function createDocumentStore(deps: DocumentStoreDependencies = defaultDependencies): DocumentStore {
   let idCounter = 0;
   const createId = deps.createId ?? (() => `doc-${++idCounter}`);
+  let contentChangeHandler: ((id: string) => void) | null = null;
 
-  return createStore<DocumentStoreState>((set, get) => {
+  const store = createStore<DocumentStoreState>((set, get) => {
+    const nextUniqueId = () => {
+      let id = createId();
+      while (get().documents.some((candidate) => candidate.id === id)) {
+        id = createId();
+      }
+      return id;
+    };
+
     const syncDirty = (id: string) => {
       const doc = get().documents.find((candidate) => candidate.id === id);
       if (!doc) return;
-      const isDirty = doc.stateManager.isModified();
+      const isDirty = doc.forceDirty || doc.stateManager.isModified();
       if (doc.isDirty === isDirty) return;
       set((state) => ({
         documents: state.documents.map((candidate) =>
@@ -133,13 +155,18 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
         });
         if (options.saved) manager.markSaved();
 
-        const id = createId();
+        const id =
+          options.id && !get().documents.some((candidate) => candidate.id === options.id)
+            ? options.id
+            : nextUniqueId();
+        const forceDirty = options.forceDirty === true;
         const document: EditorDocument = {
           id,
           title,
           uri: options.uri ?? null,
           language,
-          isDirty: manager.isModified(),
+          isDirty: forceDirty || manager.isModified(),
+          forceDirty,
           canWrite: options.canWrite ?? true,
           stateManager: manager,
         };
@@ -151,6 +178,7 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
         }));
 
         manager.setOnDocumentChange(() => syncDirty(id));
+        manager.setOnContentChange(() => contentChangeHandler?.(id));
         return id;
       },
 
@@ -185,6 +213,7 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
 
         const closing = state.documents[index];
         closing.stateManager.setOnDocumentChange(null);
+        closing.stateManager.setOnContentChange(null);
         closing.stateManager.dispose();
 
         const documents = state.documents.filter((doc) => doc.id !== id);
@@ -221,6 +250,7 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
                   uri: hasUriUpdate ? updates.uri ?? null : candidate.uri,
                   language: nextLanguage,
                   canWrite: updates.canWrite ?? candidate.canWrite,
+                  forceDirty: false,
                   isDirty: false,
                 }
               : candidate,
@@ -248,11 +278,18 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
       disposeAll: () => {
         for (const doc of get().documents) {
           doc.stateManager.setOnDocumentChange(null);
+          doc.stateManager.setOnContentChange(null);
           doc.stateManager.dispose();
         }
         set({ documents: [], activeId: null, untitledCounter: 0 });
       },
     };
+  });
+
+  return Object.assign(store, {
+    setContentChangeHandler(handler: ((id: string) => void) | null) {
+      contentChangeHandler = handler;
+    },
   });
 }
 

@@ -33,10 +33,16 @@ import {
 } from "@/workspace/fileService";
 import { detectLanguageFromFilename, languageDisplayName } from "@/workspace/languages";
 import { SAMPLE_CODE, SAMPLE_DOCUMENT_NAME } from "@/workspace/sampleDocument";
+import { workspaceSession } from "@/workspace/workspaceSession";
 
 interface StatusMessage {
   kind: "info" | "error";
   message: string;
+}
+
+function summarizeTitles(titles: string[]): string {
+  const visible = titles.slice(0, 2).map((title) => `"${title}"`).join(", ");
+  return titles.length > 2 ? `${visible} +${titles.length - 2} more` : visible;
 }
 
 interface SaveModalState {
@@ -68,14 +74,55 @@ export default function EditorScreen() {
     : null;
 
   useEffect(() => {
-    const { documents: existing, createDocument: create } = documentStore.getState();
-    if (existing.length === 0) {
-      create({
-        title: SAMPLE_DOCUMENT_NAME,
-        content: SAMPLE_CODE,
-        language: "typescript",
-      });
-    }
+    let cancelled = false;
+
+    const initializeWorkspace = async () => {
+      let result: Awaited<ReturnType<typeof workspaceSession.restore>> | null = null;
+      try {
+        if (documentStore.getState().documents.length === 0) {
+          result = await workspaceSession.restore();
+        }
+      } catch (error) {
+        console.warn("Failed to initialize workspace session", error);
+      }
+      if (cancelled) return;
+
+      if (documentStore.getState().documents.length === 0) {
+        documentStore.getState().createDocument({
+          title: SAMPLE_DOCUMENT_NAME,
+          content: SAMPLE_CODE,
+          language: "typescript",
+        });
+      }
+
+      if (!result) return;
+      const problems: string[] = [];
+      if (result.skippedTitles.length > 0) {
+        const count = result.skippedTitles.length;
+        problems.push(
+          `${count} file${count === 1 ? "" : "s"} could not be restored (${summarizeTitles(result.skippedTitles)}).`,
+        );
+      }
+      if (result.lostChangesTitles.length > 0) {
+        problems.push(
+          `Unsaved changes could not be recovered for ${summarizeTitles(result.lostChangesTitles)}.`,
+        );
+      }
+      if (problems.length > 0) {
+        setStatus({ kind: "error", message: problems.join(" ") });
+      }
+      if (result.recoveredDirtyTitles.length > 0) {
+        Alert.alert(
+          "Recovered unsaved changes",
+          `Restored unsaved drafts for ${summarizeTitles(result.recoveredDirtyTitles)}. Save each document to keep the changes, or close its tab to discard them.`,
+        );
+      }
+    };
+
+    void initializeWorkspace();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {

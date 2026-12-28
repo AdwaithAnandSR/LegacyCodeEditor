@@ -21,6 +21,7 @@ class FakeManager {
   modified = false;
   disposed = false;
   onChange: (() => void) | null = null;
+  onContentChange: (() => void) | null = null;
   markSavedCalls = 0;
 
   loadContent(content: string) {
@@ -59,6 +60,10 @@ class FakeManager {
     this.onChange = callback;
   }
 
+  setOnContentChange(callback: (() => void) | null) {
+    this.onContentChange = callback;
+  }
+
   dispose() {
     this.disposed = true;
   }
@@ -67,6 +72,7 @@ class FakeManager {
     this.content += text;
     this.modified = true;
     this.onChange?.();
+    this.onContentChange?.();
   }
 }
 
@@ -206,6 +212,49 @@ describe("document store creation and opening", () => {
       canWrite: true,
       isDirty: false,
     });
+  });
+
+  test("preserves restored ids and keeps recovered drafts dirty until saved", () => {
+    const { store } = makeStore();
+    const restoredId = store.getState().createDocument({
+      id: "doc-1",
+      title: "restored.ts",
+      content: "draft",
+      uri: "file:///restored.ts",
+      saved: true,
+      forceDirty: true,
+      activate: false,
+    });
+    expect(restoredId).toBe("doc-1");
+    expect(store.getState().activeId).toBeNull();
+    expect(store.getState().documents[0]).toMatchObject({
+      id: "doc-1",
+      isDirty: true,
+      forceDirty: true,
+    });
+
+    // Generated ids must skip explicit ids already restored.
+    const nextId = store.getState().createDocument({ title: "next.ts" });
+    expect(nextId).toBe("doc-2");
+
+    store.getState().markDocumentSaved("doc-1");
+    expect(store.getState().documents[0]).toMatchObject({
+      isDirty: false,
+      forceDirty: false,
+    });
+  });
+
+  test("forwards manager content changes for the matching document", () => {
+    const { store, managers } = makeStore();
+    const edits: string[] = [];
+    store.setContentChangeHandler((id) => edits.push(id));
+    const first = store.getState().createDocument({ title: "a.ts" });
+    const second = store.getState().createDocument({ title: "b.ts" });
+
+    managers[0].edit("a");
+    managers[1].edit("b");
+
+    expect(edits).toEqual([first, second]);
   });
 });
 
