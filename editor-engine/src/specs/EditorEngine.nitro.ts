@@ -7,6 +7,11 @@ import type { HybridObject } from "react-native-nitro-modules";
  */
 export type LineEnding = "lf" | "crlf";
 
+/**
+ * Syntax highlighting language for the document.
+ */
+export type SyntaxLanguage = "javascript" | "typescript" | "json";
+
 // ─── Structs ──────────────────────────────────────────────────────────────────
 
 /**
@@ -116,6 +121,8 @@ export interface EditorEngine
 
   /** The line ending style used for new lines. */
   lineEnding: LineEnding;
+  /** The syntax highlighting language. */
+  language: SyntaxLanguage;
   /** Number of spaces per tab stop. */
   tabSize: number;
   /** Whether to insert spaces instead of tab characters. */

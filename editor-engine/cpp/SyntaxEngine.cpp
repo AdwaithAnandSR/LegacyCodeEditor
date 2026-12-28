@@ -19,14 +19,21 @@ static int getCapturePriority(const std::string& type) {
     return 0; // variable / default
 }
 
-SyntaxEngine::SyntaxEngine(const PieceTable* pieceTable) : pieceTable_(pieceTable) {
-    parser_ = ts_parser_new();
-    ts_parser_set_language(parser_, tree_sitter_javascript());
-    ts_parser_set_timeout_micros(parser_, PARSE_TIMEOUT_MICROS);
-    tree_ = nullptr;
-    query_ = nullptr;
+static const TSLanguage* grammarForLanguage(SyntaxLanguage language) {
+    switch (language) {
+        case SyntaxLanguage::JSON:
+            return tree_sitter_json();
+        case SyntaxLanguage::TYPESCRIPT:
+            // TypeScript currently shares the JavaScript grammar; TS-only
+            // syntax falls through to error nodes / fallback tokens.
+        case SyntaxLanguage::JAVASCRIPT:
+        default:
+            return tree_sitter_javascript();
+    }
+}
 
-    const char* query_source = R"(
+static const char* queryForLanguage(SyntaxLanguage language) {
+    static const char* kJavaScriptQuery = R"(
         (identifier) @variable
         (string) @string
         (number) @number
@@ -80,21 +87,92 @@ SyntaxEngine::SyntaxEngine(const PieceTable* pieceTable) : pieceTable_(pieceTabl
         (false) @keyword
         (null) @keyword
     )";
-    uint32_t error_offset;
-    TSQueryError error_type;
-    query_ = ts_query_new(tree_sitter_javascript(), query_source, strlen(query_source), &error_offset, &error_type);
+    static const char* kJsonQuery = R"(
+        (pair key: (_) @property)
+        (string) @string
+        (number) @number
+        [(null) (true) (false)] @keyword
+        (comment) @comment
+    )";
+    return language == SyntaxLanguage::JSON ? kJsonQuery : kJavaScriptQuery;
+}
 
+static const char* safeQueryForLanguage(SyntaxLanguage language) {
+    static const char* kJavaScriptSafeQuery = R"(
+        (identifier) @variable
+        (string) @string
+        (number) @number
+        (comment) @comment
+    )";
+    static const char* kJsonSafeQuery = R"(
+        (pair key: (_) @property)
+        (string) @string
+        (number) @number
+    )";
+    return language == SyntaxLanguage::JSON ? kJsonSafeQuery : kJavaScriptSafeQuery;
+}
+
+static const std::unordered_set<std::string>& fallbackKeywordsForLanguage(SyntaxLanguage language) {
+    static const std::unordered_set<std::string> kJavaScriptKeywords = {
+        "import", "export", "from", "class", "function", "const", "let", "var",
+        "if", "else", "for", "while", "do", "switch", "case", "return", "break",
+        "continue", "yield", "await", "async", "try", "catch", "finally", "throw",
+        "new", "delete", "typeof", "instanceof", "in", "of", "extends", "static",
+        "get", "set", "default", "void", "with", "debugger", "this", "super",
+        "true", "false", "null", "undefined"
+    };
+    static const std::unordered_set<std::string> kTypeScriptKeywords = [] {
+        std::unordered_set<std::string> words = kJavaScriptKeywords;
+        const char* extra[] = {
+            "type", "interface", "enum", "implements", "public", "private",
+            "protected", "readonly", "abstract", "declare", "namespace", "module",
+            "as", "is", "keyof", "infer", "never", "unknown", "any", "string",
+            "number", "boolean", "symbol", "bigint", "object", "satisfies", "override",
+            "accessor", "using"
+        };
+        for (const char* word : extra) words.insert(word);
+        return words;
+    }();
+    static const std::unordered_set<std::string> kJsonKeywords = {
+        "true", "false", "null"
+    };
+    switch (language) {
+        case SyntaxLanguage::JSON:
+            return kJsonKeywords;
+        case SyntaxLanguage::TYPESCRIPT:
+            return kTypeScriptKeywords;
+        case SyntaxLanguage::JAVASCRIPT:
+        default:
+            return kJavaScriptKeywords;
+    }
+}
+
+void SyntaxEngine::initializeLanguage() {
+    if (!parser_) return;
+    const TSLanguage* grammar = grammarForLanguage(language_);
+    if (!grammar || !ts_parser_set_language(parser_, grammar)) {
+        internalErrors_.push_back("Failed to set Tree-sitter language for syntax engine.");
+    }
+
+    if (query_) {
+        ts_query_delete(query_);
+        query_ = nullptr;
+    }
+    captureNames_.clear();
+    capturePriorities_.clear();
+
+    uint32_t error_offset = 0;
+    TSQueryError error_type = TSQueryErrorNone;
+    const char* query_source = queryForLanguage(language_);
+    query_ = ts_query_new(grammar, query_source, strlen(query_source), &error_offset, &error_type);
     if (!query_) {
-        internalErrors_.push_back("TSQuery failed to compile. Error type: " + std::to_string(error_type) + " at offset: " + std::to_string(error_offset));
-        const char* safe_query = R"(
-            (identifier) @variable
-            (string) @string
-            (number) @number
-            (comment) @comment
-        )";
-        query_ = ts_query_new(tree_sitter_javascript(), safe_query, strlen(safe_query), &error_offset, &error_type);
+        internalErrors_.push_back("TSQuery failed to compile. Error type: " +
+            std::to_string(error_type) + " at offset: " + std::to_string(error_offset));
+        const char* safe_query = safeQueryForLanguage(language_);
+        query_ = ts_query_new(grammar, safe_query, strlen(safe_query), &error_offset, &error_type);
         if (!query_) {
-            internalErrors_.push_back("Safe TSQuery also failed. Error type: " + std::to_string(error_type));
+            internalErrors_.push_back("Safe TSQuery also failed. Error type: " +
+                std::to_string(error_type));
         }
     }
 
@@ -109,7 +187,24 @@ SyntaxEngine::SyntaxEngine(const PieceTable* pieceTable) : pieceTable_(pieceTabl
             capturePriorities_[i] = getCapturePriority(captureNames_[i]);
         }
     }
+}
+
+SyntaxEngine::SyntaxEngine(const PieceTable* pieceTable, SyntaxLanguage language)
+    : pieceTable_(pieceTable), language_(language) {
+    parser_ = ts_parser_new();
+    ts_parser_set_timeout_micros(parser_, PARSE_TIMEOUT_MICROS);
+    tree_ = nullptr;
+    query_ = nullptr;
+
+    initializeLanguage();
     bgThread_ = std::thread(&SyntaxEngine::workerLoop, this);
+}
+
+void SyntaxEngine::setLanguage(SyntaxLanguage language) {
+    if (language_ == language) return;
+    language_ = language;
+    initializeLanguage();
+    parseFull();
 }
 
 SyntaxEngine::~SyntaxEngine() {
@@ -147,29 +242,34 @@ const char* SyntaxEngine::readCallback(void* payload, uint32_t byte_index, TSPoi
 
 void SyntaxEngine::workerLoop() {
     TSParser* bgParser = ts_parser_new();
-    ts_parser_set_language(bgParser, tree_sitter_javascript());
     ts_parser_set_timeout_micros(bgParser, 0); // Unlimited budget off the JS thread
 
     while (true) {
         std::string snapshot;
         uint64_t gen = 0;
+        SyntaxLanguage jobLanguage = SyntaxLanguage::JAVASCRIPT;
         {
             std::unique_lock<std::mutex> lock(bgMutex_);
             bgCv_.wait(lock, [this]() { return stopWorker_ || hasJob_; });
             if (stopWorker_) break;
             snapshot = std::move(jobSnapshot_);
             gen = jobGen_;
+            jobLanguage = jobLanguage_;
             hasJob_ = false;
             workerBusy_ = true;
         }
 
-        ts_parser_reset(bgParser);
-        TSTree* parsed = ts_parser_parse_string(
-            bgParser,
-            nullptr,
-            snapshot.data(),
-            static_cast<uint32_t>(snapshot.size())
-        );
+        TSTree* parsed = nullptr;
+        const TSLanguage* grammar = grammarForLanguage(jobLanguage);
+        if (grammar && ts_parser_set_language(bgParser, grammar)) {
+            ts_parser_reset(bgParser);
+            parsed = ts_parser_parse_string(
+                bgParser,
+                nullptr,
+                snapshot.data(),
+                static_cast<uint32_t>(snapshot.size())
+            );
+        }
 
         std::lock_guard<std::mutex> lock(bgMutex_);
         workerBusy_ = false;
@@ -200,6 +300,7 @@ void SyntaxEngine::enqueueBackgroundParse() {
         std::lock_guard<std::mutex> lock(bgMutex_);
         jobSnapshot_ = std::move(snapshot);
         jobGen_ = currentGen_;
+        jobLanguage_ = language_;
         hasJob_ = true;
     }
     bgCv_.notify_one();
@@ -635,14 +736,7 @@ std::vector<SyntaxToken> SyntaxEngine::tokenizeViewportFallback(int startLine, i
     std::vector<SyntaxToken> tokens;
     if (!pieceTable_) return tokens;
 
-    static const std::unordered_set<std::string> kKeywords = {
-        "import", "export", "from", "class", "function", "const", "let", "var",
-        "if", "else", "for", "while", "do", "switch", "case", "return", "break",
-        "continue", "yield", "await", "async", "try", "catch", "finally", "throw",
-        "new", "delete", "typeof", "instanceof", "in", "of", "extends", "static",
-        "get", "set", "default", "void", "with", "debugger", "this", "super",
-        "true", "false", "null", "undefined"
-    };
+    const auto& keywords = fallbackKeywordsForLanguage(language_);
 
     uint32_t minRow = static_cast<uint32_t>(std::max(0, startLine - 1));
     uint32_t maxRow = static_cast<uint32_t>(std::max(0, endLine - 1));
@@ -713,7 +807,13 @@ std::vector<SyntaxToken> SyntaxEngine::tokenizeViewportFallback(int startLine, i
                     if (line[i] == quote) { i++; break; }
                     i++;
                 }
-                tokens.emplace_back(lineNum, toCol(start), toCol(i), "string");
+                const char* tokenType = "string";
+                if (language_ == SyntaxLanguage::JSON) {
+                    size_t j = i;
+                    while (j < n && (line[j] == ' ' || line[j] == '\t')) ++j;
+                    if (j < n && line[j] == ':') tokenType = "property";
+                }
+                tokens.emplace_back(lineNum, toCol(start), toCol(i), tokenType);
                 continue;
             }
             // Numbers
@@ -728,7 +828,7 @@ std::vector<SyntaxToken> SyntaxEngine::tokenizeViewportFallback(int startLine, i
                 size_t start = i++;
                 while (i < n && (std::isalnum(static_cast<unsigned char>(line[i])) || line[i] == '_' || line[i] == '$')) i++;
                 std::string word = line.substr(start, i - start);
-                if (kKeywords.count(word)) {
+                if (keywords.count(word)) {
                     tokens.emplace_back(lineNum, toCol(start), toCol(i), "keyword");
                 } else {
                     size_t j = i;

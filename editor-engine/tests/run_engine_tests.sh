@@ -72,6 +72,8 @@ GENERATED_INCLUDE="$ENGINE_DIR/nitrogen/generated/shared/c++"
   -c "$ENGINE_DIR/cpp/parsers/javascript/parser.c" -o "$BUILD_DIR/js_parser.o"
 "$CC_BIN" -O3 -I"$TREE_SITTER_INCLUDE" \
   -c "$ENGINE_DIR/cpp/parsers/javascript/scanner.c" -o "$BUILD_DIR/js_scanner.o"
+"$CC_BIN" -O3 -I"$TREE_SITTER_INCLUDE" \
+  -c "$ENGINE_DIR/cpp/parsers/json/parser.c" -o "$BUILD_DIR/json_parser.o"
 
 CXX_INCLUDES=(
   "-I$ENGINE_DIR/cpp"
@@ -94,6 +96,7 @@ CXX_FLAGS=(-O2 -std=c++20 -pthread -Wall -Wextra -Wno-unused-parameter)
   "$BUILD_DIR/tree_sitter.o" \
   "$BUILD_DIR/js_parser.o" \
   "$BUILD_DIR/js_scanner.o" \
+  "$BUILD_DIR/json_parser.o" \
   -o "$BUILD_DIR/engine_tests"
 
 "$BUILD_DIR/engine_tests"

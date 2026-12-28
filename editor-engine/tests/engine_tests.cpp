@@ -254,6 +254,35 @@ static void runSyntaxTests() {
     if (token.tokenType == "keyword") sawFallbackKeyword = true;
   }
   CHECK(sawFallbackKeyword);
+
+  // Selectable grammars: JSON uses the bundled Tree-sitter grammar and query.
+  HybridEditorEngine json;
+  CHECK(json.getLanguage() == SyntaxLanguage::JAVASCRIPT);
+  json.setLanguage(SyntaxLanguage::JSON);
+  CHECK(json.getLanguage() == SyntaxLanguage::JSON);
+  json.loadContent("{\n  \"name\": \"editor\",\n  \"count\": 42,\n  \"ok\": true,\n  \"none\": null\n}");
+  auto jsonTokens = json.getSyntaxTokens(1, 6);
+  bool sawJsonProperty = false;
+  bool sawJsonString = false;
+  bool sawJsonNumber = false;
+  bool sawJsonBool = false;
+  for (const auto& token : jsonTokens) {
+    if (token.tokenType == "property") sawJsonProperty = true;
+    if (token.tokenType == "string") sawJsonString = true;
+    if (token.tokenType == "number") sawJsonNumber = true;
+    if (token.tokenType == "keyword") sawJsonBool = true;
+  }
+  CHECK(sawJsonProperty && sawJsonString && sawJsonNumber && sawJsonBool);
+
+  // Switching language reparses with the new grammar.
+  json.setLanguage(SyntaxLanguage::JAVASCRIPT);
+  json.loadContent("let answer = 7;");
+  auto switched = json.getSyntaxTokens(1, 1);
+  bool sawSwitchedKeyword = false;
+  for (const auto& token : switched) {
+    if (token.tokenType == "keyword") sawSwitchedKeyword = true;
+  }
+  CHECK(sawSwitchedKeyword);
 }
 
 struct TextModel {

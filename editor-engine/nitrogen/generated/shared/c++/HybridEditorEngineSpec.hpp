@@ -15,6 +15,8 @@
 
 // Forward declaration of `LineEnding` to properly resolve imports.
 namespace margelo::nitro::editorengine { enum class LineEnding; }
+// Forward declaration of `SyntaxLanguage` to properly resolve imports.
+namespace margelo::nitro::editorengine { enum class SyntaxLanguage; }
 // Forward declaration of `DocumentInfo` to properly resolve imports.
 namespace margelo::nitro::editorengine { struct DocumentInfo; }
 // Forward declaration of `CursorPosition` to properly resolve imports.
@@ -33,6 +35,7 @@ namespace margelo::nitro::editorengine { struct UndoRedoState; }
 namespace margelo::nitro::editorengine { struct SyntaxToken; }
 
 #include "LineEnding.hpp"
+#include "SyntaxLanguage.hpp"
 #include <string>
 #include "DocumentInfo.hpp"
 #include "CursorPosition.hpp"
@@ -77,6 +80,8 @@ namespace margelo::nitro::editorengine {
       virtual bool getModified() = 0;
       virtual LineEnding getLineEnding() = 0;
       virtual void setLineEnding(LineEnding lineEnding) = 0;
+      virtual SyntaxLanguage getLanguage() = 0;
+      virtual void setLanguage(SyntaxLanguage language) = 0;
       virtual double getTabSize() = 0;
       virtual void setTabSize(double tabSize) = 0;
       virtual bool getInsertSpaces() = 0;

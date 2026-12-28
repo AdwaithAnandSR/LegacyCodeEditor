@@ -11,6 +11,7 @@
 #include "HybridEditorEngineSpec.hpp"
 
 extern "C" TSLanguage *tree_sitter_javascript();
+extern "C" TSLanguage *tree_sitter_json();
 
 namespace margelo::nitro::editorengine {
 
@@ -23,8 +24,11 @@ public:
     static constexpr size_t SYNC_FULL_PARSE_BYTES = 64 * 1024;       // 64 KB sync threshold
     static constexpr uint64_t PARSE_TIMEOUT_MICROS = 8000;           // 8 ms JS-thread frame budget
 
-    explicit SyntaxEngine(const PieceTable* pieceTable);
+    explicit SyntaxEngine(const PieceTable* pieceTable, SyntaxLanguage language = SyntaxLanguage::JAVASCRIPT);
     ~SyntaxEngine();
+
+    void setLanguage(SyntaxLanguage language);
+    SyntaxLanguage getLanguage() const { return language_; }
 
     void parseFull();
 
@@ -63,6 +67,7 @@ public:
 
 private:
     const PieceTable* pieceTable_;
+    SyntaxLanguage language_;
     TSParser* parser_;
     TSTree* tree_;
     TSQuery* query_;
@@ -99,7 +104,9 @@ private:
     std::string jobSnapshot_;
     TSTree* completedTree_ = nullptr;
     uint64_t completedGen_ = 0;
+    SyntaxLanguage jobLanguage_ = SyntaxLanguage::JAVASCRIPT;
 
+    void initializeLanguage();
     void workerLoop();
     void enqueueBackgroundParse();
     void adoptCompletedTree();

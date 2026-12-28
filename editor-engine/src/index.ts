@@ -10,6 +10,7 @@ import type {
   DocumentInfo,
   BracketPair,
   LineEnding,
+  SyntaxLanguage,
   SyntaxToken,
 } from './specs/EditorEngine.nitro'
 
@@ -43,5 +44,6 @@ export type {
   DocumentInfo,
   BracketPair,
   LineEnding,
+  SyntaxLanguage,
   SyntaxToken,
 }

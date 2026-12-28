@@ -1,6 +1,7 @@
 import {
   createEditorEngine,
   type EditorEngine,
+  type SyntaxLanguage,
   type SyntaxToken,
   type TextRange,
 } from "editor-engine";
@@ -35,9 +36,11 @@ jest.mock("react-native-reanimated", () => ({
 class FakeEditorEngine {
   private lines = [""];
 
-  tabSize = 2;
+  tabSize = 4;
   insertSpaces = true;
   lineEnding: "lf" | "crlf" = "lf";
+  language: SyntaxLanguage = "javascript";
+  modified = false;
   syntaxStatus = 0;
   syntaxStatusRequests = 0;
   syntaxRequests: [number, number][] = [];
@@ -57,12 +60,13 @@ class FakeEditorEngine {
     );
   }
 
-  get modified(): boolean {
-    return false;
-  }
-
   loadContent(content: string) {
     this.lines = content.split("\n");
+    this.modified = false;
+  }
+
+  markSaved() {
+    this.modified = false;
   }
 
   getContent(): string {
@@ -136,6 +140,7 @@ class FakeEditorEngine {
     const content = this.getContent();
     const offset = this.offsetAt(line, column);
     this.lines = (content.slice(0, offset) + text + content.slice(offset)).split("\n");
+    this.modified = true;
     return this.positionAt(offset + text.length);
   }
 
@@ -146,6 +151,7 @@ class FakeEditorEngine {
     const to = Math.max(start, end);
     const content = this.getContent();
     this.lines = (content.slice(0, from) + content.slice(to)).split("\n");
+    this.modified = true;
   }
 
   replaceText(range: TextRange, newText: string) {
@@ -155,6 +161,7 @@ class FakeEditorEngine {
     const to = Math.max(start, end);
     const content = this.getContent();
     this.lines = (content.slice(0, from) + newText + content.slice(to)).split("\n");
+    this.modified = true;
     return this.positionAt(from + newText.length);
   }
 
@@ -421,6 +428,40 @@ describe("EditorStateManager syntax cache and polling", () => {
     expect(manager.cursorColumn).toBe(1);
     expect(manager.getSyntaxTokens(1, 1)).not.toBe(cached);
     expect(engine.syntaxRequests).toHaveLength(2);
+  });
+
+  test("setLanguage updates the engine and invalidates cached syntax tokens", () => {
+    const { manager, engine } = setup("{ \"a\": 1 }");
+    const cached = manager.getSyntaxTokens(1, 1);
+
+    manager.setLanguage("json");
+
+    expect(engine.language).toBe("json");
+    expect(manager.getSyntaxTokens(1, 1)).not.toBe(cached);
+    expect(engine.syntaxRequests).toHaveLength(2);
+
+    const requests = engine.syntaxRequests.length;
+    manager.setLanguage("json");
+    expect(engine.syntaxRequests).toHaveLength(requests);
+  });
+
+  test("notifies document-change listeners when dirty state toggles", () => {
+    const { manager } = setup("abc");
+    const listener = jest.fn();
+    manager.setOnDocumentChange(listener);
+
+    expect(manager.isModified()).toBe(false);
+    manager.insertAtCursor("x");
+    expect(manager.isModified()).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    manager.cursorColumn = 0;
+    manager.setCursor(1, 0);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    manager.markSaved();
+    expect(manager.isModified()).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(2);
   });
 });
 

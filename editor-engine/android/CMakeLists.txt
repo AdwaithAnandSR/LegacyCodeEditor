@@ -13,6 +13,7 @@ add_library(${PACKAGE_NAME} SHARED
         ../cpp/tree-sitter/src/lib.c
         ../cpp/parsers/javascript/parser.c
         ../cpp/parsers/javascript/scanner.c
+        ../cpp/parsers/json/parser.c
 )
 
 # Optimize C++ engine and Tree-sitter parser even in Android Debug builds
@@ -21,6 +22,7 @@ set_source_files_properties(
         ../cpp/tree-sitter/src/lib.c
         ../cpp/parsers/javascript/parser.c
         ../cpp/parsers/javascript/scanner.c
+        ../cpp/parsers/json/parser.c
         PROPERTIES COMPILE_FLAGS "-O3"
 )
 

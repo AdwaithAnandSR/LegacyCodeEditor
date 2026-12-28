@@ -18,6 +18,7 @@
 import {
   createEditorEngine,
   type EditorEngine,
+  type SyntaxLanguage,
   type SyntaxToken,
   type TextRange,
 } from "editor-engine";
@@ -639,10 +640,16 @@ export class EditorStateManager {
   private _onCursorActivity: (() => void) | null = null;
   private _onProgrammaticScrollEnd: (() => void) | null = null;
   private _onResetScroll: (() => void) | null = null;
+  private _onDocumentChange: (() => void) | null = null;
+  private _lastModified = false;
   private _disposed = false;
 
   setOnCursorActivity(cb: (() => void) | null) {
     this._onCursorActivity = cb;
+  }
+
+  setOnDocumentChange(cb: (() => void) | null) {
+    this._onDocumentChange = cb;
   }
 
   setOnProgrammaticScrollEnd(cb: (() => void) | null) {
@@ -728,6 +735,30 @@ export class EditorStateManager {
     this.updateMaxScrollShared();
     this._invalidate?.();
     this.notifyUI();
+    const modified = this.engine.modified;
+    if (modified !== this._lastModified) {
+      this._lastModified = modified;
+      this._onDocumentChange?.();
+    }
+  }
+
+  isModified(): boolean {
+    return this._disposed ? false : this.engine.modified;
+  }
+
+  markSaved() {
+    if (this._disposed) return;
+    this.engine.markSaved();
+    this.invalidate();
+  }
+
+  setLanguage(language: SyntaxLanguage) {
+    if (this._disposed) return;
+    if (this.engine.language === language) return;
+    this.engine.language = language;
+    this.resetSyntaxRefreshPolling();
+    this.syncSyntaxRefreshTimer();
+    this.invalidate();
   }
 
   private _syntaxRefreshTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2052,6 +2083,7 @@ export class EditorStateManager {
     this._onCursorActivity = null;
     this._onProgrammaticScrollEnd = null;
     this._onResetScroll = null;
+    this._onDocumentChange = null;
     this._uiListeners.clear();
     this.engine.dispose();
   }

@@ -1518,6 +1518,7 @@ private:
 
     // Editor settings
     LineEnding lineEnding_ = LineEnding::LF;
+    SyntaxLanguage syntaxLanguage_ = SyntaxLanguage::JAVASCRIPT;
     double tabSize_ = 4;
     bool insertSpaces_ = true;
     bool modified_ = false;
@@ -1646,7 +1647,7 @@ private:
 
 public:
     HybridEditorEngine() : HybridObject(TAG) {
-        syntaxEngine_ = std::make_unique<SyntaxEngine>(&pieceTable_);
+        syntaxEngine_ = std::make_unique<SyntaxEngine>(&pieceTable_, syntaxLanguage_);
         syntaxEngine_->parseFull();
     }
 
@@ -1680,6 +1681,16 @@ public:
 
     void setLineEnding(LineEnding value) override {
         lineEnding_ = value;
+    }
+
+    SyntaxLanguage getLanguage() override {
+        return syntaxLanguage_;
+    }
+
+    void setLanguage(SyntaxLanguage value) override {
+        if (syntaxLanguage_ == value) return;
+        syntaxLanguage_ = value;
+        if (syntaxEngine_) syntaxEngine_->setLanguage(value);
     }
 
     double getTabSize() override {

@@ -19,6 +19,8 @@ namespace margelo::nitro::editorengine {
       prototype.registerHybridGetter("modified", &HybridEditorEngineSpec::getModified);
       prototype.registerHybridGetter("lineEnding", &HybridEditorEngineSpec::getLineEnding);
       prototype.registerHybridSetter("lineEnding", &HybridEditorEngineSpec::setLineEnding);
+      prototype.registerHybridGetter("language", &HybridEditorEngineSpec::getLanguage);
+      prototype.registerHybridSetter("language", &HybridEditorEngineSpec::setLanguage);
       prototype.registerHybridGetter("tabSize", &HybridEditorEngineSpec::getTabSize);
       prototype.registerHybridSetter("tabSize", &HybridEditorEngineSpec::setTabSize);
       prototype.registerHybridGetter("insertSpaces", &HybridEditorEngineSpec::getInsertSpaces);
