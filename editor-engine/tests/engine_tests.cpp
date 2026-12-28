@@ -307,6 +307,86 @@ struct TextModel {
   }
 };
 
+static void runSearchAndUnicodeTests() {
+  HybridEditorEngine e;
+
+  // Unicode word ranges: accented Latin, combining marks, CJK, Cyrillic.
+  e.loadContent("café caféine 日本語 e\u0301x foo—bar");
+  TextRange cafe = e.getWordRangeAtPosition(1, 2);
+  CHECK(cafe.startColumn == 0 && cafe.endColumn == 4);
+  TextRange combine = e.getWordRangeAtPosition(1, 17);
+  CHECK(combine.startLine == 1 && combine.endLine == 1 &&
+        combine.startColumn == 17 && combine.endColumn == 20);
+  TextRange emDash = e.getWordRangeAtPosition(1, 24);
+  CHECK(emDash.startColumn == emDash.endColumn);
+  e.loadContent("日本語 test");
+  TextRange cjk = e.getWordRangeAtPosition(1, 1);
+  CHECK(cjk.startColumn == 0 && cjk.endColumn == 3);
+  e.loadContent("привет мир");
+  TextRange cyrillic = e.getWordRangeAtPosition(1, 3);
+  CHECK(cyrillic.startColumn == 0 && cyrillic.endColumn == 6);
+  e.loadContent("e\u0301x");
+  TextRange combining = e.getWordRangeAtPosition(1, 0);
+  CHECK(combining.startColumn == 0 && combining.endColumn == 3);
+
+  // Whole-word literal search must respect Unicode word boundaries.
+  e.loadContent("café caféine 😀café café");
+  auto whole = e.findText("café", true, true, false);
+  CHECK(whole.size() == 3);
+  CHECK(whole[0].match == "café" && whole[1].match == "café" && whole[2].match == "café");
+  CHECK(whole[0].range.endColumn == 4);
+  e.loadContent("😀 café");
+  CHECK(e.findText("café", true, true, false).size() == 1);
+
+  // Safe regex: UTF-8 aware dot, anchors, alternation priority, lazy repeats, classes.
+  e.loadContent("café");
+  auto dotMatch = e.findText("caf.", true, false, true);
+  CHECK(dotMatch.size() == 1 && dotMatch[0].match == "café");
+  e.loadContent("foo\nbar\nfoo\n");
+  auto anchors = e.findText("^foo$", true, false, true);
+  CHECK(anchors.size() == 2);
+  CHECK(anchors[0].range.startLine == 1 && anchors[1].range.startLine == 3);
+  e.loadContent("foobar");
+  auto alt = e.findText("foo|foobar", true, false, true);
+  CHECK(alt.size() == 1 && alt[0].match == "foo");
+  e.loadContent("aaa");
+  auto lazy = e.findText("a+?", true, false, true);
+  CHECK(lazy.size() == 3);
+  auto greedy = e.findText("a+", true, false, true);
+  CHECK(greedy.size() == 1 && greedy[0].match == "aaa");
+  e.loadContent("x123y 45");
+  auto cls = e.findText("[0-9]+", true, false, true);
+  CHECK(cls.size() == 2 && cls[0].match == "123" && cls[1].match == "45");
+  e.loadContent("café");
+  auto ci = e.findText("CAFÉ", false, false, true);
+  CHECK(ci.size() == 1);
+  e.loadContent("cat scatter cat");
+  auto wordBoundary = e.findText("\\bcat\\b", true, false, true);
+  CHECK(wordBoundary.size() == 2);
+
+  // Unsupported constructs fail closed instead of falling back to std::regex.
+  e.loadContent("foobar");
+  CHECK(e.findText("foo(?=bar)", true, false, true).empty());
+
+  // Regex replace works with normalized inserts.
+  e.loadContent("a12b345");
+  CHECK(e.findAndReplace("\\d+", "N", true, false, true) == 2.0);
+  CHECK(e.getContent() == "aNbN");
+  CHECK(e.undo().has_value());
+  CHECK(e.getContent() == "a12b345");
+
+  // Catastrophic backtracking is bounded by the step budget and stays fast.
+  std::string redos(50000, 'a');
+  redos.push_back('!');
+  e.loadContent(redos);
+  const auto start = std::chrono::steady_clock::now();
+  auto bounded = e.findText("(a+)+$", true, false, true);
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - start);
+  CHECK(bounded.empty());
+  CHECK(elapsed.count() < 2000);
+}
+
 static void runFuzzTests() {
   std::mt19937 rng(1234567);
   auto rnd = [&](size_t n) -> size_t { return n == 0 ? 0 : (rng() % n); };
@@ -464,6 +544,8 @@ int main() {
   runPieceTableTests();
   std::cout << "Running syntax tokenization tests...\n";
   runSyntaxTests();
+  std::cout << "Running search and Unicode tests...\n";
+  runSearchAndUnicodeTests();
   std::cout << "Running randomized engine fuzz tests...\n";
   runFuzzTests();
 

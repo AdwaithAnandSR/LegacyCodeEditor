@@ -2,6 +2,8 @@
 
 #include "HybridEditorEngineSpec.hpp"
 #include "SyntaxEngine.hpp"
+#include "UnicodeWord.hpp"
+#include "SafeRegex.hpp"
 #include <limits>
 #include <memory>
 #include <string>
@@ -10,7 +12,6 @@
 #include <stack>
 #include <optional>
 #include <functional>
-#include <regex>
 #include <sstream>
 #include <algorithm>
 #include <numeric>
@@ -1615,26 +1616,12 @@ private:
         return std::min(l, lc);
     }
 
-    static bool isWordChar(char c) {
-        unsigned char uc = static_cast<unsigned char>(c);
-        // ASCII alphanumerics + underscore + 2/3-byte UTF-8 letters (exclude 4-byte emoji lead 0xF0..0xF7)
-        if (uc < 0x80) return std::isalnum(uc) || uc == '_';
-        return uc < 0xF0;
-    }
-
     static bool isWordBoundaryLeft(const std::string& text, size_t idx) {
-        if (idx == 0 || idx > text.size()) return true;
-        size_t lead = idx - 1;
-        // Walk back to the UTF-8 lead byte so 4-byte emoji trailing bytes (0x80..0xBF) aren't misclassified
-        for (size_t hops = 0; hops < 3 && lead > 0 && (static_cast<unsigned char>(text[lead]) & 0xC0) == 0x80; ++hops) {
-            --lead;
-        }
-        return !isWordChar(text[lead]);
+        return unicode_word::isWordBoundaryLeft(text, idx);
     }
 
     static bool isWordBoundaryRight(const std::string& text, size_t idx) {
-        if (idx >= text.size()) return true;
-        return !isWordChar(text[idx]);
+        return unicode_word::isWordBoundaryRight(text, idx);
     }
 
     static bool isOpenBracket(char c) {
@@ -2023,30 +2010,42 @@ public:
             return TextRange{canonical.line, canonical.column, canonical.line, canonical.column};
         }
 
-        // If tapped on a 4-byte emoji or non-word byte, do not merge with adjacent words
-        unsigned char tapped = static_cast<unsigned char>(slice[relByte]);
-        if ((tapped & 0xF8) == 0xF0 || !isWordChar(slice[relByte])) {
+        // If tapped on a non-word code point (emoji, punctuation, invalid byte),
+        // return a zero-width range at the tapped position.
+        const auto tappedChar = unicode_word::decodeAt(slice.data(), slice.size(), relByte);
+        if (!tappedChar.valid || !unicode_word::isWordCodePoint(tappedChar.codePoint)) {
             return TextRange{canonical.line, canonical.column, canonical.line, canonical.column};
         }
 
         size_t wordStart = relByte;
-        size_t wordEnd = relByte;
+        size_t wordEnd = relByte + tappedChar.length;
 
-        auto isUtf8WordAt = [&](size_t idx) -> bool {
-            unsigned char b = static_cast<unsigned char>(slice[idx]);
-            if (b < 0x80) return std::isalnum(b) || b == '_';
-            // Walk back to lead byte
-            size_t lead = idx;
-            while (lead > leadSkip && (static_cast<unsigned char>(slice[lead]) & 0xC0) == 0x80) lead--;
-            unsigned char lb = static_cast<unsigned char>(slice[lead]);
-            return lb >= 0xC0 && lb < 0xF0;
+        auto previousCodePoint = [&](size_t idx, size_t& startOut) -> bool {
+            if (idx <= leadSkip) return false;
+            size_t lead = idx - 1;
+            for (int hops = 0; hops < 3 && lead > leadSkip &&
+                                (static_cast<unsigned char>(slice[lead]) & 0xC0) == 0x80;
+                 ++hops) {
+                --lead;
+            }
+            if (lead < leadSkip) return false;
+            auto decoded = unicode_word::decodeAt(slice.data(), slice.size(), lead);
+            if (!decoded.valid || lead + decoded.length != idx) return false;
+            startOut = lead;
+            return true;
         };
 
-        while (wordStart > leadSkip && isUtf8WordAt(wordStart - 1)) {
-            wordStart--;
+        while (wordStart > leadSkip) {
+            size_t prevStart = 0;
+            if (!previousCodePoint(wordStart, prevStart)) break;
+            auto prevDecoded = unicode_word::decodeAt(slice.data(), slice.size(), prevStart);
+            if (!prevDecoded.valid || !unicode_word::isWordCodePoint(prevDecoded.codePoint)) break;
+            wordStart = prevStart;
         }
-        while (wordEnd < slice.size() && isUtf8WordAt(wordEnd)) {
-            wordEnd++;
+        while (wordEnd < slice.size()) {
+            auto decoded = unicode_word::decodeAt(slice.data(), slice.size(), wordEnd);
+            if (!decoded.valid || !unicode_word::isWordCodePoint(decoded.codePoint)) break;
+            wordEnd += decoded.length;
         }
 
         CursorPosition sPos = toPosition(winStart + wordStart);
@@ -2072,31 +2071,20 @@ public:
         if (query.empty()) return matches;
 
         if (isRegex) {
+            // SafeRegex uses a custom bounded matcher instead of std::regex:
+            // no catastrophic backtracking, deterministic step budget, UTF-8 aware.
             std::string content = pieceTable_.getText();
-            try {
-                auto flags = std::regex::ECMAScript | std::regex::multiline;
-                if (!caseSensitive) flags |= std::regex::icase;
-                std::regex re(query, flags);
-
-                auto begin = std::sregex_iterator(content.begin(), content.end(), re);
-                auto end = std::sregex_iterator();
-
-                for (auto it = begin; it != end; ++it) {
-                    if (matches.size() >= cap) break;
-
-                    size_t matchStart = static_cast<size_t>(it->position());
-                    size_t matchLen = static_cast<size_t>(it->length());
-                    if (matchLen == 0) continue;
-
-                    if (wholeWord) {
-                        bool leftOk = isWordBoundaryLeft(content, matchStart);
-                        bool rightOk = isWordBoundaryRight(content, matchStart + matchLen);
-                        if (!leftOk || !rightOk) continue;
-                    }
-
-                    matches.push_back({matchStart, matchStart + matchLen});
+            auto regexMatches = safe_regex::findMatches(query, content, !caseSensitive, cap);
+            matches.reserve(regexMatches.size());
+            for (const auto& m : regexMatches) {
+                if (matches.size() >= cap) break;
+                if (m.endByte <= m.startByte) continue;
+                if (wholeWord) {
+                    bool leftOk = isWordBoundaryLeft(content, m.startByte);
+                    bool rightOk = isWordBoundaryRight(content, m.endByte);
+                    if (!leftOk || !rightOk) continue;
                 }
-            } catch (...) {
+                matches.push_back({m.startByte, m.endByte});
             }
             return matches;
         }
@@ -2118,7 +2106,7 @@ public:
         while (docPos + qLen <= cLen && matches.size() < cap) {
             const size_t winStart = (docPos > 0) ? (docPos - std::min<size_t>(docPos, 4)) : 0;
             const size_t chunkEnd = std::min(cLen, docPos + stepChunk);
-            const size_t winEnd = std::min(cLen, chunkEnd + qLen + 1);
+            const size_t winEnd = std::min(cLen, chunkEnd + qLen + 4);
             std::string buf = pieceTable_.getRange(winStart, winEnd);
 
             size_t rel = docPos - winStart;
