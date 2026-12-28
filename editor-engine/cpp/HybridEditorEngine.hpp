@@ -1324,6 +1324,7 @@ public:
         return original_.buffer.capacity() +
                add_.buffer.capacity() +
                (original_.lineStarts.capacity() + add_.lineStarts.capacity()) * sizeof(uint32_t) +
+               lineStartOffsetsMirror_.capacity() * sizeof(size_t) +
                nodes_.capacity() * sizeof(Node);
     }
 };
@@ -1385,12 +1386,35 @@ public:
         redoBytes_ = 0;
     }
 
-    // True when `s` is exactly one UTF-8 encoded code point (1-4 bytes).
+    // True when `s` is exactly one valid UTF-8 encoded code point (1-4 bytes).
     static bool isSingleCodePoint(const std::string& s) {
         if (s.empty()) return false;
-        const unsigned char c = static_cast<unsigned char>(s[0]);
-        size_t len = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : ((c & 0xF8) == 0xF0) ? 4 : 0;
-        return len != 0 && s.size() == len;
+        auto isCont = [](unsigned char c) { return (c & 0xC0) == 0x80; };
+        const unsigned char c0 = static_cast<unsigned char>(s[0]);
+        if (c0 < 0x80) return s.size() == 1;
+        if (c0 >= 0xC2 && c0 <= 0xDF) {
+            return s.size() == 2 && isCont(static_cast<unsigned char>(s[1]));
+        }
+        if (c0 >= 0xE0 && c0 <= 0xEF) {
+            if (s.size() != 3) return false;
+            const unsigned char c1 = static_cast<unsigned char>(s[1]);
+            const unsigned char c2 = static_cast<unsigned char>(s[2]);
+            if (!isCont(c1) || !isCont(c2)) return false;
+            if (c0 == 0xE0 && c1 < 0xA0) return false; // overlong
+            if (c0 == 0xED && c1 > 0x9F) return false; // surrogate
+            return true;
+        }
+        if (c0 >= 0xF0 && c0 <= 0xF4) {
+            if (s.size() != 4) return false;
+            const unsigned char c1 = static_cast<unsigned char>(s[1]);
+            const unsigned char c2 = static_cast<unsigned char>(s[2]);
+            const unsigned char c3 = static_cast<unsigned char>(s[3]);
+            if (!isCont(c1) || !isCont(c2) || !isCont(c3)) return false;
+            if (c0 == 0xF0 && c1 < 0x90) return false; // overlong
+            if (c0 == 0xF4 && c1 > 0x8F) return false; // > U+10FFFF
+            return true;
+        }
+        return false;
     }
 
     void recordEdit(size_t offset, const std::string& before, const std::string& after, uint64_t vBefore, uint64_t vAfter) {
@@ -1401,6 +1425,7 @@ public:
         if (groupDepth_ == 0 && !undoStack_.empty() && undoStack_.back().edits.size() == 1) {
             auto& lastEdit = undoStack_.back().edits.front();
             if (lastEdit.textBefore.empty() && before.empty() &&
+                lastEdit.versionAfter == vBefore &&
                 lastEdit.textAfter.size() < 80 && isSingleCodePoint(after) &&
                 after[0] != '\n' && after[0] != '\r' &&
                 lastEdit.byteOffset + lastEdit.textAfter.size() == offset) {
@@ -1774,12 +1799,12 @@ public:
             std::swap(norm.startLine, norm.endLine);
             std::swap(norm.startColumn, norm.endColumn);
         }
-        if (norm.startLine == norm.endLine && norm.startColumn == norm.endColumn && newText.empty()) {
-            return CursorPosition{norm.startLine, norm.startColumn};
-        }
         const std::string normalized = normalizeNewlines(newText);
         size_t startOff = toOffset(norm.startLine, norm.startColumn);
         size_t endOff = toOffset(norm.endLine, norm.endColumn);
+        if (endOff <= startOff && normalized.empty()) {
+            return toPosition(startOff);
+        }
         TSPoint startPt = pieceTable_.byteOffsetToTSPoint(startOff);
         TSPoint oldEndPt = (endOff > startOff) ? pieceTable_.byteOffsetToTSPoint(endOff) : startPt;
 
@@ -1984,10 +2009,10 @@ public:
         auto [lineStart, lineEnd] = pieceTable_.getLineByteBounds(lineIdx);
         size_t col = static_cast<size_t>(std::max(0.0, column));
         size_t targetByte = pieceTable_.lineColToByteOffset(lineIdx, col);
+        CursorPosition canonical = pieceTable_.byteOffsetToPosition(targetByte);
 
         if (targetByte >= lineEnd) {
-            double u16Len = static_cast<double>(pieceTable_.getLineUtf16Length(lineIdx));
-            return TextRange{static_cast<double>(lineIdx + 1), u16Len, static_cast<double>(lineIdx + 1), u16Len};
+            return TextRange{canonical.line, canonical.column, canonical.line, canonical.column};
         }
 
         constexpr size_t HALF_WIN = 256;
@@ -2002,13 +2027,13 @@ public:
         }
         size_t relByte = (targetByte >= winStart) ? (targetByte - winStart) : 0;
         if (relByte < leadSkip || relByte >= slice.size()) {
-            return TextRange{static_cast<double>(lineIdx + 1), static_cast<double>(col), static_cast<double>(lineIdx + 1), static_cast<double>(col)};
+            return TextRange{canonical.line, canonical.column, canonical.line, canonical.column};
         }
 
         // If tapped on a 4-byte emoji or non-word byte, do not merge with adjacent words
         unsigned char tapped = static_cast<unsigned char>(slice[relByte]);
         if ((tapped & 0xF8) == 0xF0 || !isWordChar(slice[relByte])) {
-            return TextRange{static_cast<double>(lineIdx + 1), static_cast<double>(col), static_cast<double>(lineIdx + 1), static_cast<double>(col)};
+            return TextRange{canonical.line, canonical.column, canonical.line, canonical.column};
         }
 
         size_t wordStart = relByte;
@@ -2286,6 +2311,7 @@ public:
 
     void indentLine(double lineNumber) override {
         size_t idx = static_cast<size_t>(std::max(1.0, lineNumber)) - 1;
+        if (idx >= pieceTable_.lineCount()) return;
         size_t offset = pieceTable_.getLineStartOffset(idx);
         std::string indent = insertSpaces_ ? std::string(static_cast<size_t>(tabSize_), ' ') : "\t";
 
@@ -2461,8 +2487,12 @@ public:
         size_t maxCol = pieceTable_.getLineUtf16Length(l - 1);
         size_t col = static_cast<size_t>(std::max(0.0, column));
         col = std::min(col, maxCol);
-
-        return CursorPosition{static_cast<double>(l), static_cast<double>(col)};
+        if (col == 0 || col == maxCol) {
+            return CursorPosition{static_cast<double>(l), static_cast<double>(col)};
+        }
+        // A column in the middle of a UTF-16 surrogate pair is not a valid boundary; snap to the code point start.
+        size_t byteOff = pieceTable_.lineColToByteOffset(l - 1, col);
+        return pieceTable_.byteOffsetToPosition(byteOff);
     }
 
     bool isPositionValid(double line, double column) override {
