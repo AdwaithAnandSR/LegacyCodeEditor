@@ -19,7 +19,7 @@
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
       },
       "predictiveBackGestureEnabled": false,
-      "package": "com.anonymous.LegacyCodeEditor"
+      "package": "com.adwaith.LegacyCodeEditor"
     },
     "web": {
       "output": "static",
