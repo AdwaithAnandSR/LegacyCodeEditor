@@ -59,7 +59,44 @@ jest.mock("expo-file-system", () => {
       if (state.failWriteUris.has(this.uri)) {
         throw new Error("Permission denied");
       }
+      const existing = state.files.get(this.uri);
+      // Emulate Android SAF output streams opened with mode "w": shorter writes
+      // overwrite from the start without truncating stale trailing bytes.
+      if (
+        existing !== undefined &&
+        this.uri.startsWith("content://") &&
+        content.length < existing.length
+      ) {
+        state.files.set(this.uri, content + existing.slice(content.length));
+        return;
+      }
       state.files.set(this.uri, content);
+    }
+
+    open(mode: string) {
+      const uri = this.uri;
+      if (state.failWriteUris.has(uri)) {
+        throw new Error("Permission denied");
+      }
+      if (mode === "wt") {
+        state.files.delete(uri);
+      }
+      let offset = 0;
+      return {
+        writeBytes(bytes: Uint8Array) {
+          if (state.failWriteUris.has(uri)) {
+            throw new Error("Permission denied");
+          }
+          const content = new TextDecoder().decode(bytes);
+          const existing = state.files.get(uri) ?? "";
+          state.files.set(
+            uri,
+            existing.slice(0, offset) + content + existing.slice(offset + content.length),
+          );
+          offset += content.length;
+        },
+        close() {},
+      };
     }
   }
 
@@ -81,6 +118,9 @@ jest.mock("expo-file-system", () => {
 
   return {
     File: MockFile,
+    FileMode: {
+      Truncate: "wt",
+    },
     Directory: MockDirectory,
     Paths: {
       document: "file:///app/documents/",
@@ -295,6 +335,29 @@ describe("saving and exporting files", () => {
         message: expect.stringContaining("Permission denied"),
       }),
     );
+  });
+
+  test("truncates stale trailing content when overwriting a SAF URI with shorter text", () => {
+    const uri = "content://provider/doc/settings.tsx";
+    fsState.files.set(
+      uri,
+      'const title = "Settings";\n});\n  fontWeight: "600",\n  },\n  footer: { color: "#6F6F6F" },\n',
+    );
+
+    const next = 'const title = "Settings";\n';
+    writeTextToUri(uri, next);
+
+    expect(fsState.files.get(uri)).toBe(next);
+  });
+
+  test("encodes UTF-8 content when writing through the truncating file handle", () => {
+    const uri = "content://provider/doc/unicode.txt";
+    fsState.files.set(uri, "old content that is much longer");
+    const content = 'const greeting = "hé😀";\n';
+
+    writeTextToUri(uri, content);
+
+    expect(fsState.files.get(uri)).toBe(content);
   });
 
   test("saves a sanitized document in the app documents folder", () => {

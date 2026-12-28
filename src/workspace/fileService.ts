@@ -1,5 +1,5 @@
 import * as DocumentPicker from "expo-document-picker";
-import { Directory, File, Paths } from "expo-file-system";
+import { Directory, File, FileMode, Paths } from "expo-file-system";
 import * as Sharing from "expo-sharing";
 
 import { persistDocumentUriAccess } from "./documentAccess";
@@ -79,6 +79,44 @@ export function utf8ByteLength(text: string): number {
       bytes += 3;
     }
   }
+  return bytes;
+}
+
+function encodeUtf8(text: string): Uint8Array {
+  const bytes = new Uint8Array(utf8ByteLength(text));
+  let offset = 0;
+
+  for (let i = 0; i < text.length; i++) {
+    let codePoint = text.charCodeAt(i);
+    if (codePoint >= 0xd800 && codePoint <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        codePoint = 0x10000 + ((codePoint - 0xd800) << 10) + (next - 0xdc00);
+        i++;
+      } else {
+        codePoint = 0xfffd;
+      }
+    } else if (codePoint >= 0xdc00 && codePoint <= 0xdfff) {
+      codePoint = 0xfffd;
+    }
+
+    if (codePoint < 0x80) {
+      bytes[offset++] = codePoint;
+    } else if (codePoint < 0x800) {
+      bytes[offset++] = 0xc0 | (codePoint >> 6);
+      bytes[offset++] = 0x80 | (codePoint & 0x3f);
+    } else if (codePoint < 0x10000) {
+      bytes[offset++] = 0xe0 | (codePoint >> 12);
+      bytes[offset++] = 0x80 | ((codePoint >> 6) & 0x3f);
+      bytes[offset++] = 0x80 | (codePoint & 0x3f);
+    } else {
+      bytes[offset++] = 0xf0 | (codePoint >> 18);
+      bytes[offset++] = 0x80 | ((codePoint >> 12) & 0x3f);
+      bytes[offset++] = 0x80 | ((codePoint >> 6) & 0x3f);
+      bytes[offset++] = 0x80 | (codePoint & 0x3f);
+    }
+  }
+
   return bytes;
 }
 
@@ -167,7 +205,16 @@ export async function readTextDocumentContent(
 
 export function writeTextToUri(uri: string, content: string): void {
   try {
-    new File(uri).write(content);
+    // Android SAF `content://` writes opened with mode "w" may overwrite in place
+    // without truncating, leaving stale trailing bytes when the new content is
+    // shorter. Open with truncate mode and write UTF-8 bytes through the handle
+    // so the document ends exactly at the new content.
+    const handle = new File(uri).open(FileMode.Truncate);
+    try {
+      handle.writeBytes(encodeUtf8(content));
+    } finally {
+      handle.close();
+    }
   } catch (error) {
     throw new FileOperationError(
       "write-failed",
