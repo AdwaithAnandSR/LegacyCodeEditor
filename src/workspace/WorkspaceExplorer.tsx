@@ -9,7 +9,11 @@ import {
   type ListRenderItemInfo,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import type { DrawerContentComponentProps } from "expo-router/drawer";
+import {
+  useDrawerStatus,
+  type DrawerContentComponentProps,
+} from "expo-router/drawer";
+import { KeyboardController } from "react-native-keyboard-controller";
 
 import {
   documentStore,
@@ -34,6 +38,7 @@ function fileBadge(name: string): { label: string; color: string } {
 }
 
 export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
+  const drawerStatus = useDrawerStatus();
   const folder = useWorkspaceExplorerStore((state) => state.folder);
   const entriesByDir = useWorkspaceExplorerStore((state) => state.entriesByDir);
   const expandedDirs = useWorkspaceExplorerStore((state) => state.expandedDirs);
@@ -55,6 +60,12 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
   useEffect(() => {
     void workspaceExplorerStore.getState().initialize();
   }, []);
+
+  useEffect(() => {
+    if (drawerStatus === "open") {
+      void KeyboardController.dismiss();
+    }
+  }, [drawerStatus]);
 
   const docsByUri = useMemo(() => {
     const map = new Map<string, EditorDocument>();
@@ -401,6 +412,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
               <Text style={styles.listEmptyText}>This folder is empty.</Text>
             }
             keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
             showsVerticalScrollIndicator={false}
             initialNumToRender={40}
             maxToRenderPerBatch={40}

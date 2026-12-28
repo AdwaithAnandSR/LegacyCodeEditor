@@ -1,14 +1,16 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  KeyboardAvoidingView,
   Modal,
-  Platform,
   Pressable,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from "react-native";
+import {
+  KeyboardAvoidingView,
+  KeyboardController,
+} from "react-native-keyboard-controller";
 
 export interface SaveNameModalProps {
   visible: boolean;
@@ -30,12 +32,27 @@ export function SaveNameModal({
   onSubmit,
 }: SaveNameModalProps) {
   const [name, setName] = useState(initialName);
+  const inputRef = useRef<TextInput>(null);
+
+  useEffect(() => {
+    if (!visible) return;
+    return () => {
+      void KeyboardController.dismiss();
+    };
+  }, [visible]);
 
   const trimmed = name.trim();
   const canSubmit = trimmed.length > 0 && !submitting;
 
+  const handleCancel = () => {
+    if (submitting) return;
+    void KeyboardController.dismiss();
+    onCancel();
+  };
+
   const handleSubmit = () => {
     if (!canSubmit) return;
+    void KeyboardController.dismiss();
     onSubmit(trimmed);
   };
 
@@ -44,24 +61,16 @@ export function SaveNameModal({
       visible={visible}
       transparent
       animationType="fade"
-      onRequestClose={() => {
-        if (!submitting) onCancel();
-      }}
+      onShow={() => inputRef.current?.focus()}
+      onRequestClose={handleCancel}
     >
-      <KeyboardAvoidingView
-        style={styles.flex}
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
-      >
-        <Pressable
-          style={styles.backdrop}
-          onPress={() => {
-            if (!submitting) onCancel();
-          }}
-        >
+      <KeyboardAvoidingView style={styles.flex} behavior="padding">
+        <Pressable style={styles.backdrop} onPress={handleCancel}>
           <Pressable style={styles.dialog} onPress={(event) => event.stopPropagation()}>
             <Text style={styles.title}>{title}</Text>
             <Text style={styles.label}>File name</Text>
             <TextInput
+              ref={inputRef}
               style={styles.input}
               value={name}
               onChangeText={setName}
@@ -82,7 +91,7 @@ export function SaveNameModal({
             <View style={styles.actions}>
               <Pressable
                 style={[styles.button, styles.secondaryButton]}
-                onPress={onCancel}
+                onPress={handleCancel}
                 disabled={submitting}
                 accessibilityRole="button"
               >

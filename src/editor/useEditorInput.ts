@@ -1,13 +1,14 @@
 import { useRef, useEffect, useCallback } from "react";
-import { Keyboard, Platform } from "react-native";
+import { Platform } from "react-native";
 import type {
   TextInput,
   NativeSyntheticEvent,
   TextInputChangeEventData,
   TextInputKeyPressEventData,
   TextInputSelectionChangeEventData,
-  KeyboardEvent,
 } from "react-native";
+import { KeyboardController, useKeyboardHandler } from "react-native-keyboard-controller";
+import { runOnJS } from "react-native-reanimated";
 import type { EditorStateManager } from "./EditorStateManager";
 
 // We use 160-character invisible buffers with the caret resting in the center (offset 80),
@@ -307,27 +308,55 @@ export function useEditorInput(stateManager: EditorStateManager) {
     };
   }, [cancelResetTimers]);
 
-  useEffect(() => {
-    const sub1 = Keyboard.addListener("keyboardDidShow", (e: KeyboardEvent) => {
+  const handleKeyboardShow = useCallback(
+    (height: number) => {
+      const wasVisible = isKeyboardVisible.current;
       isKeyboardVisible.current = true;
-      stateManager.isKeyboardVisible = true;
-      stateManager.keyboardHeight = e.endCoordinates.height;
-      stateManager.scrollToCursor(true);
+      stateManager.setKeyboardMetrics(true, height);
+      // Center once when the keyboard first opens; later height updates (e.g. switching
+      // keyboard type) should only keep the cursor inside the new visible area.
+      stateManager.scrollToCursor(!wasVisible);
       stateManager.invalidate();
-    });
-    const sub2 = Keyboard.addListener("keyboardDidHide", () => {
-      isKeyboardVisible.current = false;
-      stateManager.isKeyboardVisible = false;
-      stateManager.keyboardHeight = 0;
-      // maxScrollY just shrank: pull the scroll offset back inside the new bounds.
-      // scrollTo() clamps and calls invalidate() itself.
-      stateManager.scrollTo(stateManager.scrollOffset.y);
-    });
-    return () => {
-      sub1.remove();
-      sub2.remove();
-    };
+    },
+    [stateManager],
+  );
+
+  const handleKeyboardHide = useCallback(() => {
+    isKeyboardVisible.current = false;
+    stateManager.setKeyboardMetrics(false);
+    // maxScrollY just shrank: pull the scroll offset back inside the new bounds.
+    // scrollTo() clamps and calls invalidate() itself.
+    stateManager.scrollTo(stateManager.scrollOffset.y);
   }, [stateManager]);
+
+  useKeyboardHandler(
+    {
+      onStart: (e) => {
+        "worklet";
+        if (e.progress === 1 && e.height > 0) {
+          runOnJS(handleKeyboardShow)(e.height);
+        }
+      },
+      onEnd: (e) => {
+        "worklet";
+        if (e.progress === 1 && e.height > 0) {
+          runOnJS(handleKeyboardShow)(e.height);
+        } else {
+          runOnJS(handleKeyboardHide)();
+        }
+      },
+    },
+    [handleKeyboardShow, handleKeyboardHide],
+  );
+
+  useEffect(() => {
+    // A screen can mount while the keyboard is already open (for example after
+    // switching documents). Adopt the current controller state immediately.
+    if (KeyboardController.isVisible()) {
+      const { height } = KeyboardController.state();
+      if (height > 0) handleKeyboardShow(height);
+    }
+  }, [handleKeyboardShow]);
 
   const dispatchNativeReset = useCallback(
     (reset: PendingReset) => {
@@ -724,7 +753,9 @@ export function useEditorInput(stateManager: EditorStateManager) {
   const focus = useCallback(() => {
     const input = inputRef.current;
     if (input) {
-      if (input.isFocused() && !isKeyboardVisible.current) {
+      const keyboardVisible =
+        isKeyboardVisible.current || KeyboardController.isVisible();
+      if (input.isFocused() && !keyboardVisible) {
         input.blur();
         if (focusTimeoutRef.current) clearTimeout(focusTimeoutRef.current);
         focusTimeoutRef.current = setTimeout(() => {

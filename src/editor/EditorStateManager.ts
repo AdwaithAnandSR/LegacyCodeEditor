@@ -1460,6 +1460,11 @@ export class EditorStateManager {
     this.updateMaxScrollShared();
   }
 
+  setKeyboardMetrics(visible: boolean, height: number = 0) {
+    this.isKeyboardVisible = visible;
+    this.keyboardHeight = visible ? height : 0;
+  }
+
   get maxScrollY(): number {
     const visibleHeight = Math.max(1, this.viewport.height - this.keyboardHeight);
     const scrollableHeight = this.totalContentHeight + (visibleHeight / 2) + this.keyboardHeight; 

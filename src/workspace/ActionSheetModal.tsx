@@ -1,4 +1,6 @@
+import { useEffect } from "react";
 import { Modal, Pressable, StyleSheet, Text } from "react-native";
+import { KeyboardController } from "react-native-keyboard-controller";
 
 export interface ActionSheetItem {
   label: string;
@@ -14,8 +16,14 @@ export interface ActionSheetModalProps {
 }
 
 export function ActionSheetModal({ visible, title, actions, onClose }: ActionSheetModalProps) {
+  useEffect(() => {
+    if (visible) {
+      void KeyboardController.dismiss();
+    }
+  }, [visible]);
+
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <Pressable style={styles.backdrop} onPress={onClose}>
         <Pressable style={styles.sheet} onPress={(event) => event.stopPropagation()}>
           {title ? <Text style={styles.title}>{title}</Text> : null}

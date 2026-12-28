@@ -1,7 +1,7 @@
+import { useEffect } from "react";
 import {
   Alert,
   Pressable,
-  ScrollView,
   StyleSheet,
   Switch,
   Text,
@@ -10,6 +10,10 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import { router } from "expo-router";
+import {
+  KeyboardAwareScrollView,
+  KeyboardController,
+} from "react-native-keyboard-controller";
 import type { LineEnding, SyntaxLanguage } from "editor-engine";
 
 import {
@@ -59,6 +63,10 @@ export default function SettingsScreen() {
   const keyboardAccessoryBarMode = useEditorPreferences(
     (state) => state.keyboardAccessoryBarMode,
   );
+
+  useEffect(() => {
+    void KeyboardController.dismiss();
+  }, []);
 
   const handleDirectionalLock = (enabled: boolean) => {
     useEditorPreferences.getState().setDirectionalLockEnabled(enabled);
@@ -113,7 +121,13 @@ export default function SettingsScreen() {
         <View style={styles.headerSpacer} />
       </View>
 
-      <ScrollView contentContainerStyle={styles.content}>
+      <KeyboardAwareScrollView
+        style={styles.scroll}
+        contentContainerStyle={styles.content}
+        bottomOffset={24}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
         <Text style={styles.sectionLabel}>Editing</Text>
         <View style={styles.card}>
           <SettingSwitch
@@ -182,7 +196,7 @@ export default function SettingsScreen() {
         <Text style={styles.footer}>
           Settings are saved on this device and take effect immediately in the editor.
         </Text>
-      </ScrollView>
+      </KeyboardAwareScrollView>
     </SafeAreaView>
   );
 }
@@ -220,6 +234,9 @@ const styles = StyleSheet.create({
   safe: {
     flex: 1,
     backgroundColor: "#1E1E1E",
+  },
+  scroll: {
+    flex: 1,
   },
   header: {
     height: 48,

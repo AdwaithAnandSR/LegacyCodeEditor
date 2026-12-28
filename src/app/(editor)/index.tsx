@@ -11,6 +11,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { StatusBar } from "expo-status-bar";
 import { router, useNavigation } from "expo-router";
 import type { DrawerNavigationProp } from "expo-router/drawer";
+import { KeyboardController } from "react-native-keyboard-controller";
 import type { SyntaxLanguage } from "editor-engine";
 
 import { EditorCanvas } from "@/editor";
@@ -135,6 +136,7 @@ export default function EditorScreen() {
 
   const handleNewDocument = useCallback(() => {
     if (busy) return;
+    void KeyboardController.dismiss();
     setStatus(null);
     createDocument();
   }, [busy, createDocument]);
@@ -142,6 +144,7 @@ export default function EditorScreen() {
   const handleSelectDocument = useCallback(
     (id: string) => {
       if (busy || id === activeId) return;
+      void KeyboardController.dismiss();
       setStatus(null);
       setActiveDocument(id);
     },
@@ -150,6 +153,7 @@ export default function EditorScreen() {
 
   const handleOpenFolder = useCallback(async () => {
     if (busy) return;
+    void KeyboardController.dismiss();
     setStatus(null);
     setBusy(true);
     try {
@@ -165,8 +169,14 @@ export default function EditorScreen() {
     }
   }, [busy, navigation]);
 
+  const handleOpenDrawer = useCallback(() => {
+    void KeyboardController.dismiss();
+    navigation.openDrawer();
+  }, [navigation]);
+
   const handleOpen = useCallback(async () => {
     if (busy) return;
+    void KeyboardController.dismiss();
     setBusy(true);
     try {
       const picked = await pickTextDocument();
@@ -294,6 +304,7 @@ export default function EditorScreen() {
 
   const handleExport = useCallback(async () => {
     if (busy || !activeDoc) return;
+    void KeyboardController.dismiss();
     setBusy(true);
     try {
       const content = activeDoc.stateManager.getContent();
@@ -314,7 +325,10 @@ export default function EditorScreen() {
       const doc = documentStore.getState().documents.find((candidate) => candidate.id === id);
       if (!doc) return;
       const performClose = () => {
-        if (documentStore.getState().activeId === id) setStatus(null);
+        if (documentStore.getState().activeId === id) {
+          void KeyboardController.dismiss();
+          setStatus(null);
+        }
         closeDocument(id);
       };
       if (doc.isDirty) {
@@ -393,6 +407,7 @@ export default function EditorScreen() {
       label: "Settings…",
       onPress: () => {
         setActionsVisible(false);
+        void KeyboardController.dismiss();
         router.push("/settings");
       },
     },
@@ -428,7 +443,7 @@ export default function EditorScreen() {
           <HeaderButton
             label="☰"
             accessibilityLabel="Open file explorer"
-            onPress={() => navigation.openDrawer()}
+            onPress={handleOpenDrawer}
           />
         </View>
         <View style={styles.titleWrap}>
