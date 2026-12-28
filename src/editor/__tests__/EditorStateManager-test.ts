@@ -466,6 +466,24 @@ describe("EditorStateManager syntax cache and polling", () => {
     expect(listener).toHaveBeenCalledTimes(2);
   });
 
+  test("applyPreferences updates indentation and line endings without editing content", () => {
+    const { manager, engine } = setup("const a = 1;");
+    const listener = jest.fn();
+    manager.setOnDocumentChange(listener);
+
+    manager.applyPreferences({ insertSpaces: false, lineEnding: "crlf" });
+
+    expect(engine.insertSpaces).toBe(false);
+    expect(engine.lineEnding).toBe("crlf");
+    expect(manager.isModified()).toBe(false);
+    expect(engine.getContent()).toBe("const a = 1;");
+    expect(listener).not.toHaveBeenCalled();
+
+    manager.applyPreferences({ insertSpaces: true });
+    expect(engine.insertSpaces).toBe(true);
+    expect(engine.lineEnding).toBe("crlf");
+  });
+
   test("detaches live scroll shared values while preserving the last position", () => {
     const { manager } = setup("abc");
     const scrollX = { value: 4 };

@@ -1,6 +1,9 @@
 import type { SyntaxLanguage } from "editor-engine";
 
 import {
+  useEditorPreferences,
+} from "../../store/useEditorPreferences";
+import {
   createDocumentStore,
   untitledTitle,
   type DocumentStoreDependencies,
@@ -13,6 +16,8 @@ jest.mock("../../editor/EditorStateManager", () => ({
 class FakeManager {
   content = "";
   language: SyntaxLanguage = "javascript";
+  insertSpaces = true;
+  lineEnding: "lf" | "crlf" = "lf";
   modified = false;
   disposed = false;
   onChange: (() => void) | null = null;
@@ -29,6 +34,15 @@ class FakeManager {
 
   setLanguage(language: SyntaxLanguage) {
     this.language = language;
+  }
+
+  applyPreferences(preferences: { insertSpaces?: boolean; lineEnding?: "lf" | "crlf" }) {
+    if (preferences.insertSpaces !== undefined) {
+      this.insertSpaces = preferences.insertSpaces;
+    }
+    if (preferences.lineEnding !== undefined) {
+      this.lineEnding = preferences.lineEnding;
+    }
   }
 
   markSaved() {
@@ -71,6 +85,10 @@ function makeStore() {
   };
   return { store: createDocumentStore(deps), managers };
 }
+
+beforeEach(() => {
+  useEditorPreferences.getState().resetPreferences();
+});
 
 afterEach(() => {
   jest.restoreAllMocks();
@@ -165,6 +183,29 @@ describe("document store creation and opening", () => {
       language: "json",
     });
     expect(store.getState().documents.find((doc) => doc.id === id)?.language).toBe("json");
+  });
+});
+
+describe("document store preferences", () => {
+  test("applies current preferences to new documents and later updates to open documents", () => {
+    useEditorPreferences.getState().setDefaultLanguage("json");
+    useEditorPreferences.getState().setInsertSpaces(false);
+    useEditorPreferences.getState().setLineEnding("crlf");
+    const { store, managers } = makeStore();
+
+    const first = store.getState().createDocument();
+    expect(store.getState().documents[0]).toMatchObject({
+      id: first,
+      title: "untitled.json",
+      language: "json",
+    });
+    expect(managers[0].language).toBe("json");
+    expect(managers[0].insertSpaces).toBe(false);
+    expect(managers[0].lineEnding).toBe("crlf");
+
+    store.getState().applyPreferences({ insertSpaces: true, lineEnding: "lf" });
+    expect(managers[0].insertSpaces).toBe(true);
+    expect(managers[0].lineEnding).toBe("lf");
   });
 });
 

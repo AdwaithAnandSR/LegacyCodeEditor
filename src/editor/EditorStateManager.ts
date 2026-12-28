@@ -18,6 +18,7 @@
 import {
   createEditorEngine,
   type EditorEngine,
+  type LineEnding,
   type SyntaxLanguage,
   type SyntaxToken,
   type TextRange,
@@ -31,6 +32,11 @@ import { EDITOR_THEME } from "./theme";
 export interface ScrollOffset {
   x: number;
   y: number;
+}
+
+export interface EditorEnginePreferences {
+  insertSpaces?: boolean;
+  lineEnding?: LineEnding;
 }
 
 export interface ViewportInfo {
@@ -784,6 +790,16 @@ export class EditorStateManager {
     this.resetSyntaxRefreshPolling();
     this.syncSyntaxRefreshTimer();
     this.invalidate();
+  }
+
+  applyPreferences(preferences: EditorEnginePreferences) {
+    if (this._disposed) return;
+    if (preferences.insertSpaces !== undefined) {
+      this.engine.insertSpaces = preferences.insertSpaces;
+    }
+    if (preferences.lineEnding !== undefined) {
+      this.engine.lineEnding = preferences.lineEnding;
+    }
   }
 
   private _syntaxRefreshTimer: ReturnType<typeof setTimeout> | null = null;

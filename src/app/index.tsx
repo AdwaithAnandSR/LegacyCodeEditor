@@ -10,6 +10,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { StatusBar } from "expo-status-bar";
+import { router } from "expo-router";
 import type { SyntaxLanguage } from "editor-engine";
 
 import { EditorCanvas } from "@/editor";
@@ -270,6 +271,13 @@ export default function EditorScreen() {
       onPress: () => {
         setActionsVisible(false);
         setLanguagePickerVisible(true);
+      },
+    },
+    {
+      label: "Settings…",
+      onPress: () => {
+        setActionsVisible(false);
+        router.push("/settings");
       },
     },
   ];

@@ -1,8 +1,9 @@
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import type { SyntaxLanguage } from "editor-engine";
+import type { LineEnding, SyntaxLanguage } from "editor-engine";
 
 import { EditorStateManager } from "../editor/EditorStateManager";
+import { useEditorPreferences } from "../store/useEditorPreferences";
 import {
   defaultExtensionForLanguage,
   detectLanguageFromFilename,
@@ -44,6 +45,11 @@ export interface DocumentMetadataUpdate {
   language?: SyntaxLanguage;
 }
 
+export interface DocumentEnginePreferences {
+  insertSpaces?: boolean;
+  lineEnding?: LineEnding;
+}
+
 export interface DocumentStoreDependencies {
   createManager: () => EditorStateManager;
   createId?: () => string;
@@ -60,6 +66,7 @@ export interface DocumentStoreState {
   closeDocument: (id: string) => boolean;
   markDocumentSaved: (id: string, updates?: DocumentMetadataUpdate) => void;
   setDocumentLanguage: (id: string, language: SyntaxLanguage) => void;
+  applyPreferences: (preferences: DocumentEnginePreferences) => void;
   disposeAll: () => void;
 }
 
@@ -95,11 +102,14 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
       untitledCounter: 0,
 
       createDocument: (options = {}) => {
+        const preferences = useEditorPreferences.getState();
         const rawTitle = options.title?.trim();
         const providedTitle = rawTitle ? sanitizeFileName(rawTitle, "") : "";
         const language =
           options.language ??
-          (providedTitle ? detectLanguageFromFilename(providedTitle) : "javascript");
+          (providedTitle
+            ? detectLanguageFromFilename(providedTitle)
+            : preferences.defaultLanguage);
 
         let title = providedTitle;
         let untitledCounter = get().untitledCounter;
@@ -111,6 +121,10 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
         const manager = deps.createManager();
         manager.loadContent(options.content ?? "");
         manager.setLanguage(language);
+        manager.applyPreferences({
+          insertSpaces: preferences.insertSpaces,
+          lineEnding: preferences.lineEnding,
+        });
         if (options.saved) manager.markSaved();
 
         const id = createId();
@@ -214,6 +228,12 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
             candidate.id === id ? { ...candidate, language } : candidate,
           ),
         }));
+      },
+
+      applyPreferences: (preferences) => {
+        for (const doc of get().documents) {
+          doc.stateManager.applyPreferences(preferences);
+        }
       },
 
       disposeAll: () => {
