@@ -18,8 +18,15 @@ interface SwipeButtonProps {
   width?: number;
 }
 
-const OPTION_WIDTH = 40;
-const OPTION_HEIGHT = 44;
+const { accessory } = EDITOR_THEME;
+const OPTION_WIDTH = 36;
+const OPTION_HEIGHT = 42;
+const POPUP_GAP = 8;
+const BUTTON_HEIGHT = 36;
+
+function usesSymbolTypography(label: string): boolean {
+  return !/[A-Za-z]{2,}/.test(label);
+}
 
 export function SwipeButton({ label, onTap, options, width }: SwipeButtonProps) {
   const isPressed = useSharedValue(false);
@@ -30,6 +37,7 @@ export function SwipeButton({ label, onTap, options, width }: SwipeButtonProps) 
 
   const numOptions = options.length;
   const buttonWidth = width ?? 44;
+  const popupWidth = numOptions * OPTION_WIDTH;
 
   const gesture = useMemo(() => {
     const handleTap = () => {
@@ -73,7 +81,6 @@ export function SwipeButton({ label, onTap, options, width }: SwipeButtonProps) 
       })
       .onUpdate((e) => {
         "worklet";
-        const popupWidth = numOptions * OPTION_WIDTH;
         const xInPopup = e.x + (popupWidth - buttonWidth) / 2;
 
         if (e.y < 0 && e.y > -80) {
@@ -98,12 +105,29 @@ export function SwipeButton({ label, onTap, options, width }: SwipeButtonProps) 
       });
 
     return Gesture.Simultaneous(tapGesture, panGesture);
-  }, [onTap, options, numOptions, buttonWidth, isPressed, showPopup, popupProgress, activeIndex, didLongPress]);
+  }, [
+    onTap,
+    options,
+    numOptions,
+    buttonWidth,
+    popupWidth,
+    isPressed,
+    showPopup,
+    popupProgress,
+    activeIndex,
+    didLongPress,
+  ]);
 
   const buttonStyle = useAnimatedStyle(() => {
+    const highlighted = showPopup.value;
     return {
-      backgroundColor: isPressed.value ? '#444' : '#2D2D2D',
-      transform: [{ scale: isPressed.value ? 0.95 : 1 }],
+      backgroundColor: highlighted
+        ? accessory.accent
+        : isPressed.value
+          ? accessory.keyPressed
+          : accessory.key,
+      borderColor: highlighted ? accessory.accentBorder : accessory.keyBorder,
+      transform: [{ scale: isPressed.value ? 0.96 : 1 }],
     };
   });
 
@@ -112,19 +136,33 @@ export function SwipeButton({ label, onTap, options, width }: SwipeButtonProps) 
     return {
       opacity: p,
       transform: [
-        { translateY: p * (-OPTION_HEIGHT - 10) },
-        { scale: 0.8 + p * 0.2 },
+        { translateY: p * (-OPTION_HEIGHT - POPUP_GAP) },
+        { scale: 0.82 + p * 0.18 },
       ],
       pointerEvents: showPopup.value ? 'auto' : 'none',
     };
   });
 
+  const symbolLabel = usesSymbolTypography(label);
+
   return (
     <View style={[styles.container, width !== undefined && { width }]}>
       {/* Popup Menu */}
-      <Animated.View style={[styles.popup, popupStyle]}>
+      <Animated.View
+        style={[
+          styles.popup,
+          { left: (buttonWidth - popupWidth) / 2, width: popupWidth },
+          popupStyle,
+        ]}
+      >
         {options.map((opt, i) => (
-          <PopupOption key={i} index={i} label={opt.label} activeIndex={activeIndex} />
+          <PopupOption
+            key={i}
+            index={i}
+            label={opt.label}
+            activeIndex={activeIndex}
+            isLast={i === options.length - 1}
+          />
         ))}
       </Animated.View>
 
@@ -135,25 +173,63 @@ export function SwipeButton({ label, onTap, options, width }: SwipeButtonProps) 
             buttonStyle,
             width !== undefined && { width: '100%', minWidth: width },
           ]}
+          accessible
+          accessibilityRole="button"
+          accessibilityLabel={label}
+          accessibilityHint="Long press and drag for more options"
         >
-          <Text style={styles.label}>{label}</Text>
+          <Text
+            style={[
+              styles.label,
+              symbolLabel ? styles.symbolLabel : styles.commandLabel,
+            ]}
+            numberOfLines={1}
+          >
+            {label}
+          </Text>
         </Animated.View>
       </GestureDetector>
     </View>
   );
 }
 
-function PopupOption({ index, label, activeIndex }: { index: number, label: string, activeIndex: SharedValue<number> }) {
+function PopupOption({
+  index,
+  label,
+  activeIndex,
+  isLast,
+}: {
+  index: number;
+  label: string;
+  activeIndex: SharedValue<number>;
+  isLast: boolean;
+}) {
   const style = useAnimatedStyle(() => {
     const isActive = activeIndex.value === index;
     return {
-      backgroundColor: isActive ? '#007AFF' : 'transparent',
+      backgroundColor: isActive ? accessory.accent : 'transparent',
     };
   });
 
+  const symbolLabel = usesSymbolTypography(label);
+
   return (
-    <Animated.View style={[styles.popupOption, style]}>
-      <Text style={styles.popupLabel}>{label}</Text>
+    <Animated.View
+      style={[
+        styles.popupOption,
+        !isLast && styles.popupOptionDivider,
+        style,
+      ]}
+    >
+      <Text
+        style={[
+          styles.popupLabel,
+          symbolLabel ? styles.symbolLabel : styles.commandLabel,
+        ]}
+        numberOfLines={1}
+      >
+        {label}
+      </Text>
     </Animated.View>
   );
 }
@@ -167,35 +243,43 @@ const styles = StyleSheet.create({
     overflow: 'visible',
   },
   button: {
-    height: 36,
+    height: BUTTON_HEIGHT,
     paddingHorizontal: 4,
-    borderRadius: 6,
-    backgroundColor: '#2D2D2D',
+    borderRadius: 10,
+    backgroundColor: accessory.key,
     justifyContent: 'center',
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: '#444',
+    borderColor: accessory.keyBorder,
   },
   label: {
-    color: '#D4D4D4',
-    fontSize: 14,
-    fontWeight: '500',
+    color: accessory.keyText,
+    textAlign: 'center',
+  },
+  symbolLabel: {
     fontFamily: EDITOR_THEME.fontFamily,
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  commandLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    letterSpacing: 0.2,
   },
   popup: {
     position: 'absolute',
     top: 0,
     flexDirection: 'row',
-    backgroundColor: '#1E1E1E',
-    borderRadius: 8,
+    backgroundColor: accessory.popup,
+    borderRadius: 10,
     borderWidth: 1,
-    borderColor: '#444',
+    borderColor: accessory.popupBorder,
     overflow: 'hidden',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 4,
-    elevation: 5,
+    shadowColor: accessory.shadow,
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.4,
+    shadowRadius: 10,
+    elevation: 12,
     zIndex: 1000,
   },
   popupOption: {
@@ -204,9 +288,11 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
+  popupOptionDivider: {
+    borderRightWidth: StyleSheet.hairlineWidth,
+    borderRightColor: accessory.border,
+  },
   popupLabel: {
-    color: '#D4D4D4',
-    fontSize: 18,
-    fontFamily: EDITOR_THEME.fontFamily,
+    color: accessory.keyText,
   },
 });

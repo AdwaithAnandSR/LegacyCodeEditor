@@ -1,12 +1,12 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
-  StyleSheet,
-  View,
-  ScrollView,
-  TouchableOpacity,
-  Text,
   LayoutAnimation,
-  Dimensions,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+  useWindowDimensions,
 } from 'react-native';
 import Animated, { useAnimatedStyle } from 'react-native-reanimated';
 import { useReanimatedKeyboardAnimation } from 'react-native-keyboard-controller';
@@ -16,11 +16,14 @@ import type { EditorStateManager } from './EditorStateManager';
 
 export type AccessoryVisibilityMode = 'two' | 'one' | 'hidden';
 
-export const ACCESSORY_ROW_HEIGHT = 42;
+export const ACCESSORY_ROW_HEIGHT = 44;
 export const ACCESSORY_BUTTON_HEIGHT = 36;
 export const VISIBLE_ITEMS_PER_ROW = 5;
-export const HORIZONTAL_PADDING = 8;
+export const HORIZONTAL_PADDING = 10;
 export const ITEM_GAP = 6;
+
+const { accessory } = EDITOR_THEME;
+const OVERLAY_HEADROOM = 48;
 
 export interface AccessoryButtonActionContext {
   stateManager: EditorStateManager;
@@ -221,15 +224,15 @@ export const DEFAULT_ROW_2_ITEMS: (string | AccessoryItemConfig)[] = [
 
 interface CycleStep {
   mode: AccessoryVisibilityMode;
-  icon: string;
+  direction: 'up' | 'down';
   accessibilityLabel: string;
 }
 
 const CYCLE_STEPS: CycleStep[] = [
-  { mode: 'two', icon: '▼', accessibilityLabel: 'Minimize to one row' },
-  { mode: 'one', icon: '▼', accessibilityLabel: 'Hide keyboard accessory bar' },
-  { mode: 'hidden', icon: '▲', accessibilityLabel: 'Show one row of keyboard accessory bar' },
-  { mode: 'one', icon: '▲', accessibilityLabel: 'Expand to two rows of keyboard accessory bar' },
+  { mode: 'two', direction: 'down', accessibilityLabel: 'Minimize to one row' },
+  { mode: 'one', direction: 'down', accessibilityLabel: 'Hide keyboard accessory bar' },
+  { mode: 'hidden', direction: 'up', accessibilityLabel: 'Show one row of keyboard accessory bar' },
+  { mode: 'one', direction: 'up', accessibilityLabel: 'Expand to two rows of keyboard accessory bar' },
 ];
 
 export interface KeyboardAccessoryBarProps {
@@ -266,7 +269,7 @@ export function KeyboardAccessoryBar({
   }, [isShiftActive, isCtrlActive]);
 
   useEffect(() => {
-    // Defer heavy mounting of SwipeButtons and Reanimated worklets 
+    // Defer heavy mounting of SwipeButtons and Reanimated worklets
     // to prevent UI thread starvation and a 30 FPS drop on initial startup.
     const timer = setTimeout(() => {
       setIsReady(true);
@@ -279,14 +282,7 @@ export function KeyboardAccessoryBar({
     transform: [{ translateY: keyboardHeight.value }],
   }));
 
-  const [windowWidth, setWindowWidth] = useState(() => Dimensions.get('window').width);
-
-  useEffect(() => {
-    const sub = Dimensions.addEventListener('change', ({ window }) => {
-      setWindowWidth(window.width);
-    });
-    return () => sub?.remove();
-  }, []);
+  const { width: windowWidth } = useWindowDimensions();
 
   // Each row displays up to 5 items:
   // buttonWidth = Math.floor((windowWidth - totalPadding - totalGaps) / 5)
@@ -337,18 +333,17 @@ export function KeyboardAccessoryBar({
     [stateManager],
   );
 
-  const cycleVisibility = () => {
+  const cycleVisibility = useCallback(() => {
     const nextIndex = (cycleIndex + 1) % CYCLE_STEPS.length;
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
     setCycleIndex(nextIndex);
     onModeChange?.(CYCLE_STEPS[nextIndex].mode);
-  };
+  }, [cycleIndex, onModeChange]);
 
   const currentStep = CYCLE_STEPS[cycleIndex];
   const mode = currentStep.mode;
-
-  const barHeight =
-    mode === 'two' ? ACCESSORY_ROW_HEIGHT * 2 : mode === 'one' ? ACCESSORY_ROW_HEIGHT : 0;
+  const visibleRows = mode === 'two' ? 2 : mode === 'one' ? 1 : 0;
+  const barHeight = visibleRows * ACCESSORY_ROW_HEIGHT;
 
   return (
     <>
@@ -357,73 +352,111 @@ export function KeyboardAccessoryBar({
 
       {/* Floating overlay container to avoid hit-test clipping on iOS/Android */}
       <Animated.View
-        style={[styles.floatingOverlay, { height: barHeight + 52 }, animatedOverlayStyle]}
+        style={[
+          styles.floatingOverlay,
+          { height: barHeight + OVERLAY_HEADROOM },
+          animatedOverlayStyle,
+        ]}
         pointerEvents="box-none"
       >
-        {/* Rounded floating toggle button */}
-        <TouchableOpacity
-          style={[styles.floatingButton, { bottom: barHeight + 8 }]}
+        {/* Capsule handle showing current row count and next expand/collapse direction */}
+        <Pressable
+          style={({ pressed }) => [
+            styles.handle,
+            { bottom: barHeight > 0 ? barHeight + 8 : 12 },
+            pressed && styles.handlePressed,
+          ]}
           onPress={cycleVisibility}
-          activeOpacity={0.7}
           accessibilityRole="button"
           accessibilityLabel={currentStep.accessibilityLabel}
-          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          accessibilityState={{ expanded: mode !== 'hidden' }}
+          hitSlop={{ top: 10, bottom: 10, left: 12, right: 12 }}
         >
-          <Text style={styles.floatingButtonIcon}>{currentStep.icon}</Text>
-        </TouchableOpacity>
+          <View style={styles.handleRows} pointerEvents="none">
+            <View
+              style={[styles.handleRow, visibleRows < 1 && styles.handleRowDim]}
+            />
+            <View
+              style={[styles.handleRow, visibleRows < 2 && styles.handleRowDim]}
+            />
+          </View>
+          <View style={styles.handleChevronWrap} pointerEvents="none">
+            <View
+              style={[
+                styles.handleChevron,
+                currentStep.direction === 'up'
+                  ? styles.handleChevronUp
+                  : styles.handleChevronDown,
+              ]}
+            />
+          </View>
+        </Pressable>
 
-        {/* Accessory rows container */}
+        {/* Accessory dock */}
         {isReady && barHeight > 0 && (
           <View style={[styles.barContainer, { height: barHeight }]}>
-            {/* Row 1 (High priority - top row, always visible when bar is shown) */}
-            <View style={styles.rowWrapper}>
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                keyboardShouldPersistTaps="always"
-                style={styles.rowScrollView}
-                contentContainerStyle={styles.rowScrollContent}
-              >
-                {resolvedRow1.map((item) => (
-                  <AccessoryItemView
-                    key={item.id}
-                    item={item}
-                    itemWidth={itemWidth}
-                    getActionContext={getActionContext}
-                    isShiftActive={isShiftActive}
-                    isCtrlActive={isCtrlActive}
-                  />
-                ))}
-              </ScrollView>
-            </View>
-
-            {/* Row 2 (Bottom row - shown when mode is 'two') */}
+            <AccessoryRow
+              items={resolvedRow1}
+              itemWidth={itemWidth}
+              getActionContext={getActionContext}
+              isShiftActive={isShiftActive}
+              isCtrlActive={isCtrlActive}
+            />
             {mode === 'two' && (
-              <View style={[styles.rowWrapper, styles.row2Wrapper]}>
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  keyboardShouldPersistTaps="always"
-                  style={styles.rowScrollView}
-                  contentContainerStyle={styles.rowScrollContent}
-                >
-                  {resolvedRow2.map((item) => (
-                    <AccessoryItemView
-                      key={item.id}
-                      item={item}
-                      itemWidth={itemWidth}
-                      getActionContext={getActionContext}
-                      isShiftActive={isShiftActive}
-                      isCtrlActive={isCtrlActive}
-                    />
-                  ))}
-                </ScrollView>
-              </View>
+              <AccessoryRow
+                items={resolvedRow2}
+                itemWidth={itemWidth}
+                getActionContext={getActionContext}
+                isShiftActive={isShiftActive}
+                isCtrlActive={isCtrlActive}
+                secondary
+              />
             )}
           </View>
         )}
       </Animated.View>
     </>
+  );
+}
+
+function AccessoryRow({
+  items,
+  itemWidth,
+  getActionContext,
+  isShiftActive,
+  isCtrlActive,
+  secondary = false,
+}: {
+  items: AccessoryItemConfig[];
+  itemWidth: number;
+  getActionContext: () => AccessoryButtonActionContext;
+  isShiftActive: boolean;
+  isCtrlActive: boolean;
+  secondary?: boolean;
+}) {
+  return (
+    <View style={[styles.rowWrapper, secondary && styles.rowWrapperSecondary]}>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        keyboardShouldPersistTaps="always"
+        bounces={false}
+        overScrollMode="never"
+        style={styles.rowScrollView}
+        contentContainerStyle={styles.rowScrollContent}
+      >
+        {items.map((item) => (
+          <AccessoryItemView
+            key={item.id}
+            item={item}
+            itemWidth={itemWidth}
+            getActionContext={getActionContext}
+            isShiftActive={isShiftActive}
+            isCtrlActive={isCtrlActive}
+          />
+        ))}
+      </ScrollView>
+    </View>
   );
 }
 
@@ -530,6 +563,10 @@ function AccessorySimpleItem({
   );
 }
 
+function usesSymbolTypography(label: string): boolean {
+  return !/[A-Za-z]{2,}/.test(label);
+}
+
 export function SimpleButton({
   label,
   onPress,
@@ -541,20 +578,33 @@ export function SimpleButton({
   isActive?: boolean;
   width?: number;
 }) {
+  const symbolLabel = usesSymbolTypography(label);
+
   return (
-    <TouchableOpacity
-      style={[
+    <Pressable
+      style={({ pressed }) => [
         styles.button,
         width !== undefined && { width, minWidth: width },
         isActive && styles.buttonActive,
+        pressed && (isActive ? styles.buttonActivePressed : styles.buttonPressed),
       ]}
       onPress={onPress}
-      activeOpacity={0.65}
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      accessibilityState={isActive ? { selected: true } : undefined}
+      hitSlop={{ top: 4, bottom: 4 }}
     >
-      <Text style={[styles.label, isActive && styles.labelActive]} numberOfLines={1}>
+      <Text
+        style={[
+          styles.label,
+          symbolLabel ? styles.symbolLabel : styles.commandLabel,
+          isActive && styles.labelActive,
+        ]}
+        numberOfLines={1}
+      >
         {label}
       </Text>
-    </TouchableOpacity>
+    </Pressable>
   );
 }
 
@@ -567,52 +617,95 @@ const styles = StyleSheet.create({
     overflow: 'visible',
     zIndex: 99,
   },
-  floatingButton: {
+  handle: {
     position: 'absolute',
-    right: 12,
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: '#2D2D2D',
-    borderWidth: 1,
-    borderColor: '#4A4A4A',
-    justifyContent: 'center',
+    right: 10,
+    height: 26,
+    paddingHorizontal: 11,
+    borderRadius: 13,
+    flexDirection: 'row',
     alignItems: 'center',
-    shadowColor: '#000',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: accessory.handle,
+    borderWidth: 1,
+    borderColor: accessory.handleBorder,
+    shadowColor: accessory.shadow,
     shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.35,
-    shadowRadius: 3,
-    elevation: 6,
-    zIndex: 100,
+    shadowOpacity: 0.4,
+    shadowRadius: 4,
+    elevation: 8,
+    zIndex: 20,
   },
-  floatingButtonIcon: {
-    color: '#D4D4D4',
-    fontSize: 10,
-    fontWeight: '700',
-    textAlign: 'center',
+  handlePressed: {
+    backgroundColor: accessory.handlePressed,
   },
+  handleRows: {
+    width: 10,
+    height: 8,
+    justifyContent: 'space-between',
+  },
+  handleRow: {
+    height: 2,
+    borderRadius: 1,
+    backgroundColor: accessory.handleIcon,
+  },
+  handleRowDim: {
+    opacity: 0.3,
+  },
+  handleChevronWrap: {
+    width: 8,
+    height: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  handleChevron: {
+    width: 6,
+    height: 6,
+    borderRightWidth: 1.5,
+    borderBottomWidth: 1.5,
+    borderColor: accessory.handleIcon,
+  },
+  handleChevronDown: {
+    transform: [{ rotate: '45deg' }],
+    marginTop: -3,
+  },
+  handleChevronUp: {
+    transform: [{ rotate: '-135deg' }],
+    marginTop: 3,
+  },
+  // The dock sits above the handle so swipe option popups are never obscured.
   barContainer: {
     position: 'absolute',
     left: 0,
     right: 0,
     bottom: 0,
-    backgroundColor: '#1E1E1E',
+    backgroundColor: accessory.surface,
+    borderTopLeftRadius: 18,
+    borderTopRightRadius: 18,
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: '#383838',
+    borderTopColor: accessory.border,
+    shadowColor: accessory.shadow,
+    shadowOffset: { width: 0, height: -4 },
+    shadowOpacity: 0.35,
+    shadowRadius: 10,
+    elevation: 12,
     overflow: 'visible',
-    zIndex: 10,
+    zIndex: 30,
   },
   rowWrapper: {
     height: ACCESSORY_ROW_HEIGHT,
     overflow: 'visible',
     justifyContent: 'center',
   },
-  row2Wrapper: {
+  rowWrapperSecondary: {
+    backgroundColor: accessory.surfaceAlt,
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: '#2C2C2C',
+    borderTopColor: accessory.divider,
   },
   rowScrollView: {
     height: ACCESSORY_ROW_HEIGHT,
+    flexGrow: 0,
     overflow: 'visible',
   },
   rowScrollContent: {
@@ -626,31 +719,49 @@ const styles = StyleSheet.create({
   button: {
     height: ACCESSORY_BUTTON_HEIGHT,
     paddingHorizontal: 4,
-    borderRadius: 6,
-    backgroundColor: '#2D2D2D',
+    borderRadius: 10,
+    backgroundColor: accessory.key,
     justifyContent: 'center',
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: '#444',
+    borderColor: accessory.keyBorder,
+  },
+  buttonPressed: {
+    backgroundColor: accessory.keyPressed,
   },
   buttonActive: {
-    backgroundColor: '#007AFF',
-    borderColor: '#0056b3',
+    backgroundColor: accessory.accent,
+    borderColor: accessory.accentBorder,
+    shadowColor: accessory.accent,
+    shadowOffset: { width: 0, height: 0 },
+    shadowOpacity: 0.35,
+    shadowRadius: 6,
+    elevation: 3,
+  },
+  buttonActivePressed: {
+    backgroundColor: accessory.accentPressed,
   },
   label: {
-    color: '#D4D4D4',
-    fontSize: 14,
-    fontWeight: '500',
+    color: accessory.keyText,
+    textAlign: 'center',
+  },
+  symbolLabel: {
     fontFamily: EDITOR_THEME.fontFamily,
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  commandLabel: {
+    fontSize: 12,
+    fontWeight: '600',
+    letterSpacing: 0.2,
   },
   labelActive: {
-    color: '#FFFFFF',
-    fontWeight: '600',
+    color: accessory.keyTextActive,
   },
   separator: {
     width: 1,
-    height: 22,
-    backgroundColor: '#404040',
-    marginHorizontal: 6,
+    height: 20,
+    backgroundColor: accessory.divider,
+    marginHorizontal: 1,
   },
 });
