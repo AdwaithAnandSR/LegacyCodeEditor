@@ -1,0 +1,234 @@
+import { useStore } from "zustand";
+import { createStore } from "zustand/vanilla";
+import type { SyntaxLanguage } from "editor-engine";
+
+import { EditorStateManager } from "../editor/EditorStateManager";
+import {
+  defaultExtensionForLanguage,
+  detectLanguageFromFilename,
+  sanitizeFileName,
+} from "./languages";
+
+export interface EditorDocument {
+  id: string;
+  /** Display name, e.g. `main.ts` or `untitled.js`. */
+  title: string;
+  /** Save target for direct saves; null for unsaved/new documents. */
+  uri: string | null;
+  language: SyntaxLanguage;
+  isDirty: boolean;
+  stateManager: EditorStateManager;
+}
+
+export interface CreateDocumentOptions {
+  title?: string;
+  content?: string;
+  uri?: string | null;
+  language?: SyntaxLanguage;
+  /** Whether the content should start in a clean, already-saved state. */
+  saved?: boolean;
+  /** When false, create the document in the background without activating it. */
+  activate?: boolean;
+}
+
+export interface OpenDocumentInput {
+  name: string;
+  uri: string;
+  content: string;
+  language?: SyntaxLanguage;
+}
+
+export interface DocumentMetadataUpdate {
+  title?: string;
+  uri?: string | null;
+  language?: SyntaxLanguage;
+}
+
+export interface DocumentStoreDependencies {
+  createManager: () => EditorStateManager;
+  createId?: () => string;
+}
+
+export interface DocumentStoreState {
+  documents: EditorDocument[];
+  activeId: string | null;
+  untitledCounter: number;
+
+  createDocument: (options?: CreateDocumentOptions) => string;
+  openDocument: (input: OpenDocumentInput) => string;
+  setActiveDocument: (id: string) => void;
+  closeDocument: (id: string) => boolean;
+  markDocumentSaved: (id: string, updates?: DocumentMetadataUpdate) => void;
+  setDocumentLanguage: (id: string, language: SyntaxLanguage) => void;
+  disposeAll: () => void;
+}
+
+export function untitledTitle(language: SyntaxLanguage, sequence: number): string {
+  const extension = defaultExtensionForLanguage(language);
+  return sequence === 1 ? `untitled${extension}` : `untitled-${sequence}${extension}`;
+}
+
+const defaultDependencies: DocumentStoreDependencies = {
+  createManager: () => new EditorStateManager(),
+};
+
+export function createDocumentStore(deps: DocumentStoreDependencies = defaultDependencies) {
+  let idCounter = 0;
+  const createId = deps.createId ?? (() => `doc-${++idCounter}`);
+
+  return createStore<DocumentStoreState>((set, get) => {
+    const syncDirty = (id: string) => {
+      const doc = get().documents.find((candidate) => candidate.id === id);
+      if (!doc) return;
+      const isDirty = doc.stateManager.isModified();
+      if (doc.isDirty === isDirty) return;
+      set((state) => ({
+        documents: state.documents.map((candidate) =>
+          candidate.id === id ? { ...candidate, isDirty } : candidate,
+        ),
+      }));
+    };
+
+    return {
+      documents: [],
+      activeId: null,
+      untitledCounter: 0,
+
+      createDocument: (options = {}) => {
+        const rawTitle = options.title?.trim();
+        const providedTitle = rawTitle ? sanitizeFileName(rawTitle, "") : "";
+        const language =
+          options.language ??
+          (providedTitle ? detectLanguageFromFilename(providedTitle) : "javascript");
+
+        let title = providedTitle;
+        let untitledCounter = get().untitledCounter;
+        if (!title) {
+          untitledCounter += 1;
+          title = untitledTitle(language, untitledCounter);
+        }
+
+        const manager = deps.createManager();
+        manager.loadContent(options.content ?? "");
+        manager.setLanguage(language);
+        if (options.saved) manager.markSaved();
+
+        const id = createId();
+        const document: EditorDocument = {
+          id,
+          title,
+          uri: options.uri ?? null,
+          language,
+          isDirty: manager.isModified(),
+          stateManager: manager,
+        };
+
+        set((state) => ({
+          documents: [...state.documents, document],
+          activeId: options.activate === false ? state.activeId : id,
+          untitledCounter,
+        }));
+
+        manager.setOnDocumentChange(() => syncDirty(id));
+        return id;
+      },
+
+      openDocument: (input) => {
+        if (input.uri) {
+          const existing = get().documents.find((doc) => doc.uri === input.uri);
+          if (existing) {
+            set({ activeId: existing.id });
+            return existing.id;
+          }
+        }
+        return get().createDocument({
+          title: input.name,
+          content: input.content,
+          uri: input.uri,
+          language: input.language ?? detectLanguageFromFilename(input.name),
+          saved: true,
+        });
+      },
+
+      setActiveDocument: (id) => {
+        if (!get().documents.some((doc) => doc.id === id)) return;
+        if (get().activeId === id) return;
+        set({ activeId: id });
+      },
+
+      closeDocument: (id) => {
+        const state = get();
+        const index = state.documents.findIndex((doc) => doc.id === id);
+        if (index < 0) return false;
+
+        const closing = state.documents[index];
+        closing.stateManager.setOnDocumentChange(null);
+        closing.stateManager.dispose();
+
+        const documents = state.documents.filter((doc) => doc.id !== id);
+        let activeId = state.activeId;
+        if (activeId === id) {
+          const next = documents[Math.min(index, documents.length - 1)];
+          activeId = next?.id ?? null;
+        }
+        set({ documents, activeId });
+
+        if (documents.length === 0) {
+          get().createDocument();
+        }
+        return true;
+      },
+
+      markDocumentSaved: (id, updates = {}) => {
+        const doc = get().documents.find((candidate) => candidate.id === id);
+        if (!doc) return;
+
+        const nextLanguage = updates.language ?? doc.language;
+        if (nextLanguage !== doc.language) {
+          doc.stateManager.setLanguage(nextLanguage);
+        }
+        doc.stateManager.markSaved();
+
+        const hasUriUpdate = Object.prototype.hasOwnProperty.call(updates, "uri");
+        set((state) => ({
+          documents: state.documents.map((candidate) =>
+            candidate.id === id
+              ? {
+                  ...candidate,
+                  title: updates.title ?? candidate.title,
+                  uri: hasUriUpdate ? updates.uri ?? null : candidate.uri,
+                  language: nextLanguage,
+                  isDirty: false,
+                }
+              : candidate,
+          ),
+        }));
+      },
+
+      setDocumentLanguage: (id, language) => {
+        const doc = get().documents.find((candidate) => candidate.id === id);
+        if (!doc || doc.language === language) return;
+        doc.stateManager.setLanguage(language);
+        set((state) => ({
+          documents: state.documents.map((candidate) =>
+            candidate.id === id ? { ...candidate, language } : candidate,
+          ),
+        }));
+      },
+
+      disposeAll: () => {
+        for (const doc of get().documents) {
+          doc.stateManager.setOnDocumentChange(null);
+          doc.stateManager.dispose();
+        }
+        set({ documents: [], activeId: null, untitledCounter: 0 });
+      },
+    };
+  });
+}
+
+export const documentStore = createDocumentStore(defaultDependencies);
+
+export function useDocumentStore<T>(selector: (state: DocumentStoreState) => T): T {
+  return useStore(documentStore, selector);
+}

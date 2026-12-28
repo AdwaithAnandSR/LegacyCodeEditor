@@ -1,0 +1,309 @@
+import type { SyntaxLanguage } from "editor-engine";
+
+import {
+  createDocumentStore,
+  untitledTitle,
+  type DocumentStoreDependencies,
+} from "../documentStore";
+
+jest.mock("../../editor/EditorStateManager", () => ({
+  EditorStateManager: class MockEditorStateManager {},
+}));
+
+class FakeManager {
+  content = "";
+  language: SyntaxLanguage = "javascript";
+  modified = false;
+  disposed = false;
+  onChange: (() => void) | null = null;
+  markSavedCalls = 0;
+
+  loadContent(content: string) {
+    this.content = content;
+    this.modified = false;
+  }
+
+  getContent() {
+    return this.content;
+  }
+
+  setLanguage(language: SyntaxLanguage) {
+    this.language = language;
+  }
+
+  markSaved() {
+    this.markSavedCalls += 1;
+    this.modified = false;
+    this.onChange?.();
+  }
+
+  isModified() {
+    return this.modified;
+  }
+
+  setOnDocumentChange(callback: (() => void) | null) {
+    this.onChange = callback;
+  }
+
+  dispose() {
+    this.disposed = true;
+  }
+
+  edit(text: string) {
+    this.content += text;
+    this.modified = true;
+    this.onChange?.();
+  }
+}
+
+function makeStore() {
+  const managers: FakeManager[] = [];
+  const deps: DocumentStoreDependencies = {
+    createManager: () => {
+      const manager = new FakeManager();
+      managers.push(manager);
+      return manager as never;
+    },
+    createId: (() => {
+      let id = 0;
+      return () => `doc-${++id}`;
+    })(),
+  };
+  return { store: createDocumentStore(deps), managers };
+}
+
+afterEach(() => {
+  jest.restoreAllMocks();
+});
+
+describe("document store creation and opening", () => {
+  test("creates untitled documents with language-appropriate names and activation", () => {
+    const { store, managers } = makeStore();
+
+    const firstId = store.getState().createDocument();
+    const secondId = store.getState().createDocument({ language: "typescript" });
+    const thirdId = store.getState().createDocument({ title: "src/main.ts", saved: true });
+
+    const state = store.getState();
+    expect(state.documents.map((doc) => [doc.id, doc.title, doc.language, doc.isDirty])).toEqual([
+      [firstId, "untitled.js", "javascript", false],
+      [secondId, "untitled-2.ts", "typescript", false],
+      [thirdId, "main.ts", "typescript", false],
+    ]);
+    expect(state.activeId).toBe(thirdId);
+    expect(state.untitledCounter).toBe(2);
+    expect(managers).toHaveLength(3);
+    expect(managers[1].language).toBe("typescript");
+    expect(untitledTitle("json", 1)).toBe("untitled.json");
+    expect(untitledTitle("json", 3)).toBe("untitled-3.json");
+  });
+
+  test("can create a background document without changing the active tab", () => {
+    const { store } = makeStore();
+    const first = store.getState().createDocument({ title: "one.js" });
+    const second = store.getState().createDocument({
+      title: "config.json",
+      content: "{}",
+      saved: true,
+      activate: false,
+    });
+
+    expect(store.getState().activeId).toBe(first);
+    expect(store.getState().documents).toHaveLength(2);
+    expect(store.getState().documents[1]).toMatchObject({
+      id: second,
+      language: "json",
+      isDirty: false,
+      uri: null,
+    });
+  });
+
+  test("openDocument detects language, marks content saved, and focuses duplicate URIs", () => {
+    const { store } = makeStore();
+    const opened = store.getState().openDocument({
+      name: "hello.ts",
+      uri: "content://provider/hello.ts",
+      content: "const x = 1;",
+    });
+    const doc = store.getState().documents.find((candidate) => candidate.id === opened)!;
+
+    expect(doc).toMatchObject({
+      title: "hello.ts",
+      language: "typescript",
+      uri: "content://provider/hello.ts",
+      isDirty: false,
+    });
+    expect(doc.stateManager.getContent()).toBe("const x = 1;");
+
+    // Unsaved edits must be preserved when the same URI is picked again.
+    (doc.stateManager as unknown as FakeManager).edit(" // edited");
+    const activeBefore = store.getState().activeId;
+    const other = store.getState().createDocument({ title: "other.js" });
+    expect(store.getState().activeId).toBe(other);
+
+    const reopened = store.getState().openDocument({
+      name: "hello.ts",
+      uri: "content://provider/hello.ts",
+      content: "different content",
+    });
+    expect(reopened).toBe(opened);
+    expect(store.getState().activeId).toBe(opened);
+    expect(store.getState().documents).toHaveLength(2);
+    expect(store.getState().documents[0].isDirty).toBe(true);
+    expect(store.getState().documents[0].stateManager.getContent()).toBe(
+      "const x = 1; // edited",
+    );
+    expect(activeBefore).toBe(opened);
+  });
+
+  test("openDocument respects an explicit language override", () => {
+    const { store } = makeStore();
+    const id = store.getState().openDocument({
+      name: "notes.txt",
+      uri: "content://provider/notes.txt",
+      content: "{}",
+      language: "json",
+    });
+    expect(store.getState().documents.find((doc) => doc.id === id)?.language).toBe("json");
+  });
+});
+
+describe("document store dirty state, saving and language", () => {
+  test("tracks dirty state from manager edits and clears it on save", () => {
+    const { store, managers } = makeStore();
+    const id = store.getState().createDocument({
+      title: "notes.ts",
+      content: "initial",
+      uri: "file:///notes.ts",
+      saved: true,
+    });
+    const getDoc = () => store.getState().documents.find((doc) => doc.id === id)!;
+
+    expect(getDoc().isDirty).toBe(false);
+    managers[0].edit("!");
+    expect(getDoc().isDirty).toBe(true);
+
+    store.getState().markDocumentSaved(id);
+    expect(getDoc().isDirty).toBe(false);
+    expect(managers[0].markSavedCalls).toBe(2); // initial save + explicit save
+
+    managers[0].edit("?");
+    expect(getDoc().isDirty).toBe(true);
+    store.getState().markDocumentSaved(id, {
+      title: "renamed.json",
+      uri: "file:///renamed.json",
+      language: "json",
+    });
+    expect(getDoc()).toMatchObject({
+      title: "renamed.json",
+      uri: "file:///renamed.json",
+      language: "json",
+      isDirty: false,
+    });
+    expect(managers[0].language).toBe("json");
+    expect(managers[0].markSavedCalls).toBe(3);
+  });
+
+  test("changes language without flagging the document dirty", () => {
+    const { store, managers } = makeStore();
+    const id = store.getState().createDocument({ title: "data.ts", content: "{}" });
+    expect(store.getState().documents[0].isDirty).toBe(false);
+
+    store.getState().setDocumentLanguage(id, "json");
+    expect(managers[0].language).toBe("json");
+    expect(store.getState().documents[0].language).toBe("json");
+    expect(store.getState().documents[0].isDirty).toBe(false);
+
+    managers[0].language = "typescript";
+    store.getState().setDocumentLanguage(id, "json");
+    expect(managers[0].language).toBe("typescript");
+  });
+
+  test("ignores metadata updates for closed or unknown documents", () => {
+    const { store } = makeStore();
+    const id = store.getState().createDocument({ title: "one.js" });
+    expect(store.getState().setActiveDocument("unknown")).toBeUndefined();
+    expect(store.getState().activeId).toBe(id);
+
+    store.getState().closeDocument(id);
+    expect(() => store.getState().markDocumentSaved(id)).not.toThrow();
+    expect(() => store.getState().setDocumentLanguage(id, "json")).not.toThrow();
+  });
+});
+
+describe("document store tab switching and closing", () => {
+  test("keeps separate manager instances per document when switching", () => {
+    const { store, managers } = makeStore();
+    const a = store.getState().createDocument({ title: "a.js", content: "a" });
+    const b = store.getState().createDocument({ title: "b.js", content: "b" });
+    managers[0].edit("1");
+    managers[1].edit("2");
+
+    store.getState().setActiveDocument(a);
+    expect(store.getState().activeId).toBe(a);
+    store.getState().setActiveDocument(b);
+    expect(store.getState().activeId).toBe(b);
+    store.getState().setActiveDocument(b);
+    expect(store.getState().activeId).toBe(b);
+
+    const state = store.getState();
+    expect(state.documents[0].stateManager).toBe(managers[0]);
+    expect(state.documents[1].stateManager).toBe(managers[1]);
+    expect(managers[0].getContent()).toBe("a1");
+    expect(managers[1].getContent()).toBe("b2");
+  });
+
+  test("closing inactive, active, and last documents updates activation and disposes managers", () => {
+    const { store, managers } = makeStore();
+    const a = store.getState().createDocument({ title: "a.js" });
+    const b = store.getState().createDocument({ title: "b.js" });
+    const c = store.getState().createDocument({ title: "c.js" });
+    store.getState().setActiveDocument(b);
+
+    expect(store.getState().closeDocument(a)).toBe(true);
+    expect(store.getState().activeId).toBe(b);
+    expect(managers[0].disposed).toBe(true);
+
+    expect(store.getState().closeDocument(b)).toBe(true);
+    expect(store.getState().activeId).toBe(c);
+    expect(managers[1].disposed).toBe(true);
+
+    expect(store.getState().closeDocument(c)).toBe(true);
+    expect(managers[2].disposed).toBe(true);
+    const remaining = store.getState().documents;
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0].title).toBe("untitled.js");
+    expect(store.getState().activeId).toBe(remaining[0].id);
+
+    expect(store.getState().closeDocument("missing")).toBe(false);
+  });
+
+  test("closing an active last document creates a clean blank replacement", () => {
+    const { store, managers } = makeStore();
+    const id = store.getState().createDocument({
+      title: "dirty.ts",
+      content: "draft",
+      saved: true,
+    });
+    managers[0].edit(" changed");
+
+    store.getState().closeDocument(id);
+    const docs = store.getState().documents;
+    expect(docs).toHaveLength(1);
+    expect(docs[0]).toMatchObject({ title: "untitled.js", language: "javascript", isDirty: false });
+    expect(docs[0].id).not.toBe(id);
+    expect(store.getState().activeId).toBe(docs[0].id);
+  });
+
+  test("disposeAll cleans up every manager and resets store state", () => {
+    const { store, managers } = makeStore();
+    store.getState().createDocument({ title: "a.js" });
+    store.getState().createDocument({ title: "b.js" });
+
+    store.getState().disposeAll();
+    expect(managers.every((manager) => manager.disposed)).toBe(true);
+    expect(store.getState().documents).toEqual([]);
+    expect(store.getState().activeId).toBeNull();
+    expect(store.getState().untitledCounter).toBe(0);
+  });
+});

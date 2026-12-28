@@ -12,9 +12,15 @@ import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { StatusBar } from "expo-status-bar";
 import type { SyntaxLanguage } from "editor-engine";
 
-import { EditorCanvas, EditorStateManager } from "@/editor";
-import { ActionSheetModal } from "@/workspace/ActionSheetModal";
+import { EditorCanvas } from "@/editor";
+import { ActionSheetModal, type ActionSheetItem } from "@/workspace/ActionSheetModal";
+import { DocumentTabs } from "@/workspace/DocumentTabs";
 import { SaveNameModal } from "@/workspace/SaveNameModal";
+import {
+  documentStore,
+  useDocumentStore,
+  type EditorDocument,
+} from "@/workspace/documentStore";
 import {
   exportTextDocument,
   formatFileSize,
@@ -27,54 +33,48 @@ import {
 import { detectLanguageFromFilename, languageDisplayName } from "@/workspace/languages";
 import { SAMPLE_CODE, SAMPLE_DOCUMENT_NAME } from "@/workspace/sampleDocument";
 
-interface DocumentMetadata {
-  title: string;
-  uri: string | null;
-  language: SyntaxLanguage;
-}
-
 interface StatusMessage {
   kind: "info" | "error";
   message: string;
 }
 
 interface SaveModalState {
+  documentId: string;
   mode: "save" | "saveAs";
   initialName: string;
 }
 
-const INITIAL_DOCUMENT: DocumentMetadata = {
-  title: SAMPLE_DOCUMENT_NAME,
-  uri: null,
-  language: "typescript",
-};
+const LANGUAGES: SyntaxLanguage[] = ["javascript", "typescript", "json"];
 
 export default function EditorScreen() {
-  const [stateManager, setStateManager] = useState<EditorStateManager | null>(null);
-  const [document, setDocument] = useState<DocumentMetadata>(INITIAL_DOCUMENT);
-  const [dirty, setDirty] = useState(false);
+  const documents = useDocumentStore((state) => state.documents);
+  const activeId = useDocumentStore((state) => state.activeId);
+  const createDocument = useDocumentStore((state) => state.createDocument);
+  const setActiveDocument = useDocumentStore((state) => state.setActiveDocument);
+  const closeDocument = useDocumentStore((state) => state.closeDocument);
+  const markDocumentSaved = useDocumentStore((state) => state.markDocumentSaved);
+  const setDocumentLanguage = useDocumentStore((state) => state.setDocumentLanguage);
+
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<StatusMessage | null>(null);
   const [actionsVisible, setActionsVisible] = useState(false);
+  const [languagePickerVisible, setLanguagePickerVisible] = useState(false);
   const [saveModal, setSaveModal] = useState<SaveModalState | null>(null);
 
+  const activeDoc = documents.find((doc) => doc.id === activeId) ?? null;
+  const saveModalDoc = saveModal
+    ? documents.find((doc) => doc.id === saveModal.documentId) ?? null
+    : null;
+
   useEffect(() => {
-    let sm: EditorStateManager | null = null;
-    const timer = setTimeout(() => {
-      sm = new EditorStateManager();
-      sm.setLanguage(INITIAL_DOCUMENT.language);
-      sm.loadContent(SAMPLE_CODE);
-      sm.markSaved();
-      sm.setOnDocumentChange(() => {
-        if (sm) setDirty(sm.isModified());
+    const { documents: existing, createDocument: create } = documentStore.getState();
+    if (existing.length === 0) {
+      create({
+        title: SAMPLE_DOCUMENT_NAME,
+        content: SAMPLE_CODE,
+        language: "typescript",
       });
-      setStateManager(sm);
-    }, 0);
-    return () => {
-      clearTimeout(timer);
-      sm?.setOnDocumentChange(null);
-      sm?.dispose();
-    };
+    }
   }, []);
 
   useEffect(() => {
@@ -83,18 +83,32 @@ export default function EditorScreen() {
     return () => clearTimeout(timer);
   }, [status]);
 
-  const performOpen = useCallback(async () => {
-    if (!stateManager) return;
+  const handleNewDocument = useCallback(() => {
+    if (busy) return;
+    setStatus(null);
+    createDocument();
+  }, [busy, createDocument]);
+
+  const handleSelectDocument = useCallback(
+    (id: string) => {
+      if (busy || id === activeId) return;
+      setStatus(null);
+      setActiveDocument(id);
+    },
+    [busy, activeId, setActiveDocument],
+  );
+
+  const handleOpen = useCallback(async () => {
+    if (busy) return;
     setBusy(true);
     try {
       const picked = await pickTextDocument();
       if (!picked) return;
-      const language = detectLanguageFromFilename(picked.name);
-      stateManager.loadContent(picked.content);
-      stateManager.setLanguage(language);
-      stateManager.markSaved();
-      setDocument({ title: picked.name, uri: picked.uri, language });
-      setDirty(false);
+      documentStore.getState().openDocument({
+        name: picked.name,
+        uri: picked.uri,
+        content: picked.content,
+      });
       setStatus({
         kind: "info",
         message: `Opened ${picked.name} (${formatFileSize(picked.size)})`,
@@ -107,41 +121,26 @@ export default function EditorScreen() {
     } finally {
       setBusy(false);
     }
-  }, [stateManager]);
-
-  const handleOpen = useCallback(() => {
-    if (!stateManager || busy) return;
-    if (dirty) {
-      Alert.alert("Unsaved changes", "Discard changes and open another file?", [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Discard",
-          style: "destructive",
-          onPress: () => {
-            void performOpen();
-          },
-        },
-      ]);
-      return;
-    }
-    void performOpen();
-  }, [stateManager, busy, dirty, performOpen]);
+  }, [busy]);
 
   const handleSave = useCallback(() => {
-    if (!stateManager || busy) return;
-    if (!document.uri) {
-      setSaveModal({ mode: "save", initialName: document.title });
+    if (busy || !activeDoc) return;
+    if (!activeDoc.uri) {
+      setSaveModal({
+        documentId: activeDoc.id,
+        mode: "save",
+        initialName: activeDoc.title,
+      });
       return;
     }
     setBusy(true);
     try {
-      const content = stateManager.getContent();
-      writeTextToUri(document.uri, content);
-      stateManager.markSaved();
-      setDirty(false);
+      const content = activeDoc.stateManager.getContent();
+      writeTextToUri(activeDoc.uri, content);
+      markDocumentSaved(activeDoc.id);
       setStatus({
         kind: "info",
-        message: `Saved ${document.title} (${formatFileSize(utf8ByteLength(content))})`,
+        message: `Saved ${activeDoc.title} (${formatFileSize(utf8ByteLength(content))})`,
       });
     } catch (error) {
       setStatus({
@@ -151,22 +150,21 @@ export default function EditorScreen() {
     } finally {
       setBusy(false);
     }
-  }, [stateManager, busy, document.uri, document.title]);
+  }, [busy, activeDoc, markDocumentSaved]);
 
   const handleSaveName = useCallback(
     (name: string) => {
-      if (!stateManager || busy || !saveModal) return;
+      if (busy || !saveModal || !saveModalDoc) return;
       setBusy(true);
       try {
-        const content = stateManager.getContent();
-        const saved = saveTextDocumentAs(name, content, document.language);
+        const content = saveModalDoc.stateManager.getContent();
+        const saved = saveTextDocumentAs(name, content, saveModalDoc.language);
         const language = detectLanguageFromFilename(saved.name);
-        if (language !== document.language) {
-          stateManager.setLanguage(language);
-        }
-        stateManager.markSaved();
-        setDocument({ title: saved.name, uri: saved.uri, language });
-        setDirty(false);
+        markDocumentSaved(saveModalDoc.id, {
+          title: saved.name,
+          uri: saved.uri,
+          language,
+        });
         setSaveModal(null);
         setStatus({
           kind: "info",
@@ -181,16 +179,16 @@ export default function EditorScreen() {
         setBusy(false);
       }
     },
-    [stateManager, busy, saveModal, document.language],
+    [busy, saveModal, saveModalDoc, markDocumentSaved],
   );
 
   const handleExport = useCallback(async () => {
-    if (!stateManager || busy) return;
+    if (busy || !activeDoc) return;
     setBusy(true);
     try {
-      const content = stateManager.getContent();
-      await exportTextDocument(document.title, content, document.language);
-      setStatus({ kind: "info", message: `Exported ${document.title}` });
+      const content = activeDoc.stateManager.getContent();
+      await exportTextDocument(activeDoc.title, content, activeDoc.language);
+      setStatus({ kind: "info", message: `Exported ${activeDoc.title}` });
     } catch (error) {
       setStatus({
         kind: "error",
@@ -199,14 +197,65 @@ export default function EditorScreen() {
     } finally {
       setBusy(false);
     }
-  }, [stateManager, busy, document.title, document.language]);
+  }, [busy, activeDoc]);
 
-  const actions = [
+  const handleCloseDocument = useCallback(
+    (id: string) => {
+      const doc = documentStore.getState().documents.find((candidate) => candidate.id === id);
+      if (!doc) return;
+      const performClose = () => {
+        if (documentStore.getState().activeId === id) setStatus(null);
+        closeDocument(id);
+      };
+      if (doc.isDirty) {
+        Alert.alert(
+          "Unsaved changes",
+          `Discard changes to "${doc.title}"?`,
+          [
+            { text: "Cancel", style: "cancel" },
+            { text: "Discard", style: "destructive", onPress: performClose },
+          ],
+        );
+        return;
+      }
+      performClose();
+    },
+    [closeDocument],
+  );
+
+  const handleSetLanguage = useCallback(
+    (language: SyntaxLanguage) => {
+      if (!activeDoc) return;
+      setDocumentLanguage(activeDoc.id, language);
+      setStatus({
+        kind: "info",
+        message: `Language set to ${languageDisplayName(language)}`,
+      });
+    },
+    [activeDoc, setDocumentLanguage],
+  );
+
+  const openSaveAsModal = useCallback((doc: EditorDocument) => {
+    setSaveModal({
+      documentId: doc.id,
+      mode: "saveAs",
+      initialName: doc.title,
+    });
+  }, []);
+
+  const actions: ActionSheetItem[] = [
+    {
+      label: "New File",
+      onPress: () => {
+        setActionsVisible(false);
+        handleNewDocument();
+      },
+    },
     {
       label: "Save As…",
       onPress: () => {
         setActionsVisible(false);
-        setSaveModal({ mode: "saveAs", initialName: document.title });
+        if (activeDoc) openSaveAsModal(activeDoc);
       },
     },
     {
@@ -216,13 +265,32 @@ export default function EditorScreen() {
         void handleExport();
       },
     },
+    {
+      label: `Language: ${activeDoc ? languageDisplayName(activeDoc.language) : "—"}`,
+      onPress: () => {
+        setActionsVisible(false);
+        setLanguagePickerVisible(true);
+      },
+    },
   ];
 
-  const subtitle = dirty
-    ? "Unsaved changes"
-    : document.uri
-      ? `${languageDisplayName(document.language)} · saved`
-      : `${languageDisplayName(document.language)} · not saved yet`;
+  const languageActions: ActionSheetItem[] = LANGUAGES.map((language) => ({
+    label: `${languageDisplayName(language)}${activeDoc?.language === language ? "  ✓" : ""}`,
+    onPress: () => {
+      setLanguagePickerVisible(false);
+      handleSetLanguage(language);
+    },
+  }));
+
+  const subtitle = activeDoc
+    ? `${languageDisplayName(activeDoc.language)} · ${
+        activeDoc.isDirty
+          ? "Unsaved changes"
+          : activeDoc.uri
+            ? "Saved"
+            : "Not saved yet"
+      }`
+    : "";
 
   return (
     <GestureHandlerRootView style={styles.root}>
@@ -233,9 +301,9 @@ export default function EditorScreen() {
           <View style={styles.titleWrap}>
             <View style={styles.titleRow}>
               <Text style={styles.headerTitle} numberOfLines={1}>
-                {document.title}
+                {activeDoc ? activeDoc.title : "LegacyCodeEditor"}
               </Text>
-              {dirty ? <View style={styles.dirtyDot} /> : null}
+              {activeDoc?.isDirty ? <View style={styles.dirtyDot} /> : null}
             </View>
             <Text style={styles.headerSubtitle} numberOfLines={1}>
               {subtitle}
@@ -243,16 +311,28 @@ export default function EditorScreen() {
           </View>
           <View style={styles.headerActions}>
             {busy ? <ActivityIndicator size="small" color="#CCCCCC" /> : null}
-            <HeaderButton label="Open" onPress={handleOpen} disabled={busy} />
-            <HeaderButton label="Save" onPress={handleSave} disabled={busy} />
+            <HeaderButton label="Open" onPress={() => void handleOpen()} disabled={busy} />
+            <HeaderButton
+              label="Save"
+              onPress={handleSave}
+              disabled={busy || !activeDoc}
+            />
             <HeaderButton
               label="⋯"
               accessibilityLabel="More file actions"
               onPress={() => setActionsVisible(true)}
-              disabled={busy}
+              disabled={busy || !activeDoc}
             />
           </View>
         </View>
+
+        <DocumentTabs
+          documents={documents}
+          activeId={activeId}
+          onSelect={handleSelectDocument}
+          onClose={handleCloseDocument}
+          onNew={handleNewDocument}
+        />
 
         {status ? (
           <View
@@ -280,9 +360,9 @@ export default function EditorScreen() {
           </View>
         ) : null}
 
-        {stateManager ? (
+        {activeDoc ? (
           <View style={styles.editorContainer}>
-            <EditorCanvas stateManager={stateManager} />
+            <EditorCanvas key={activeDoc.id} stateManager={activeDoc.stateManager} />
           </View>
         ) : (
           <View style={styles.loading}>
@@ -290,9 +370,9 @@ export default function EditorScreen() {
           </View>
         )}
 
-        {saveModal ? (
+        {saveModal && saveModalDoc ? (
           <SaveNameModal
-            key={`${saveModal.mode}:${saveModal.initialName}`}
+            key={`${saveModal.documentId}:${saveModal.mode}:${saveModal.initialName}`}
             visible
             title={saveModal.mode === "saveAs" ? "Save As" : "Save File"}
             initialName={saveModal.initialName}
@@ -307,9 +387,16 @@ export default function EditorScreen() {
 
         <ActionSheetModal
           visible={actionsVisible}
-          title={document.title}
+          title={activeDoc?.title}
           actions={actions}
           onClose={() => setActionsVisible(false)}
+        />
+
+        <ActionSheetModal
+          visible={languagePickerVisible}
+          title="Syntax Language"
+          actions={languageActions}
+          onClose={() => setLanguagePickerVisible(false)}
         />
       </SafeAreaView>
     </GestureHandlerRootView>
