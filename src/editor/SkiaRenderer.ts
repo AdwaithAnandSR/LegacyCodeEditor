@@ -176,6 +176,10 @@ export interface SkiaRendererResources {
   lineNumberCache: Map<string, SkParagraph>;
   cachedGutterPicture: SkPicture | null;
   cachedGutterKey: string;
+  cachedTokensSource: SyntaxToken[] | null;
+  cachedTokensFirstLine: number;
+  cachedTokensLastLine: number;
+  cachedTokensByRow: (SyntaxToken[] | undefined)[];
 }
 
 function createGutterFont(fontProvider: SkTypefaceFontProvider): SkFont | null {
@@ -249,6 +253,10 @@ export function createRendererResources(
     lineNumberCache: new Map(),
     cachedGutterPicture: null,
     cachedGutterKey: "",
+    cachedTokensSource: null,
+    cachedTokensFirstLine: 0,
+    cachedTokensLastLine: 0,
+    cachedTokensByRow: [],
   };
 }
 
@@ -268,6 +276,8 @@ export function disposeRendererResources(resources: SkiaRendererResources | null
   // reference to it on the Reanimated UI thread; dropping JS refs lets JSI GC release it safely.
   resources.cachedGutterPicture = null;
   resources.cachedGutterKey = "";
+  resources.cachedTokensSource = null;
+  resources.cachedTokensByRow = [];
 
   if (resources.gutterFont) {
     (resources.gutterFont as { dispose?: () => void }).dispose?.();
@@ -475,21 +485,34 @@ function drawEditorContentToCanvas(
     PAINTS.background,
   );
 
-  // 2. Query syntax tokens into a flat array indexed by (lineNum - firstLine)
+  // 2. Query syntax tokens into a flat array indexed by (lineNum - firstLine).
+  // Reuse the bucketed view while both the token array and line range are unchanged.
   const lineCountInWin = Math.max(0, lastLine - firstLine + 1);
-  const syntaxTokens = state.engine.getSyntaxTokens(firstLine, lastLine);
-  const tokensByRow: (SyntaxToken[] | undefined)[] = new Array(lineCountInWin);
-  for (let i = 0; i < syntaxTokens.length; i++) {
-    const token = syntaxTokens[i];
-    const rowIdx = token.line - firstLine;
-    if (rowIdx >= 0 && rowIdx < lineCountInWin) {
-      let bucket = tokensByRow[rowIdx];
-      if (!bucket) {
-        bucket = [];
-        tokensByRow[rowIdx] = bucket;
+  const syntaxTokens = state.getSyntaxTokens(firstLine, lastLine);
+  let tokensByRow = resources.cachedTokensByRow;
+  if (
+    resources.cachedTokensSource !== syntaxTokens ||
+    resources.cachedTokensFirstLine !== firstLine ||
+    resources.cachedTokensLastLine !== lastLine ||
+    tokensByRow.length !== lineCountInWin
+  ) {
+    tokensByRow = new Array(lineCountInWin);
+    for (let i = 0; i < syntaxTokens.length; i++) {
+      const token = syntaxTokens[i];
+      const rowIdx = token.line - firstLine;
+      if (rowIdx >= 0 && rowIdx < lineCountInWin) {
+        let bucket = tokensByRow[rowIdx];
+        if (!bucket) {
+          bucket = [];
+          tokensByRow[rowIdx] = bucket;
+        }
+        bucket.push(token);
       }
-      bucket.push(token);
     }
+    resources.cachedTokensSource = syntaxTokens;
+    resources.cachedTokensFirstLine = firstLine;
+    resources.cachedTokensLastLine = lastLine;
+    resources.cachedTokensByRow = tokensByRow;
   }
 
   // 3. Fetch visible lines (batched length probe + sequential lines; >4096-char lines sliced in C++)
@@ -829,14 +852,4 @@ export function createEditorPictures(
     windowLeftX,
     gutterWidth,
   };
-}
-
-export function createEditorPicture(
-  state: EditorStateManager,
-  resources: SkiaRendererResources,
-  canvasWidth: number,
-  canvasHeight: number,
-): SkPicture {
-  const { firstLine, lastLine } = state.getVisibleRange();
-  return createEditorPictures(state, resources, canvasWidth, canvasHeight, firstLine, lastLine).contentPicture;
 }

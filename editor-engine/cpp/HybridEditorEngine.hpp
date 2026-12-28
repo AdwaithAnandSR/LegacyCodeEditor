@@ -213,10 +213,6 @@ private:
     mutable uint32_t cachedNode_ = 0;
     mutable size_t cachedNodeStart_ = 0;
 
-    // Lazy lineStarts mirror only populated if getLineStartOffsets() is called directly
-    mutable bool lineOffsetsMirrorDirty_ = true;
-    mutable std::vector<size_t> lineStartOffsetsMirror_;
-
     const TextBuffer& getBuf(BufferType type) const {
         return (type == BufferType::ORIGINAL) ? original_ : add_;
     }
@@ -243,7 +239,6 @@ private:
     void invalidateCachedNode() const {
         cachedNode_ = 0;
         cachedNodeStart_ = 0;
-        lineOffsetsMirrorDirty_ = true;
     }
 
     Piece makePieceFromBytes(BufferType bufType, uint32_t startByte, uint32_t endByte) const {
@@ -831,19 +826,6 @@ public:
         return totalLfCount_ + 1;
     }
 
-    const std::vector<size_t>& getLineStartOffsets() const {
-        if (lineOffsetsMirrorDirty_) {
-            lineStartOffsetsMirror_.clear();
-            size_t lc = lineCount();
-            lineStartOffsetsMirror_.reserve(lc);
-            for (size_t i = 0; i < lc; ++i) {
-                lineStartOffsetsMirror_.push_back(computeLineStartByteOffset(i));
-            }
-            lineOffsetsMirrorDirty_ = false;
-        }
-        return lineStartOffsetsMirror_;
-    }
-
     /**
      * Append text to addBuffer_ and incrementally record only its new line starts.
      */
@@ -1262,8 +1244,15 @@ public:
         return lengths;
     }
 
-    std::vector<std::string> getLinesRange(size_t startLineIdx, size_t endLineIdx) const {
-        auto bounds = getLineByteBoundsRange(startLineIdx, endLineIdx);
+    /**
+     * Fetch line texts for already-computed bounds in one sequential traversal.
+     * Lines longer than maxLineBytes are returned empty so callers can skip them
+     * without copying multi-megabyte strings.
+     */
+    std::vector<std::string> getLinesFromBounds(
+        const std::vector<std::pair<size_t, size_t>>& bounds,
+        size_t maxLineBytes = std::numeric_limits<size_t>::max()
+    ) const {
         std::vector<std::string> lines;
         lines.reserve(bounds.size());
         if (bounds.empty()) return lines;
@@ -1275,7 +1264,7 @@ public:
         size_t nodeDocStart = hit.nodeStartOffset;
 
         for (const auto& [bStart, bEnd] : bounds) {
-            if (bStart >= bEnd) {
+            if (bStart >= bEnd || (bEnd - bStart) > maxLineBytes) {
                 lines.emplace_back();
                 continue;
             }
@@ -1306,6 +1295,11 @@ public:
         return lines;
     }
 
+    std::vector<std::string> getLinesRange(size_t startLineIdx, size_t endLineIdx) const {
+        auto bounds = getLineByteBoundsRange(startLineIdx, endLineIdx);
+        return getLinesFromBounds(bounds);
+    }
+
     size_t activeNodeCount() const {
         size_t used = nodes_.size() > 1 ? (nodes_.size() - 1) : 0;
         return used > freeList_.size() ? (used - freeList_.size()) : 0;
@@ -1324,7 +1318,6 @@ public:
         return original_.buffer.capacity() +
                add_.buffer.capacity() +
                (original_.lineStarts.capacity() + add_.lineStarts.capacity()) * sizeof(uint32_t) +
-               lineStartOffsetsMirror_.capacity() * sizeof(size_t) +
                nodes_.capacity() * sizeof(Node);
     }
 };

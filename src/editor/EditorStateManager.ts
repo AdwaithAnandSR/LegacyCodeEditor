@@ -15,7 +15,12 @@
  * here and only expose that window.
  */
 
-import { createEditorEngine, type EditorEngine, type TextRange } from "editor-engine";
+import {
+  createEditorEngine,
+  type EditorEngine,
+  type SyntaxToken,
+  type TextRange,
+} from "editor-engine";
 import type { SharedValue } from "react-native-reanimated";
 import { withTiming, cancelAnimation, runOnJS } from "react-native-reanimated";
 import { EDITOR_THEME } from "./theme";
@@ -215,7 +220,9 @@ export function cellsToColumn(lineText: string, cells: number, tabSize: number =
 
 /** Pixel width, in cells, of an already tab-expanded line. Used for the horizontal scroll range. */
 export function lineWidthCells(expandedLine: string): number {
-  if (!MAY_HAVE_EMOJI.test(expandedLine)) return expandedLine.length;
+  if (!MAY_HAVE_EMOJI.test(expandedLine) && !expandedLine.includes("\t")) {
+    return expandedLine.length;
+  }
   return columnToCells(expandedLine, expandedLine.length);
 }
 
@@ -400,9 +407,6 @@ export class EditorStateManager {
   /** 1-based line, 0-based column. */
   cursorLine = 1;
   cursorColumn = 0;
-
-  /** Whether the cursor blink is currently in "visible" phase. */
-  cursorVisible = true;
 
   // ── JSI Cache (eliminates redundant getLine / lineCount crossings per keystroke) ──
   private _cachedLineCount = 1;
@@ -728,14 +732,43 @@ export class EditorStateManager {
 
   private _syntaxRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private _syntaxRefreshAttempts = 0;
+  private _syntaxTokenCacheKey = "";
+  private _syntaxTokenCache: SyntaxToken[] = [];
 
-  /** Cancel pending syntax polling and restart the backoff on the next document change. */
-  private resetSyntaxRefreshPolling() {
+  private invalidateSyntaxTokens() {
+    this._syntaxTokenCacheKey = "";
+    this._syntaxTokenCache = [];
+  }
+
+  /** Cancel pending syntax polling without discarding already-fetched tokens. */
+  private clearSyntaxRefreshTimer() {
     if (this._syntaxRefreshTimer) {
       clearTimeout(this._syntaxRefreshTimer);
       this._syntaxRefreshTimer = null;
     }
     this._syntaxRefreshAttempts = 0;
+  }
+
+  /** Cancel pending syntax polling and restart backoff after a document change. */
+  private resetSyntaxRefreshPolling() {
+    this.clearSyntaxRefreshTimer();
+    this.invalidateSyntaxTokens();
+  }
+
+  /**
+   * Get syntax tokens for a viewport range, reusing the last result while the
+   * document and range are unchanged (selection drags, repeated invalidations).
+   */
+  getSyntaxTokens(startLine: number, endLine: number): SyntaxToken[] {
+    if (this._disposed) return [];
+    const cacheKey = `${startLine}:${endLine}`;
+    if (this._syntaxTokenCacheKey === cacheKey) {
+      return this._syntaxTokenCache;
+    }
+    const tokens = this.engine.getSyntaxTokens(startLine, endLine);
+    this._syntaxTokenCacheKey = cacheKey;
+    this._syntaxTokenCache = tokens;
+    return tokens;
   }
 
   /**
@@ -762,7 +795,7 @@ export class EditorStateManager {
       }, delay);
       return;
     }
-    this.resetSyntaxRefreshPolling();
+    this.clearSyntaxRefreshTimer();
   }
 
   private maybeResetMaxLineWidth(multiLine = false) {
@@ -1476,25 +1509,6 @@ export class EditorStateManager {
     );
   }
 
-  /**
-   * Compute which lines are visible in the current viewport.
-   * This is the hook point for future virtualisation: the renderer
-   * will only iterate lines in this range.
-   */
-  getVisibleRange(): VisibleRange {
-    const { lineHeight, contentPaddingTop } = EDITOR_THEME;
-    const lineCount = this.lineCount;
-
-    const firstLine = Math.max(
-      1,
-      Math.floor((this.scrollOffset.y - contentPaddingTop) / lineHeight) + 1,
-    );
-    const visibleLines = Math.ceil(this.viewport.height / lineHeight) + 1; // +1 for partial lines
-    const lastLine = Math.min(lineCount, firstLine + visibleLines);
-
-    return { firstLine, lastLine };
-  }
-
   getWindowedRange(overscanLines: number = 15, overrideScrollY?: number): VisibleRange {
     const { lineHeight, contentPaddingTop } = EDITOR_THEME;
     const lineCount = this.lineCount;
@@ -1960,18 +1974,8 @@ export class EditorStateManager {
     return { x: cx, y: cy, visible };
   }
 
-  startBlink() {
-    this.cursorVisible = true;
-    this._onCursorActivity?.();
-  }
-
-  stopBlink() {
-    // JS blink timer is eliminated. Opacity is driven by Reanimated UI thread.
-  }
-
   /** Reset blink to visible (called on every keystroke/movement). */
   private resetBlink() {
-    this.cursorVisible = true;
     this._onCursorActivity?.();
   }
 
@@ -2042,7 +2046,6 @@ export class EditorStateManager {
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
-    this.stopBlink();
     this.stopMomentumScroll();
     this.resetSyntaxRefreshPolling();
     this._invalidate = null;

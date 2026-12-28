@@ -503,13 +503,20 @@ std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLin
         return cachedTokens_;
     }
 
+    // Batch-fetch all highlightable line texts in one piece-table traversal instead
+    // of an O(log P) random lookup per row.
+    auto lineTexts = pieceTable_->getLinesFromBounds(lineBounds, MAX_TOKENIZE_LINE_BYTES);
+    for (uint32_t i = 0; i < rowSpan; ++i) {
+        if (!rows[i].oversized) {
+            rows[i].text = std::move(lineTexts[i]);
+        }
+    }
+
     auto rowInfo = [&](uint32_t r) -> RowInfo& {
         uint32_t idx = r - minRow;
         RowInfo& ri = rows[idx];
         if (ri.initialized) return ri;
         ri.initialized = true;
-        auto [bStart, bEnd] = lineBounds[idx];
-        ri.text = (bEnd > bStart) ? pieceTable_->getRange(bStart, bEnd) : std::string();
         for (unsigned char c : ri.text) {
             if (c >= 0x80) {
                 ri.ascii = false;
@@ -644,12 +651,13 @@ std::vector<SyntaxToken> SyntaxEngine::tokenizeViewportFallback(int startLine, i
     maxRow = std::min<uint32_t>(maxRow, static_cast<uint32_t>(lc - 1));
 
     auto lineBounds = pieceTable_->getLineByteBoundsRange(minRow, maxRow);
+    auto lineTexts = pieceTable_->getLinesFromBounds(lineBounds, MAX_TOKENIZE_LINE_BYTES);
     for (uint32_t idxRow = 0; idxRow < lineBounds.size(); ++idxRow) {
         auto [bStart, bEnd] = lineBounds[idxRow];
         if (bEnd <= bStart || (bEnd - bStart) > MAX_TOKENIZE_LINE_BYTES) continue;
 
         uint32_t r = minRow + idxRow;
-        std::string line = pieceTable_->getRange(bStart, bEnd);
+        const std::string& line = lineTexts[idxRow];
         const size_t n = line.size();
         const double lineNum = static_cast<double>(r + 1);
 
