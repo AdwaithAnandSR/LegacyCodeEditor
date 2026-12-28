@@ -8,9 +8,9 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { StatusBar } from "expo-status-bar";
-import { router } from "expo-router";
+import { router, useNavigation } from "expo-router";
+import type { DrawerNavigationProp } from "expo-router/drawer";
 import type { SyntaxLanguage } from "editor-engine";
 
 import { EditorCanvas } from "@/editor";
@@ -33,6 +33,7 @@ import {
 } from "@/workspace/fileService";
 import { detectLanguageFromFilename, languageDisplayName } from "@/workspace/languages";
 import { SAMPLE_CODE, SAMPLE_DOCUMENT_NAME } from "@/workspace/sampleDocument";
+import { workspaceExplorerStore } from "@/workspace/workspaceExplorerStore";
 import { workspaceSession } from "@/workspace/workspaceSession";
 
 interface StatusMessage {
@@ -54,6 +55,7 @@ interface SaveModalState {
 const LANGUAGES: SyntaxLanguage[] = ["javascript", "typescript", "json"];
 
 export default function EditorScreen() {
+  const navigation = useNavigation<DrawerNavigationProp<Record<string, object | undefined>>>();
   const documents = useDocumentStore((state) => state.documents);
   const activeId = useDocumentStore((state) => state.activeId);
   const createDocument = useDocumentStore((state) => state.createDocument);
@@ -145,6 +147,23 @@ export default function EditorScreen() {
     },
     [busy, activeId, setActiveDocument],
   );
+
+  const handleOpenFolder = useCallback(async () => {
+    if (busy) return;
+    setStatus(null);
+    setBusy(true);
+    try {
+      await workspaceExplorerStore.getState().chooseFolder();
+      const explorer = workspaceExplorerStore.getState();
+      if (explorer.folder) {
+        navigation.openDrawer();
+      } else if (explorer.error) {
+        setStatus({ kind: "error", message: explorer.error });
+      }
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, navigation]);
 
   const handleOpen = useCallback(async () => {
     if (busy) return;
@@ -343,6 +362,13 @@ export default function EditorScreen() {
       },
     },
     {
+      label: "Open Folder…",
+      onPress: () => {
+        setActionsVisible(false);
+        void handleOpenFolder();
+      },
+    },
+    {
       label: "Save As…",
       onPress: () => {
         setActionsVisible(false);
@@ -394,38 +420,40 @@ export default function EditorScreen() {
     : "";
 
   return (
-    <GestureHandlerRootView style={styles.root}>
-      <SafeAreaView style={styles.safe} edges={["top"]}>
-        <StatusBar style="light" />
+    <SafeAreaView style={styles.safe} edges={["top"]}>
+      <StatusBar style="light" />
 
-        <View style={styles.header}>
-          <View style={styles.titleWrap}>
-            <View style={styles.titleRow}>
-              <Text style={styles.headerTitle} numberOfLines={1}>
-                {activeDoc ? activeDoc.title : "LegacyCodeEditor"}
-              </Text>
-              {activeDoc?.isDirty ? <View style={styles.dirtyDot} /> : null}
-            </View>
-            <Text style={styles.headerSubtitle} numberOfLines={1}>
-              {subtitle}
-            </Text>
-          </View>
-          <View style={styles.headerActions}>
-            {busy ? <ActivityIndicator size="small" color="#CCCCCC" /> : null}
-            <HeaderButton label="Open" onPress={() => void handleOpen()} disabled={busy} />
-            <HeaderButton
-              label="Save"
-              onPress={handleSave}
-              disabled={busy || !activeDoc}
-            />
-            <HeaderButton
-              label="⋯"
-              accessibilityLabel="More file actions"
-              onPress={() => setActionsVisible(true)}
-              disabled={busy || !activeDoc}
-            />
-          </View>
+      <View style={styles.header}>
+        <View style={styles.menuButton}>
+          <HeaderButton
+            label="☰"
+            accessibilityLabel="Open file explorer"
+            onPress={() => navigation.openDrawer()}
+          />
         </View>
+        <View style={styles.titleWrap}>
+          <View style={styles.titleRow}>
+            <Text style={styles.headerTitle} numberOfLines={1}>
+              {activeDoc ? activeDoc.title : "LegacyCodeEditor"}
+            </Text>
+            {activeDoc?.isDirty ? <View style={styles.dirtyDot} /> : null}
+          </View>
+          <Text style={styles.headerSubtitle} numberOfLines={1}>
+            {subtitle}
+          </Text>
+        </View>
+        <View style={styles.headerActions}>
+          {busy ? <ActivityIndicator size="small" color="#CCCCCC" /> : null}
+          <HeaderButton label="Open" onPress={() => void handleOpen()} disabled={busy} />
+          <HeaderButton label="Save" onPress={handleSave} disabled={busy || !activeDoc} />
+          <HeaderButton
+            label="⋯"
+            accessibilityLabel="More file actions"
+            onPress={() => setActionsVisible(true)}
+            disabled={busy || !activeDoc}
+          />
+        </View>
+      </View>
 
         <DocumentTabs
           documents={documents}
@@ -499,8 +527,7 @@ export default function EditorScreen() {
           actions={languageActions}
           onClose={() => setLanguagePickerVisible(false)}
         />
-      </SafeAreaView>
-    </GestureHandlerRootView>
+    </SafeAreaView>
   );
 }
 
@@ -529,10 +556,6 @@ function HeaderButton({
 }
 
 const styles = StyleSheet.create({
-  root: {
-    flex: 1,
-    backgroundColor: "#1E1E1E",
-  },
   safe: {
     flex: 1,
     backgroundColor: "#1E1E1E",
@@ -545,6 +568,9 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: "#333",
+  },
+  menuButton: {
+    marginRight: 10,
   },
   titleWrap: {
     flex: 1,
