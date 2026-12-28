@@ -121,6 +121,52 @@ static void runCoreTests() {
   CHECK(r.has_value() && r->column == 6);
   CHECK(e.getContent() == "abcdef");
 
+  // Modified status tracks content equality with the saved baseline, not edit count.
+  e.loadContent("alpha");
+  CHECK(!e.getModified());
+  e.insertText(1, 5, "\n");
+  CHECK(e.getModified());
+  e.deleteText(TextRange{1, 5, 2, 0});
+  CHECK(e.getContent() == "alpha");
+  CHECK(!e.getModified());
+  CHECK(!e.getDocumentInfo().modified);
+  CHECK(e.undo().has_value()); // undo delete -> alpha\n
+  CHECK(e.getContent() == "alpha\n");
+  CHECK(e.getModified());
+  CHECK(e.redo().has_value()); // redo delete -> alpha (saved baseline)
+  CHECK(e.getContent() == "alpha");
+  CHECK(!e.getModified());
+  CHECK(e.undo().has_value());
+  CHECK(e.undo().has_value()); // undo insert -> alpha
+  CHECK(!e.getModified());
+
+  // Same-length replacement that restores the baseline also clears modified.
+  e.loadContent("abc");
+  e.replaceText(TextRange{1, 1, 1, 2}, "x");
+  CHECK(e.getContent() == "axc");
+  CHECK(e.getModified());
+  e.replaceText(TextRange{1, 1, 1, 2}, "b");
+  CHECK(e.getContent() == "abc");
+  CHECK(!e.getModified());
+
+  // markSaved advances the baseline and undo/redo stay consistent with it.
+  e.loadContent("base");
+  e.insertText(1, 4, "!");
+  e.markSaved();
+  CHECK(!e.getModified());
+  e.insertText(1, 0, "?");
+  CHECK(e.getContent() == "?base!");
+  CHECK(e.getModified());
+  CHECK(e.undo().has_value());
+  CHECK(e.getContent() == "base!");
+  CHECK(!e.getModified());
+  CHECK(e.undo().has_value());
+  CHECK(e.getContent() == "base");
+  CHECK(e.getModified());
+  CHECK(e.redo().has_value());
+  CHECK(e.getContent() == "base!");
+  CHECK(!e.getModified());
+
   // applyEdits is grouped as one undo step.
   e.loadContent("one\ntwo");
   e.applyEdits({

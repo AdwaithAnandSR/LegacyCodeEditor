@@ -1529,12 +1529,53 @@ private:
     uint64_t savedDocumentVersion_ = 0;
     uint64_t nextVersionId_ = 0;
 
+    // A content fingerprint identifies the saved baseline independently of
+    // edit history, so undoing an edit by retyping/deleting can clear modified.
+    struct ContentFingerprint {
+        uint64_t fnv1a = 14695981039346656037ULL;
+        uint64_t polynomial = 0x243F6A8885A308D3ULL;
+        size_t length = 0;
+
+        void consume(const char* data, size_t len) {
+            for (size_t i = 0; i < len; ++i) {
+                const uint64_t byte = static_cast<unsigned char>(data[i]);
+                fnv1a ^= byte;
+                fnv1a *= 1099511628211ULL;
+                polynomial = polynomial * 0x9E3779B185EBCA87ULL + byte + 1;
+            }
+            length += len;
+        }
+
+        bool operator==(const ContentFingerprint& other) const {
+            return length == other.length &&
+                   fnv1a == other.fnv1a &&
+                   polynomial == other.polynomial;
+        }
+    };
+
+    ContentFingerprint savedFingerprint_{};
+    bool modifiedCached_ = false;
+    uint64_t modifiedCachedVersion_ = 0;
+    uint64_t modifiedCachedSavedVersion_ = 0;
+
     // ── Helpers ───────────────────────────────────────────────────────────
+
+    ContentFingerprint fingerprintContent() const {
+        ContentFingerprint fp;
+        const size_t docLen = pieceTable_.length();
+        size_t cur = 0;
+        while (cur < docLen) {
+            auto [ptr, len] = pieceTable_.getChunkAtOffset(cur);
+            if (!ptr || len == 0) break;
+            fp.consume(ptr, len);
+            cur += len;
+        }
+        return fp;
+    }
 
     void recordEdit(size_t offset, const std::string& before, const std::string& after) {
         const uint64_t vBefore = documentVersion_;
         documentVersion_ = ++nextVersionId_;
-        modified_ = (documentVersion_ != savedDocumentVersion_);
         undoManager_.recordEdit(offset, before, after, vBefore, documentVersion_);
     }
 
@@ -1599,17 +1640,6 @@ private:
         return out;
     }
 
-    std::string computeHash(const std::string& content) const {
-        uint64_t hash = 14695981039346656037ULL;
-        for (char c : content) {
-            hash ^= static_cast<unsigned char>(c);
-            hash *= 1099511628211ULL;
-        }
-        std::ostringstream oss;
-        oss << std::hex << hash;
-        return oss.str();
-    }
-
     size_t clampLine(double line) const {
         size_t lc = pieceTable_.lineCount();
         if (lc == 0) return 0;
@@ -1657,6 +1687,14 @@ public:
         pieceTable_.loadContent("");
         internalErrors_.clear();
         internalErrors_.shrink_to_fit();
+        documentVersion_ = 0;
+        savedDocumentVersion_ = 0;
+        nextVersionId_ = 0;
+        savedFingerprint_ = ContentFingerprint{};
+        modified_ = false;
+        modifiedCached_ = false;
+        modifiedCachedVersion_ = 0;
+        modifiedCachedSavedVersion_ = 0;
     }
 
     // ─── Properties (readonly) ──────────────────────────────────────────
@@ -1670,6 +1708,26 @@ public:
     }
 
     bool getModified() override {
+        if (documentVersion_ == savedDocumentVersion_) {
+            modified_ = false;
+            modifiedCached_ = true;
+            modifiedCachedVersion_ = documentVersion_;
+            modifiedCachedSavedVersion_ = savedDocumentVersion_;
+            return false;
+        }
+        if (modifiedCached_ &&
+            modifiedCachedVersion_ == documentVersion_ &&
+            modifiedCachedSavedVersion_ == savedDocumentVersion_) {
+            return modified_;
+        }
+        if (pieceTable_.length() != savedFingerprint_.length) {
+            modified_ = true;
+        } else {
+            modified_ = !(fingerprintContent() == savedFingerprint_);
+        }
+        modifiedCached_ = true;
+        modifiedCachedVersion_ = documentVersion_;
+        modifiedCachedSavedVersion_ = savedDocumentVersion_;
         return modified_;
     }
 
@@ -1718,7 +1776,12 @@ public:
         documentVersion_ = 0;
         savedDocumentVersion_ = 0;
         nextVersionId_ = 0;
+        savedFingerprint_ = ContentFingerprint{};
+        savedFingerprint_.consume(content.data(), content.size());
         modified_ = false;
+        modifiedCached_ = true;
+        modifiedCachedVersion_ = 0;
+        modifiedCachedSavedVersion_ = 0;
         if (syntaxEngine_) syntaxEngine_->parseFull();
     }
 
@@ -1731,13 +1794,19 @@ public:
             static_cast<double>(pieceTable_.lineCount()),
             static_cast<double>(pieceTable_.utf16Length()),
             lineEnding_,
-            modified_
+            getModified()
         };
     }
 
     void markSaved() override {
+        if (documentVersion_ != savedDocumentVersion_) {
+            savedFingerprint_ = fingerprintContent();
+        }
         savedDocumentVersion_ = documentVersion_;
         modified_ = false;
+        modifiedCached_ = true;
+        modifiedCachedVersion_ = documentVersion_;
+        modifiedCachedSavedVersion_ = documentVersion_;
     }
 
     // ─── Text Manipulation ──────────────────────────────────────────────
@@ -2244,7 +2313,6 @@ public:
         }
 
         documentVersion_ = step.edits.front().versionBefore;
-        modified_ = (documentVersion_ != savedDocumentVersion_);
 
         const auto& lastApplied = step.edits.front();
         CursorPosition pos = toPosition(lastApplied.byteOffset + lastApplied.textBefore.size());
@@ -2274,7 +2342,6 @@ public:
         }
 
         documentVersion_ = step.edits.back().versionAfter;
-        modified_ = (documentVersion_ != savedDocumentVersion_);
 
         const auto& lastApplied = step.edits.back();
         CursorPosition pos = toPosition(lastApplied.byteOffset + lastApplied.textAfter.size());
@@ -2505,18 +2572,7 @@ public:
     }
 
     std::string getContentHash() override {
-        uint64_t hash = 14695981039346656037ULL;
-        size_t docLen = pieceTable_.length();
-        size_t cur = 0;
-        while (cur < docLen) {
-            auto [ptr, len] = pieceTable_.getChunkAtOffset(cur);
-            if (!ptr || len == 0) break;
-            for (uint32_t i = 0; i < len; ++i) {
-                hash ^= static_cast<unsigned char>(ptr[i]);
-                hash *= 1099511628211ULL;
-            }
-            cur += len;
-        }
+        const uint64_t hash = fingerprintContent().fnv1a;
         std::ostringstream oss;
         oss << std::hex << hash;
         return oss.str();
