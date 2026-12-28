@@ -53,6 +53,10 @@ export const INDENT_WIDTH = 2;
 export const TAB_SIZE = INDENT_WIDTH;
 export const LONG_LINE_THRESHOLD = 4096;
 
+function hasLineBreak(text: string): boolean {
+  return text.includes("\n") || text.includes("\r");
+}
+
 // ── Tab and Visual Column Utilities ──────────────────────────────────────────
 
 /** First code point of an emoji that browsers/Android draw ~2 monospace cells wide. */
@@ -495,12 +499,13 @@ export class EditorStateManager {
     }
 
     const startLine = Math.min(selection.startLine, selection.endLine);
+    const endLine = Math.max(selection.startLine, selection.endLine);
     const lineY = this.getLineY(startLine);
-    let y = lineY - this.scrollOffset.y - 45;
-    const x = this.gutterWidth + EDITOR_THEME.contentPaddingLeft + 20;
+    const width = this.floatingMenuSize.width;
+    const height = this.floatingMenuSize.height;
+    let y = lineY - this.scrollOffset.y - height - 5;
 
     if (y < 10) {
-      const endLine = Math.max(selection.startLine, selection.endLine);
       const endLineY = this.getLineY(endLine);
       y = endLineY - this.scrollOffset.y + EDITOR_THEME.lineHeight + 45;
     }
@@ -513,11 +518,22 @@ export class EditorStateManager {
       return null;
     }
 
+    // Center horizontally over the selection and keep the menu inside the viewport.
+    const startX = this.getCursorXFor(selection.startColumn, startLine);
+    const endX = this.getCursorXFor(selection.endColumn, endLine);
+    const anchorX = startLine === endLine ? (startX + endX) / 2 : startX;
+    const margin = 8;
+    let x = anchorX - width / 2;
+    if (this.viewport.width > 0) {
+      x = Math.min(x, Math.max(margin, this.viewport.width - width - margin));
+    }
+    x = Math.max(margin, x);
+
     return {
       x,
       y,
-      width: this.floatingMenuSize.width,
-      height: this.floatingMenuSize.height,
+      width,
+      height,
     };
   }
 
@@ -688,7 +704,7 @@ export class EditorStateManager {
       return "hidden";
     }
     const selStr = `${sel.startLine}:${sel.startColumn}-${sel.endLine}:${sel.endColumn}`;
-    return `${selStr},${Math.round(this.scrollOffset.y)},${Math.round(this.scrollOffset.x)},${this.viewport.height}`;
+    return `${selStr},${Math.round(this.scrollOffset.y)},${Math.round(this.scrollOffset.x)},${this.viewport.height},${this.viewport.width}`;
   }
 
   /**
@@ -713,6 +729,15 @@ export class EditorStateManager {
   private _syntaxRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private _syntaxRefreshAttempts = 0;
 
+  /** Cancel pending syntax polling and restart the backoff on the next document change. */
+  private resetSyntaxRefreshPolling() {
+    if (this._syntaxRefreshTimer) {
+      clearTimeout(this._syntaxRefreshTimer);
+      this._syntaxRefreshTimer = null;
+    }
+    this._syntaxRefreshAttempts = 0;
+  }
+
   /**
    * Check whether background Tree-sitter has finished or is still parsing,
    * and trigger a single repaint once the new syntax tree is ready.
@@ -721,37 +746,23 @@ export class EditorStateManager {
     if (this._disposed) return;
     const status = this.engine.getSyntaxStatus();
     if (status === 2) {
-      this._syntaxRefreshAttempts = 0;
-      if (this._syntaxRefreshTimer) {
-        clearTimeout(this._syntaxRefreshTimer);
-        this._syntaxRefreshTimer = null;
-      }
+      this.resetSyntaxRefreshPolling();
       this.invalidate();
       return;
     }
     if (status === 1) {
-      if (this._syntaxRefreshTimer || this._syntaxRefreshAttempts >= 25) return;
+      if (this._syntaxRefreshTimer) return;
+      // Poll with capped exponential backoff until the background parse finishes.
+      const delay = Math.min(1200, 150 * 2 ** Math.min(this._syntaxRefreshAttempts, 3));
       this._syntaxRefreshAttempts++;
       this._syntaxRefreshTimer = setTimeout(() => {
         this._syntaxRefreshTimer = null;
         if (this._disposed) return;
-        const nextStatus = this.engine.getSyntaxStatus();
-        if (nextStatus === 2) {
-          this._syntaxRefreshAttempts = 0;
-          this.invalidate();
-        } else if (nextStatus === 1) {
-          this.syncSyntaxRefreshTimer();
-        } else {
-          this._syntaxRefreshAttempts = 0;
-        }
-      }, 150);
-    } else {
-      this._syntaxRefreshAttempts = 0;
-      if (this._syntaxRefreshTimer) {
-        clearTimeout(this._syntaxRefreshTimer);
-        this._syntaxRefreshTimer = null;
-      }
+        this.syncSyntaxRefreshTimer();
+      }, delay);
+      return;
     }
+    this.resetSyntaxRefreshPolling();
   }
 
   private maybeResetMaxLineWidth(multiLine = false) {
@@ -778,7 +789,7 @@ export class EditorStateManager {
     this._lastMaxScrollY = -1;
     this.maxRenderedLineLength = 0;
     this.maxRenderedLineNum = 0;
-    this._syntaxRefreshAttempts = 0;
+    this.resetSyntaxRefreshPolling();
     this._onResetScroll?.();
     this.invalidate();
     this.syncSyntaxRefreshTimer();
@@ -794,7 +805,7 @@ export class EditorStateManager {
     if (this._disposed) return;
     const normalized = this.normalizeNewlines(text);
     const normSel = this.getNormalizedSelection();
-    const multiLine = Boolean(normSel && normSel.startLine !== normSel.endLine) || text.includes("\n");
+    const multiLine = Boolean(normSel && normSel.startLine !== normSel.endLine) || hasLineBreak(text);
     this.maybeResetMaxLineWidth(multiLine);
     if (normSel) {
       const newPos = this.engine.replaceText(normSel, normalized);
@@ -809,7 +820,7 @@ export class EditorStateManager {
       this.invalidateLineCache();
       this.setCursorTrusted(newPos.line, newPos.column);
     }
-    this._syntaxRefreshAttempts = 0;
+    this.resetSyntaxRefreshPolling();
     this.scrollToCursor();
     this.invalidate();
   }
@@ -823,11 +834,11 @@ export class EditorStateManager {
     const normalized = this.normalizeNewlines(newText);
     const normSel = this.getNormalizedSelection();
     if (normSel) {
-      this.maybeResetMaxLineWidth(normSel.startLine !== normSel.endLine || newText.includes("\n"));
+      this.maybeResetMaxLineWidth(normSel.startLine !== normSel.endLine || hasLineBreak(newText));
       const newPos = this.engine.replaceText(normSel, normalized);
       this.invalidateLineCache();
       this.setCursorTrusted(newPos.line, newPos.column);
-      this._syntaxRefreshAttempts = 0;
+      this.resetSyntaxRefreshPolling();
       this.scrollToCursor();
       this.invalidate();
       return;
@@ -860,7 +871,7 @@ export class EditorStateManager {
       col = slice.startCol + snapToGraphemeBoundary(slice.text, col - slice.startCol);
     }
 
-    this.maybeResetMaxLineWidth(line !== this.cursorLine || newText.includes("\n"));
+    this.maybeResetMaxLineWidth(line !== this.cursorLine || hasLineBreak(newText));
     const newPos = this.engine.replaceText(
       {
         startLine: line,
@@ -872,7 +883,7 @@ export class EditorStateManager {
     );
     this.invalidateLineCache();
     this.setCursorTrusted(newPos.line, newPos.column);
-    this._syntaxRefreshAttempts = 0;
+    this.resetSyntaxRefreshPolling();
     this.scrollToCursor();
     this.invalidate();
   }
@@ -880,6 +891,7 @@ export class EditorStateManager {
   insertPair(openStr: string, closeStr: string) {
     if (this._disposed) return;
     const normSel = this.getNormalizedSelection();
+    this.maybeResetMaxLineWidth(true);
     if (normSel) {
       const text = this.engine.getTextInRange(normSel);
       const newPos = this.engine.replaceText(normSel, openStr + text + closeStr);
@@ -890,7 +902,7 @@ export class EditorStateManager {
       this.invalidateLineCache();
       this.setCursorTrusted(newPos.line, newPos.column - closeStr.length);
     }
-    this._syntaxRefreshAttempts = 0;
+    this.resetSyntaxRefreshPolling();
     this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
@@ -912,7 +924,7 @@ export class EditorStateManager {
     this.engine.deleteText(normSel);
     this.invalidateLineCache();
     this.setCursorTrusted(normSel.startLine, normSel.startColumn);
-    this._syntaxRefreshAttempts = 0;
+    this.resetSyntaxRefreshPolling();
     this.clearOSBuffer?.();
     this.invalidate();
     return text;
@@ -934,7 +946,7 @@ export class EditorStateManager {
     this.invalidateLineCache();
     this.setCursorTrusted(newPos.line, newPos.column);
     this.floatingMenuVisible = false;
-    this._syntaxRefreshAttempts = 0;
+    this.resetSyntaxRefreshPolling();
     this.clearOSBuffer?.();
     this.scrollToCursor();
     this.invalidate();
@@ -947,7 +959,7 @@ export class EditorStateManager {
     this.maybeResetMaxLineWidth(true);
     this.invalidateLineCache();
     this.setCursorTrusted(pos.line, pos.column);
-    this._syntaxRefreshAttempts = 0;
+    this.resetSyntaxRefreshPolling();
     this.clearOSBuffer?.();
     this.scrollToCursor(true);
     this.invalidate();
@@ -960,7 +972,7 @@ export class EditorStateManager {
     this.maybeResetMaxLineWidth(true);
     this.invalidateLineCache();
     this.setCursorTrusted(pos.line, pos.column);
-    this._syntaxRefreshAttempts = 0;
+    this.resetSyntaxRefreshPolling();
     this.clearOSBuffer?.();
     this.scrollToCursor(true);
     this.invalidate();
@@ -980,6 +992,7 @@ export class EditorStateManager {
     const indentStr = this.engine.insertSpaces
       ? " ".repeat(Math.max(1, Math.floor(this.engine.tabSize)))
       : "\t";
+    this.maybeResetMaxLineWidth(Boolean(normSel && normSel.startLine !== normSel.endLine));
     if (normSel && normSel.startLine !== normSel.endLine) {
       const sel = this.selection!;
       const beforeStartLen = this.engine.getLineLength(sel.startLine);
@@ -1012,6 +1025,7 @@ export class EditorStateManager {
         this.setCursorTrusted(newPos.line, newPos.column);
       }
     }
+    this.resetSyntaxRefreshPolling();
     this.resetBlink();
     this.clearOSBuffer?.();
     this.scrollToCursor();
@@ -1064,7 +1078,7 @@ export class EditorStateManager {
       const nextCol = this.clampAndSnapColumn(this.cursorLine, Math.max(0, this.cursorColumn - removed));
       this.setCursorTrusted(this.cursorLine, nextCol);
     }
-    this._syntaxRefreshAttempts = 0;
+    this.resetSyntaxRefreshPolling();
     this.resetBlink();
     this.clearOSBuffer?.();
     this.scrollToCursor();
@@ -1082,7 +1096,7 @@ export class EditorStateManager {
       this.engine.deleteText(normSel);
       this.invalidateLineCache();
       this.setCursorTrusted(normSel.startLine, normSel.startColumn);
-      this._syntaxRefreshAttempts = 0;
+      this.resetSyntaxRefreshPolling();
       this.scrollToCursor();
       this.invalidate();
       return;
@@ -1141,7 +1155,7 @@ export class EditorStateManager {
       this.setCursorTrusted(line, col);
     }
 
-    this._syntaxRefreshAttempts = 0;
+    this.resetSyntaxRefreshPolling();
     this.scrollToCursor();
     this.invalidate();
   }
@@ -1157,7 +1171,7 @@ export class EditorStateManager {
       this.engine.deleteText(normSel);
       this.invalidateLineCache();
       this.setCursorTrusted(normSel.startLine, normSel.startColumn);
-      this._syntaxRefreshAttempts = 0;
+      this.resetSyntaxRefreshPolling();
       this.clearOSBuffer?.();
       this.scrollToCursor();
       this.invalidate();
@@ -1190,7 +1204,7 @@ export class EditorStateManager {
     });
     this.invalidateLineCache();
 
-    this._syntaxRefreshAttempts = 0;
+    this.resetSyntaxRefreshPolling();
     this.resetBlink();
     this.clearOSBuffer?.();
     this.scrollToCursor();
@@ -2030,10 +2044,7 @@ export class EditorStateManager {
     this._disposed = true;
     this.stopBlink();
     this.stopMomentumScroll();
-    if (this._syntaxRefreshTimer) {
-      clearTimeout(this._syntaxRefreshTimer);
-      this._syntaxRefreshTimer = null;
-    }
+    this.resetSyntaxRefreshPolling();
     this._invalidate = null;
     this._onCursorActivity = null;
     this._onProgrammaticScrollEnd = null;

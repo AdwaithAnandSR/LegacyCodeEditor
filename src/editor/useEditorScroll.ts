@@ -50,6 +50,8 @@ export function useEditorScroll({
 
   const startScrollX = useSharedValue(0);
   const startScrollY = useSharedValue(0);
+  const lockedScrollX = useSharedValue(0);
+  const lockedScrollY = useSharedValue(0);
   const scrollLock = useSharedValue<'none' | 'horizontal' | 'vertical'>('none');
   const fallbackIsScrolling = useSharedValue(false);
   const isScrolling = externalIsScrolling ?? fallbackIsScrolling;
@@ -69,6 +71,8 @@ export function useEditorScroll({
         maxScrollY,
         startScrollX,
         startScrollY,
+        lockedScrollX,
+        lockedScrollY,
         scrollLock,
         isScrolling,
         isDraggingHandle,
@@ -91,6 +95,8 @@ export function useEditorScroll({
       maxScrollY,
       startScrollX,
       startScrollY,
+      lockedScrollX,
+      lockedScrollY,
       scrollLock,
       isScrolling,
       isDraggingHandle,

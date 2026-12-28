@@ -52,6 +52,8 @@ export interface CreateEditorGesturesOptions {
   maxScrollY: SharedValue<number>;
   startScrollX: SharedValue<number>;
   startScrollY: SharedValue<number>;
+  lockedScrollX: SharedValue<number>;
+  lockedScrollY: SharedValue<number>;
   scrollLock: SharedValue<'none' | 'horizontal' | 'vertical'>;
   isScrolling: SharedValue<boolean>;
   isDraggingHandle: SharedValue<boolean>;
@@ -81,6 +83,8 @@ export function createManagedEditorGestures({
   maxScrollY,
   startScrollX,
   startScrollY,
+  lockedScrollX,
+  lockedScrollY,
   scrollLock,
   isScrolling,
   isDraggingHandle,
@@ -193,6 +197,8 @@ export function createManagedEditorGestures({
       "worklet";
       startScrollX.value = scrollX.value;
       startScrollY.value = scrollY.value;
+      lockedScrollX.value = scrollX.value;
+      lockedScrollY.value = scrollY.value;
       scrollLock.value = 'none';
       if (!isDraggingHandle.value) {
         isScrolling.value = true;
@@ -214,8 +220,11 @@ export function createManagedEditorGestures({
         const dy = Math.abs(activeDy);
         if (dx > 8 && dx > dy * 1.5) {
           scrollLock.value = 'horizontal';
+          // Freeze the inactive axis where it is now instead of snapping back to gesture start.
+          lockedScrollY.value = scrollY.value;
         } else if (dy > 8 && dy > dx * 1.5) {
           scrollLock.value = 'vertical';
+          lockedScrollX.value = scrollX.value;
         }
       }
 
@@ -225,8 +234,10 @@ export function createManagedEditorGestures({
         activeDy = 0;
       }
 
-      const targetX = startScrollX.value - activeDx;
-      const targetY = startScrollY.value - activeDy;
+      const baseX = scrollLock.value === 'vertical' ? lockedScrollX.value : startScrollX.value;
+      const baseY = scrollLock.value === 'horizontal' ? lockedScrollY.value : startScrollY.value;
+      const targetX = baseX - activeDx;
+      const targetY = baseY - activeDy;
 
       scrollX.value = Math.max(0, Math.min(maxScrollX.value, targetX));
       scrollY.value = Math.max(0, Math.min(maxScrollY.value, targetY));
@@ -342,15 +353,6 @@ export function createManagedEditorGestures({
       }
       stateManager.handleSelectionUpdate(e.x, e.y);
     })
-    .onEnd(() => {
-      if (stateManager.activeHandle) {
-        stateManager.activeHandle = null;
-        stateManager.isDraggingSelection = false;
-        stateManager.invalidate();
-        return;
-      }
-      stateManager.handleSelectionEnd();
-    })
     .onFinalize(() => {
       const wasActive =
         stateManager.isDraggingSelection ||
@@ -361,8 +363,9 @@ export function createManagedEditorGestures({
       if (state.gestureOwner === 'selection') {
         stateManager.handleSelectionEnd();
         state.gestureOwner = null;
+      } else if (wasActive) {
+        stateManager.invalidate();
       }
-      if (wasActive) stateManager.invalidate();
     })
     .runOnJS(true);
 

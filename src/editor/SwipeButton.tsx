@@ -26,6 +26,7 @@ export function SwipeButton({ label, onTap, options, width }: SwipeButtonProps) 
   const showPopup = useSharedValue(false);
   const popupProgress = useSharedValue(0);
   const activeIndex = useSharedValue(-1);
+  const didLongPress = useSharedValue(false);
 
   const numOptions = options.length;
   const buttonWidth = width ?? 44;
@@ -45,20 +46,27 @@ export function SwipeButton({ label, onTap, options, width }: SwipeButtonProps) 
       .onBegin(() => {
         "worklet";
         isPressed.set(true);
+        didLongPress.set(false);
       })
       .onEnd(() => {
         "worklet";
-        runOnJS(handleTap)();
+        // A long press activates the pan gesture above; don't also fire the default tap action.
+        if (!didLongPress.value) {
+          runOnJS(handleTap)();
+        }
       })
       .onFinalize(() => {
         "worklet";
-        isPressed.set(false);
+        if (!didLongPress.value) {
+          isPressed.set(false);
+        }
       });
 
     const panGesture = Gesture.Pan()
       .activateAfterLongPress(150)
       .onStart(() => {
         "worklet";
+        didLongPress.set(true);
         isPressed.set(true);
         showPopup.set(true);
         popupProgress.set(withSpring(1, { damping: 18, stiffness: 260 }));
@@ -90,7 +98,7 @@ export function SwipeButton({ label, onTap, options, width }: SwipeButtonProps) 
       });
 
     return Gesture.Simultaneous(tapGesture, panGesture);
-  }, [onTap, options, numOptions, buttonWidth, isPressed, showPopup, popupProgress, activeIndex]);
+  }, [onTap, options, numOptions, buttonWidth, isPressed, showPopup, popupProgress, activeIndex, didLongPress]);
 
   const buttonStyle = useAnimatedStyle(() => {
     return {
