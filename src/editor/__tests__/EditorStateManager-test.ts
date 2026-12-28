@@ -451,8 +451,10 @@ describe("EditorStateManager syntax cache and polling", () => {
     manager.setOnDocumentChange(listener);
 
     expect(manager.isModified()).toBe(false);
+    expect(manager.getContent()).toBe("abc");
     manager.insertAtCursor("x");
     expect(manager.isModified()).toBe(true);
+    expect(manager.getContent()).toBe("xabc");
     expect(listener).toHaveBeenCalledTimes(1);
 
     manager.cursorColumn = 0;
@@ -462,6 +464,32 @@ describe("EditorStateManager syntax cache and polling", () => {
     manager.markSaved();
     expect(manager.isModified()).toBe(false);
     expect(listener).toHaveBeenCalledTimes(2);
+  });
+
+  test("detaches live scroll shared values while preserving the last position", () => {
+    const { manager } = setup("abc");
+    const scrollX = { value: 4 };
+    const scrollY = { value: 12 };
+    const maxScrollX = { value: 0 };
+    const maxScrollY = { value: 0 };
+
+    manager.setScrollSharedValues(
+      scrollX as never,
+      scrollY as never,
+      maxScrollX as never,
+      maxScrollY as never,
+    );
+    expect(manager.scrollOffset).toEqual({ x: 4, y: 12 });
+
+    scrollX.value = 30;
+    scrollY.value = 70;
+    manager.detachScrollSharedValues();
+    expect(manager.scrollOffset).toEqual({ x: 30, y: 70 });
+
+    // A new document now owns those shared values; this manager keeps its saved offset.
+    scrollX.value = 999;
+    scrollY.value = 999;
+    expect(manager.scrollOffset).toEqual({ x: 30, y: 70 });
   });
 });
 

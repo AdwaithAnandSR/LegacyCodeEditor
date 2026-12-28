@@ -1,0 +1,187 @@
+import { useState } from "react";
+import {
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
+
+export interface SaveNameModalProps {
+  visible: boolean;
+  title: string;
+  initialName: string;
+  confirmLabel?: string;
+  submitting?: boolean;
+  onCancel: () => void;
+  onSubmit: (name: string) => void;
+}
+
+export function SaveNameModal({
+  visible,
+  title,
+  initialName,
+  confirmLabel = "Save",
+  submitting = false,
+  onCancel,
+  onSubmit,
+}: SaveNameModalProps) {
+  const [name, setName] = useState(initialName);
+
+  const trimmed = name.trim();
+  const canSubmit = trimmed.length > 0 && !submitting;
+
+  const handleSubmit = () => {
+    if (!canSubmit) return;
+    onSubmit(trimmed);
+  };
+
+  return (
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      onRequestClose={() => {
+        if (!submitting) onCancel();
+      }}
+    >
+      <KeyboardAvoidingView
+        style={styles.flex}
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+      >
+        <Pressable
+          style={styles.backdrop}
+          onPress={() => {
+            if (!submitting) onCancel();
+          }}
+        >
+          <Pressable style={styles.dialog} onPress={(event) => event.stopPropagation()}>
+            <Text style={styles.title}>{title}</Text>
+            <Text style={styles.label}>File name</Text>
+            <TextInput
+              style={styles.input}
+              value={name}
+              onChangeText={setName}
+              autoCapitalize="none"
+              autoCorrect={false}
+              editable={!submitting}
+              selectTextOnFocus
+              returnKeyType="done"
+              onSubmitEditing={handleSubmit}
+              placeholder="untitled"
+              placeholderTextColor="#6B6B6B"
+              accessibilityLabel="File name"
+            />
+            <Text style={styles.hint}>
+              Files are saved in the app&apos;s documents folder. Use Export / Share to send a
+              copy to another app or location.
+            </Text>
+            <View style={styles.actions}>
+              <Pressable
+                style={[styles.button, styles.secondaryButton]}
+                onPress={onCancel}
+                disabled={submitting}
+                accessibilityRole="button"
+              >
+                <Text style={styles.secondaryLabel}>Cancel</Text>
+              </Pressable>
+              <Pressable
+                style={[
+                  styles.button,
+                  styles.primaryButton,
+                  !canSubmit && styles.disabledButton,
+                ]}
+                onPress={handleSubmit}
+                disabled={!canSubmit}
+                accessibilityRole="button"
+              >
+                <Text style={styles.primaryLabel}>{confirmLabel}</Text>
+              </Pressable>
+            </View>
+          </Pressable>
+        </Pressable>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  flex: {
+    flex: 1,
+  },
+  backdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0, 0, 0, 0.6)",
+    justifyContent: "center",
+    padding: 24,
+  },
+  dialog: {
+    backgroundColor: "#252526",
+    borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "#3C3C3C",
+    padding: 18,
+  },
+  title: {
+    color: "#EEEEEE",
+    fontSize: 17,
+    fontWeight: "600",
+    marginBottom: 14,
+  },
+  label: {
+    color: "#A0A0A0",
+    fontSize: 12,
+    marginBottom: 6,
+  },
+  input: {
+    backgroundColor: "#1E1E1E",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "#4A4A4A",
+    borderRadius: 7,
+    color: "#EEEEEE",
+    fontSize: 15,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  hint: {
+    color: "#8C8C8C",
+    fontSize: 12,
+    lineHeight: 17,
+    marginTop: 10,
+  },
+  actions: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    gap: 10,
+    marginTop: 18,
+  },
+  button: {
+    borderRadius: 7,
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    minWidth: 78,
+    alignItems: "center",
+  },
+  secondaryButton: {
+    backgroundColor: "#333337",
+  },
+  primaryButton: {
+    backgroundColor: "#0E7AD4",
+  },
+  disabledButton: {
+    opacity: 0.45,
+  },
+  secondaryLabel: {
+    color: "#D4D4D4",
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  primaryLabel: {
+    color: "#FFFFFF",
+    fontSize: 14,
+    fontWeight: "600",
+  },
+});

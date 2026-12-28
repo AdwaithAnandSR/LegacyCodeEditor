@@ -613,6 +613,27 @@ export class EditorStateManager {
     this.updateMaxScrollShared();
   }
 
+  /**
+   * Save the latest UI-thread scroll position back into the manager and
+   * detach the shared values. Called when the canvas switches documents so
+   * this document can be restored later without sharing values with another.
+   */
+  detachScrollSharedValues() {
+    if (this._scrollXShared && this._scrollYShared) {
+      this._scrollOffsetInternal = {
+        x: this._scrollXShared.value,
+        y: this._scrollYShared.value,
+      };
+    }
+    this._scrollXShared = null;
+    this._scrollYShared = null;
+    this._maxScrollXShared = null;
+    this._maxScrollYShared = null;
+    this._isScrollingShared = null;
+    this._lastMaxScrollX = -1;
+    this._lastMaxScrollY = -1;
+  }
+
   private _lastMaxScrollX = -1;
   private _lastMaxScrollY = -1;
 
@@ -744,6 +765,10 @@ export class EditorStateManager {
 
   isModified(): boolean {
     return this._disposed ? false : this.engine.modified;
+  }
+
+  getContent(): string {
+    return this._disposed ? "" : this.engine.getContent();
   }
 
   markSaved() {

@@ -1,0 +1,275 @@
+import * as DocumentPicker from "expo-document-picker";
+import * as Sharing from "expo-sharing";
+
+import {
+  MAX_OPEN_FILE_BYTES,
+  exportTextDocument,
+  formatFileSize,
+  getErrorMessage,
+  pickTextDocument,
+  saveTextDocumentAs,
+  utf8ByteLength,
+  validateTextContent,
+  writeTextToUri,
+} from "../fileService";
+
+jest.mock("expo-document-picker", () => ({
+  getDocumentAsync: jest.fn(),
+}));
+
+jest.mock("expo-file-system", () => {
+  const state: {
+    files: Map<string, string>;
+    dirs: Set<string>;
+    failWriteUris: Set<string>;
+  } = {
+    files: new Map(),
+    dirs: new Set(),
+    failWriteUris: new Set(),
+  };
+
+  const join = (parts: unknown[]) =>
+    parts
+      .map((part) =>
+        typeof part === "string"
+          ? part
+          : part && typeof part === "object" && "uri" in part
+            ? String((part as { uri: string }).uri)
+            : String(part),
+      )
+      .map((part, index) => (index === 0 ? part.replace(/\/+$/, "") : part.replace(/^\/+|\/+$/g, "")))
+      .join("/");
+
+  class MockFile {
+    uri: string;
+
+    constructor(...parts: unknown[]) {
+      this.uri = join(parts);
+    }
+
+    async text() {
+      const content = state.files.get(this.uri);
+      if (content === undefined) throw new Error("File does not exist");
+      return content;
+    }
+
+    write(content: string) {
+      if (state.failWriteUris.has(this.uri)) {
+        throw new Error("Permission denied");
+      }
+      state.files.set(this.uri, content);
+    }
+  }
+
+  class MockDirectory {
+    uri: string;
+
+    constructor(...parts: unknown[]) {
+      this.uri = join(parts);
+    }
+
+    get exists() {
+      return state.dirs.has(this.uri);
+    }
+
+    create() {
+      state.dirs.add(this.uri);
+    }
+  }
+
+  return {
+    File: MockFile,
+    Directory: MockDirectory,
+    Paths: {
+      document: "file:///app/documents/",
+      cache: "file:///app/cache/",
+    },
+    __state: state,
+  };
+});
+
+jest.mock("expo-sharing", () => ({
+  isAvailableAsync: jest.fn(),
+  shareAsync: jest.fn(),
+}));
+
+const mockPicker = DocumentPicker as jest.Mocked<typeof DocumentPicker>;
+const mockSharing = Sharing as jest.Mocked<typeof Sharing>;
+const fsState = (
+  jest.requireMock("expo-file-system") as {
+    __state: {
+      files: Map<string, string>;
+      dirs: Set<string>;
+      failWriteUris: Set<string>;
+    };
+  }
+).__state;
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  fsState.files.clear();
+  fsState.dirs.clear();
+  fsState.failWriteUris.clear();
+  mockSharing.isAvailableAsync.mockResolvedValue(true);
+  mockSharing.shareAsync.mockResolvedValue();
+});
+
+describe("fileService helpers", () => {
+  test("computes UTF-8 bytes, sizes and messages", () => {
+    expect(utf8ByteLength("abc")).toBe(3);
+    expect(utf8ByteLength("hé")).toBe(3);
+    expect(utf8ByteLength("😀")).toBe(4);
+    expect(formatFileSize(512)).toBe("512 B");
+    expect(formatFileSize(1536)).toBe("1.5 KB");
+    expect(formatFileSize(2 * 1024 * 1024)).toBe("2.0 MB");
+    expect(getErrorMessage(new Error("boom"), "fallback")).toBe("boom");
+    expect(getErrorMessage("", "fallback")).toBe("fallback");
+    expect(getErrorMessage({}, "fallback")).toBe("fallback");
+  });
+
+  test("rejects NUL bytes as likely binary content", () => {
+    expect(() => validateTextContent("hello\u0000world")).toThrow(
+      expect.objectContaining({ code: "binary-file" }),
+    );
+    expect(() => validateTextContent("plain 😀 text")).not.toThrow();
+  });
+});
+
+describe("pickTextDocument", () => {
+  test("returns null and requests all files without copying to cache when canceled", async () => {
+    mockPicker.getDocumentAsync.mockResolvedValueOnce({ canceled: true, assets: null });
+
+    await expect(pickTextDocument()).resolves.toBeNull();
+    expect(mockPicker.getDocumentAsync).toHaveBeenCalledWith({
+      type: "*/*",
+      copyToCacheDirectory: false,
+      multiple: false,
+    });
+  });
+
+  test("reads picked text and reports UTF-8 size", async () => {
+    const content = "const greeting = \"hé😀\";\n";
+    fsState.files.set("content://provider/doc/1", content);
+    mockPicker.getDocumentAsync.mockResolvedValueOnce({
+      canceled: false,
+      assets: [
+        {
+          name: "../src/main.ts",
+          uri: "content://provider/doc/1",
+          size: 1,
+          mimeType: "text/plain",
+          lastModified: 0,
+        },
+      ],
+    });
+
+    const picked = await pickTextDocument();
+    expect(picked).toEqual({
+      uri: "content://provider/doc/1",
+      name: "main.ts",
+      content,
+      size: utf8ByteLength(content),
+    });
+  });
+
+  test("rejects files over the size limit before reading", async () => {
+    mockPicker.getDocumentAsync.mockResolvedValueOnce({
+      canceled: false,
+      assets: [
+        {
+          name: "huge.txt",
+          uri: "content://provider/doc/huge",
+          size: MAX_OPEN_FILE_BYTES + 1,
+          lastModified: 0,
+        },
+      ],
+    });
+
+    await expect(pickTextDocument()).rejects.toMatchObject({ code: "too-large" });
+  });
+
+  test("wraps read failures with the file name", async () => {
+    mockPicker.getDocumentAsync.mockResolvedValueOnce({
+      canceled: false,
+      assets: [{ name: "missing.txt", uri: "content://provider/missing", lastModified: 0 }],
+    });
+
+    await expect(pickTextDocument()).rejects.toMatchObject({
+      code: "read-failed",
+      message: expect.stringContaining("missing.txt"),
+    });
+  });
+
+  test("rejects binary files after reading", async () => {
+    fsState.files.set("content://provider/binary", "abc\u0000def");
+    mockPicker.getDocumentAsync.mockResolvedValueOnce({
+      canceled: false,
+      assets: [{ name: "binary.bin", uri: "content://provider/binary", lastModified: 0 }],
+    });
+
+    await expect(pickTextDocument()).rejects.toMatchObject({ code: "binary-file" });
+  });
+
+  test("surfaces picker errors", async () => {
+    mockPicker.getDocumentAsync.mockRejectedValueOnce(new Error("picker unavailable"));
+
+    await expect(pickTextDocument()).rejects.toMatchObject({
+      code: "pick-failed",
+      message: expect.stringContaining("picker unavailable"),
+    });
+  });
+});
+
+describe("saving and exporting files", () => {
+  test("writes to an existing URI and maps write failures", () => {
+    fsState.files.set("content://provider/doc/1", "old");
+    writeTextToUri("content://provider/doc/1", "new content");
+    expect(fsState.files.get("content://provider/doc/1")).toBe("new content");
+
+    fsState.failWriteUris.add("content://provider/readonly");
+    expect(() => writeTextToUri("content://provider/readonly", "data")).toThrow(
+      expect.objectContaining({
+        code: "write-failed",
+        message: expect.stringContaining("Permission denied"),
+      }),
+    );
+  });
+
+  test("saves a sanitized document in the app documents folder", () => {
+    const saved = saveTextDocumentAs("../notes", "const x = 1;", "typescript");
+
+    expect(saved.name).toBe("notes.ts");
+    expect(saved.uri).toBe("file:///app/documents/documents/notes.ts");
+    expect(saved.size).toBe(12);
+    expect(fsState.dirs.has("file:///app/documents/documents")).toBe(true);
+    expect(fsState.files.get(saved.uri)).toBe("const x = 1;");
+
+    const second = saveTextDocumentAs("format.json", "{}", "typescript");
+    expect(second.name).toBe("format.json");
+    expect(fsState.files.get(second.uri)).toBe("{}");
+  });
+
+  test("exports a cache copy and opens the share sheet", async () => {
+    const uri = await exportTextDocument("data.json", "{\"ok\":true}", "json");
+
+    expect(uri).toBe("file:///app/cache/exports/data.json");
+    expect(fsState.files.get(uri)).toBe("{\"ok\":true}");
+    expect(mockSharing.shareAsync).toHaveBeenCalledWith(uri, {
+      mimeType: "application/json",
+      dialogTitle: "Export data.json",
+    });
+  });
+
+  test("reports unavailable sharing and share errors", async () => {
+    mockSharing.isAvailableAsync.mockResolvedValueOnce(false);
+    await expect(exportTextDocument("a.ts", "x", "typescript")).rejects.toMatchObject({
+      code: "share-unavailable",
+    });
+
+    mockSharing.shareAsync.mockRejectedValueOnce(new Error("sheet failed"));
+    await expect(exportTextDocument("a.ts", "x", "typescript")).rejects.toMatchObject({
+      code: "share-failed",
+      message: expect.stringContaining("sheet failed"),
+    });
+  });
+});

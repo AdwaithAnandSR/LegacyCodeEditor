@@ -41,11 +41,20 @@ import { KeyboardAccessoryBar } from "./KeyboardAccessoryBar";
 
 export interface EditorCanvasProps {
   initialContent?: string;
+  /** Optional externally owned document state (used by the tab workspace). */
+  stateManager?: EditorStateManager;
 }
 
 const INITIAL_PICTURE = createPicture(() => {}, { width: 1, height: 1 });
 
-export function EditorCanvas({ initialContent = "" }: EditorCanvasProps) {
+export function EditorCanvas({ initialContent = "", stateManager }: EditorCanvasProps) {
+  if (stateManager) {
+    return <EditorCanvasInner stateManager={stateManager} />;
+  }
+  return <StandaloneEditorCanvas initialContent={initialContent} />;
+}
+
+function StandaloneEditorCanvas({ initialContent }: { initialContent: string }) {
   const [stateManager, setStateManager] = useState<EditorStateManager | null>(null);
   const loadedContentRef = useRef(initialContent);
 
@@ -320,10 +329,18 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
   );
 
   useEffect(() => {
+    // Restore this document's scroll position before attaching shared values.
+    const savedScroll = stateManager.scrollOffset;
+    scrollX.set(savedScroll.x);
+    scrollY.set(savedScroll.y);
     stateManager.setScrollSharedValues(scrollX, scrollY, maxScrollX, maxScrollY, isScrolling);
 
     if (resources) {
       stateManager.setCharWidth(resources.charWidth);
+    }
+    const size = canvasSizeRef.current;
+    if (size.width > 0 && size.height > 0) {
+      stateManager.setViewport(size.width, size.height);
     }
 
     const syncOverlays = () => {
@@ -401,6 +418,7 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
       }
       appStateSub.remove();
       if (layoutTimeoutRef.current) clearTimeout(layoutTimeoutRef.current);
+      stateManager.detachScrollSharedValues();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stateManager, resources, scheduleDraw]);
