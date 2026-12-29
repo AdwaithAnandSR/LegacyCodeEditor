@@ -313,8 +313,8 @@ export function useEditorInput(stateManager: EditorStateManager) {
       const wasVisible = isKeyboardVisible.current;
       isKeyboardVisible.current = true;
       stateManager.setKeyboardMetrics(true, height);
-      // Center once when the keyboard first opens; later height updates (e.g. switching
-      // keyboard type) should only keep the cursor inside the new visible area.
+      // On first open, center if the cursor is outside the safe viewport; later
+      // height updates only scroll when the cursor leaves the safe area.
       stateManager.scrollToCursor(!wasVisible);
       stateManager.invalidate();
     },

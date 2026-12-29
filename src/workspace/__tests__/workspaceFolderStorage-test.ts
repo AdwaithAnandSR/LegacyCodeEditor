@@ -1,15 +1,22 @@
 import {
   WORKSPACE_FOLDER_KEY,
   WORKSPACE_FOLDER_VERSION,
+  WORKSPACE_FOLDERS_KEY,
+  WORKSPACE_FOLDERS_VERSION,
   clearWorkspaceFolder,
+  clearWorkspaceFolders,
   parseWorkspaceFolder,
+  parseWorkspaceFolders,
   readWorkspaceFolder,
+  readWorkspaceFolders,
   writeWorkspaceFolder,
+  writeWorkspaceFolders,
   type PersistedWorkspaceFolder,
 } from "../workspaceFolderStorage";
 
 beforeEach(() => {
   clearWorkspaceFolder();
+  clearWorkspaceFolders();
   jest.restoreAllMocks();
 });
 
@@ -83,6 +90,113 @@ describe("workspace folder storage", () => {
     );
 
     expect(() => clearWorkspaceFolder(driver)).not.toThrow();
+    expect(warn).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("workspace folders storage", () => {
+  test("round-trips multiple folders, deduplicates them, and clears them", () => {
+    const folders = [
+      { uri: "content://tree/primary%3AProject", name: "Project" },
+      { uri: "content://tree/primary%3ALibrary", name: "Library" },
+    ];
+
+    writeWorkspaceFolders([...folders, folders[0]]);
+    expect(readWorkspaceFolders()).toEqual(folders);
+
+    clearWorkspaceFolders();
+    expect(readWorkspaceFolders()).toEqual([]);
+  });
+
+  test("migrates a legacy single-folder payload and removes the legacy key on write", () => {
+    writeWorkspaceFolder({ uri: "content://folder", name: "Project" });
+    expect(readWorkspaceFolders()).toEqual([
+      { uri: "content://folder", name: "Project" },
+    ]);
+
+    writeWorkspaceFolders([
+      { uri: "content://folder", name: "Project" },
+      { uri: "content://second", name: "Second" },
+    ]);
+    expect(readWorkspaceFolder()).toBeNull();
+    expect(readWorkspaceFolders()).toHaveLength(2);
+  });
+
+  test("rejects malformed folder lists", () => {
+    expect(parseWorkspaceFolders(null)).toBeNull();
+    expect(parseWorkspaceFolders("")).toBeNull();
+    expect(parseWorkspaceFolders("{not json")).toBeNull();
+    expect(parseWorkspaceFolders("[]")).toBeNull();
+    expect(
+      parseWorkspaceFolders(
+        JSON.stringify({ version: 2, folders: [{ uri: "a", name: "b" }] }),
+      ),
+    ).toBeNull();
+    expect(
+      parseWorkspaceFolders(
+        JSON.stringify({ version: WORKSPACE_FOLDERS_VERSION, folders: "nope" }),
+      ),
+    ).toBeNull();
+    expect(
+      parseWorkspaceFolders(
+        JSON.stringify({
+          version: WORKSPACE_FOLDERS_VERSION,
+          folders: [{ uri: "a", name: "b" }, { uri: "   ", name: "c" }],
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  test("uses the multi-folder key and bounds stored fields", () => {
+    const set = jest.fn();
+    const driver = {
+      getString: jest.fn(() => undefined),
+      set,
+      remove: jest.fn(),
+    };
+
+    writeWorkspaceFolders(
+      [
+        {
+          uri: `  ${"u".repeat(5000)}  `,
+          name: `  ${"n".repeat(400)}  `,
+        },
+      ],
+      driver,
+    );
+
+    expect(set).toHaveBeenCalledWith(
+      WORKSPACE_FOLDERS_KEY,
+      JSON.stringify({
+        version: WORKSPACE_FOLDERS_VERSION,
+        folders: [
+          {
+            uri: "  " + "u".repeat(4094),
+            name: "  " + "n".repeat(253),
+          },
+        ],
+      }),
+    );
+    expect(driver.remove).toHaveBeenCalledWith(WORKSPACE_FOLDER_KEY);
+  });
+
+  test("survives storage driver failures for lists", () => {
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const driver = {
+      getString: jest.fn(() => {
+        throw new Error("read failed");
+      }),
+      set: jest.fn(() => {
+        throw new Error("write failed");
+      }),
+      remove: jest.fn(() => {
+        throw new Error("remove failed");
+      }),
+    };
+
+    expect(readWorkspaceFolders(driver)).toEqual([]);
+    expect(() => writeWorkspaceFolders([], driver)).not.toThrow();
+    expect(() => clearWorkspaceFolders(driver)).not.toThrow();
     expect(warn).toHaveBeenCalledTimes(3);
   });
 });

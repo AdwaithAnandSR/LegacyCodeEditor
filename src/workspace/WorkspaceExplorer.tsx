@@ -39,9 +39,10 @@ function fileBadge(name: string): { label: string; color: string } {
 
 export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
   const drawerStatus = useDrawerStatus();
-  const folder = useWorkspaceExplorerStore((state) => state.folder);
+  const folders = useWorkspaceExplorerStore((state) => state.folders);
   const entriesByDir = useWorkspaceExplorerStore((state) => state.entriesByDir);
   const expandedDirs = useWorkspaceExplorerStore((state) => state.expandedDirs);
+  const collapsedRoots = useWorkspaceExplorerStore((state) => state.collapsedRoots);
   const loadingDirs = useWorkspaceExplorerStore((state) => state.loadingDirs);
   const errorByDir = useWorkspaceExplorerStore((state) => state.errorByDir);
   const initialized = useWorkspaceExplorerStore((state) => state.initialized);
@@ -78,13 +79,14 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
   const rows = useMemo(
     () =>
       flattenWorkspaceTree({
-        rootUri: folder?.uri ?? null,
+        folders,
         entriesByDir,
         expandedDirs,
+        collapsedRoots,
         loadingDirs,
         errorByDir,
       }),
-    [entriesByDir, errorByDir, expandedDirs, folder?.uri, loadingDirs],
+    [entriesByDir, errorByDir, collapsedRoots, expandedDirs, folders, loadingDirs],
   );
 
   const handleChooseFolder = useCallback(() => {
@@ -97,9 +99,13 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     void workspaceExplorerStore.getState().refresh();
   }, []);
 
-  const handleCloseFolder = useCallback(() => {
+  const handleRemoveFolder = useCallback((uri: string) => {
     setOpenError(null);
-    workspaceExplorerStore.getState().closeFolder();
+    workspaceExplorerStore.getState().removeFolder(uri);
+  }, []);
+
+  const handleToggleRoot = useCallback((uri: string) => {
+    workspaceExplorerStore.getState().toggleRoot(uri);
   }, []);
 
   const handleToggleDirectory = useCallback((uri: string) => {
@@ -147,9 +153,55 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     workspaceExplorerStore.getState().clearError();
   }, []);
 
+  const dismissNotice = useCallback(() => {
+    workspaceExplorerStore.getState().clearNotice();
+  }, []);
+
   const renderTreeRow = useCallback(
     ({ item }: ListRenderItemInfo<WorkspaceTreeRow>) => {
       const paddingLeft = ROW_BASE_PADDING + item.depth * TREE_INDENT;
+
+      if (item.kind === "root") {
+        const expanded = collapsedRoots[item.folder.uri] !== true;
+        return (
+          <View style={[styles.row, styles.rootRow, { paddingLeft }]}>
+            <Pressable
+              style={({ pressed }) => [
+                styles.rootToggle,
+                pressed && styles.rootTogglePressed,
+              ]}
+              onPress={() => handleToggleRoot(item.folder.uri)}
+              accessibilityRole="button"
+              accessibilityState={{ expanded }}
+              accessibilityLabel={`Folder ${item.folder.name}, ${
+                expanded ? "expanded" : "collapsed"
+              }`}
+            >
+              <Text style={styles.rootChevron}>{expanded ? "▾" : "▸"}</Text>
+              <Text
+                style={styles.rootName}
+                numberOfLines={1}
+                ellipsizeMode="middle"
+              >
+                {item.folder.name}
+              </Text>
+            </Pressable>
+            <Pressable
+              style={[
+                styles.rootRemoveButton,
+                (busy || refreshing) && styles.disabled,
+              ]}
+              onPress={() => handleRemoveFolder(item.folder.uri)}
+              disabled={busy || refreshing}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={`Close folder ${item.folder.name}`}
+            >
+              <Text style={styles.rootRemoveLabel}>✕</Text>
+            </Pressable>
+          </View>
+        );
+      }
 
       if (item.kind === "empty") {
         return (
@@ -253,13 +305,18 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     },
     [
       activeId,
+      busy,
+      collapsedRoots,
       docsByUri,
       expandedDirs,
       handleOpenFile,
+      handleRemoveFolder,
       handleRetryDirectory,
       handleToggleDirectory,
+      handleToggleRoot,
       loadingDirs,
       openingUri,
+      refreshing,
     ],
   );
 
@@ -271,7 +328,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
       <View style={styles.header}>
         <Text style={styles.headerTitle}>Explorer</Text>
         <View style={styles.headerActions}>
-          {folder ? (
+          {folders.length > 0 ? (
             <Pressable
               style={[
                 styles.headerAction,
@@ -281,7 +338,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
               disabled={refreshing || busy}
               hitSlop={6}
               accessibilityRole="button"
-              accessibilityLabel="Refresh folder"
+              accessibilityLabel="Refresh folders"
             >
               {refreshing ? (
                 <ActivityIndicator size="small" color="#D4D4D4" />
@@ -302,7 +359,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
         </View>
       </View>
 
-      {!folder ? (
+      {folders.length === 0 ? (
         <View style={styles.emptyState}>
           {initializingFolder ? (
             <ActivityIndicator color="#CCCCCC" />
@@ -313,8 +370,8 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
               </View>
               <Text style={styles.emptyTitle}>Open a folder</Text>
               <Text style={styles.emptyDescription}>
-                Browse a project folder and switch between its files without leaving the
-                editor.
+                Browse one or more project folders and switch between their files without
+                leaving the editor.
               </Text>
               <Pressable
                 style={[styles.primaryButton, busy && styles.disabled]}
@@ -329,7 +386,19 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
                   <Text style={styles.primaryButtonLabel}>Open Folder</Text>
                 )}
               </Pressable>
-              {notice ? <Text style={styles.noticeText}>{notice}</Text> : null}
+              {notice ? (
+                <View style={styles.noticeBanner}>
+                  <Text style={styles.noticeBannerText}>{notice}</Text>
+                  <Pressable
+                    onPress={dismissNotice}
+                    hitSlop={8}
+                    accessibilityRole="button"
+                    accessibilityLabel="Dismiss message"
+                  >
+                    <Text style={styles.bannerDismiss}>✕</Text>
+                  </Pressable>
+                </View>
+              ) : null}
               {storeError ? (
                 <View style={styles.banner}>
                   <Text style={styles.bannerText}>{storeError}</Text>
@@ -350,13 +419,15 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
         <>
           <View style={styles.folderBar}>
             <View style={styles.folderTitleWrap}>
-              <Text style={styles.folderLabel}>Workspace</Text>
+              <Text style={styles.folderLabel}>
+                {folders.length === 1 ? "Workspace" : `Workspace · ${folders.length} folders`}
+              </Text>
               <Text
                 style={styles.folderName}
                 numberOfLines={1}
                 ellipsizeMode="middle"
               >
-                {folder.name}
+                {folders.map((item) => item.name).join(", ")}
               </Text>
             </View>
             <Pressable
@@ -367,27 +438,29 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
               onPress={handleChooseFolder}
               disabled={busy || refreshing}
               accessibilityRole="button"
-              accessibilityLabel="Change folder"
+              accessibilityLabel="Add folder"
             >
               {busy ? (
                 <ActivityIndicator size="small" color="#D4D4D4" />
               ) : (
-                <Text style={styles.folderActionLabel}>Change</Text>
+                <Text style={styles.folderActionLabel}>Add Folder</Text>
               )}
             </Pressable>
-            <Pressable
-              style={[
-                styles.folderAction,
-                (busy || refreshing) && styles.disabled,
-              ]}
-              onPress={handleCloseFolder}
-              disabled={busy || refreshing}
-              accessibilityRole="button"
-              accessibilityLabel="Close folder"
-            >
-              <Text style={styles.folderActionLabel}>Close</Text>
-            </Pressable>
           </View>
+
+          {notice ? (
+            <View style={styles.noticeBanner}>
+              <Text style={styles.noticeBannerText}>{notice}</Text>
+              <Pressable
+                onPress={dismissNotice}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="Dismiss message"
+              >
+                <Text style={styles.bannerDismiss}>✕</Text>
+              </Pressable>
+            </View>
+          ) : null}
 
           {bannerMessage ? (
             <View style={styles.banner}>
@@ -528,12 +601,22 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: "600",
   },
-  noticeText: {
+  noticeBanner: {
+    alignSelf: "stretch",
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#3A3324",
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: "#3A3A3D",
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  noticeBannerText: {
+    flex: 1,
     color: "#E5C07B",
     fontSize: 12,
-    lineHeight: 18,
-    textAlign: "center",
-    marginTop: 16,
+    lineHeight: 16,
+    marginRight: 8,
   },
   folderBar: {
     flexDirection: "row",
@@ -576,6 +659,44 @@ const styles = StyleSheet.create({
     color: "#D4D4D4",
     fontSize: 11,
     fontWeight: "600",
+  },
+  rootRow: {
+    backgroundColor: "#2A2D2E",
+    minHeight: 32,
+    paddingRight: 6,
+  },
+  rootToggle: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    alignSelf: "stretch",
+  },
+  rootTogglePressed: {
+    opacity: 0.7,
+  },
+  rootChevron: {
+    width: 16,
+    color: "#A0A0A0",
+    fontSize: 11,
+    marginRight: 2,
+  },
+  rootName: {
+    flex: 1,
+    color: "#F0F0F0",
+    fontSize: 12,
+    fontWeight: "700",
+    letterSpacing: 0.2,
+  },
+  rootRemoveButton: {
+    width: 24,
+    height: 24,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 5,
+  },
+  rootRemoveLabel: {
+    color: "#9A9A9A",
+    fontSize: 11,
   },
   banner: {
     flexDirection: "row",

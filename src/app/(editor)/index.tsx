@@ -157,12 +157,15 @@ export default function EditorScreen() {
     setStatus(null);
     setBusy(true);
     try {
+      const previousCount = workspaceExplorerStore.getState().folders.length;
       await workspaceExplorerStore.getState().chooseFolder();
       const explorer = workspaceExplorerStore.getState();
-      if (explorer.folder) {
+      if (explorer.folders.length > previousCount) {
         navigation.openDrawer();
       } else if (explorer.error) {
         setStatus({ kind: "error", message: explorer.error });
+      } else if (explorer.notice) {
+        setStatus({ kind: "info", message: explorer.notice });
       }
     } finally {
       setBusy(false);

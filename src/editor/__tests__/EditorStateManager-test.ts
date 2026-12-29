@@ -537,6 +537,72 @@ describe("EditorStateManager syntax cache and polling", () => {
   });
 });
 
+describe("EditorStateManager scrollToCursor", () => {
+  function setupScroll(content: string) {
+    const { manager } = setup(content);
+    manager.setViewport(400, 400);
+    manager.setCharWidth(8);
+    return manager;
+  }
+
+  test("does not scroll vertically while the cursor is inside the top 75%", () => {
+    const lines = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join("\n");
+    const manager = setupScroll(lines);
+    manager.scrollOffset = { x: 0, y: 100 };
+    const animate = jest.spyOn(manager, "animateScrollTo");
+
+    // Line 19 starts at 368px (doc) -> 268px visible; bottom at 288px, inside 0..300px.
+    const lastY = () => animate.mock.calls.at(-1)?.[1];
+
+    manager.setCursor(19, 0);
+    manager.scrollToCursor();
+    expect(lastY()).toBe(100);
+
+    // Typing/typewriter does not scroll either while inside the safe area.
+    manager.setKeyboardMetrics(true, 0);
+    manager.insertAtCursor("x");
+    expect(lastY()).toBe(100);
+  });
+
+  test("scrolls when the cursor leaves the safe area below or above", () => {
+    const lines = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join("\n");
+    const manager = setupScroll(lines);
+    manager.scrollOffset = { x: 0, y: 100 };
+    const animate = jest.spyOn(manager, "animateScrollTo");
+
+    const lastY = () => animate.mock.calls.at(-1)?.[1];
+
+    // Line 20 bottom is 408px -> 308px visible, past the 300px safe bottom.
+    manager.setCursor(20, 0);
+    manager.scrollToCursor();
+    expect(lastY()).toBe(108);
+
+    // Cursor above the viewport top scrolls back to its line.
+    manager.scrollOffset = { x: 0, y: 300 };
+    manager.setCursor(10, 0);
+    manager.scrollToCursor();
+    expect(lastY()).toBe(188);
+  });
+
+  test("centers via typewriter/forceCenter only when outside the safe area", () => {
+    const lines = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join("\n");
+    const manager = setupScroll(lines);
+    manager.scrollOffset = { x: 0, y: 100 };
+    const animate = jest.spyOn(manager, "animateScrollTo");
+
+    const lastY = () => animate.mock.calls.at(-1)?.[1];
+
+    manager.setCursor(19, 0);
+    manager.scrollToCursor(true);
+    expect(lastY()).toBe(100);
+
+    manager.setCursor(30, 0);
+    // cursorY=588, lineHeight=20, visibleHeight=400, center target = 588 - 200 + 10 = 398
+    manager.scrollToCursor(true);
+    expect(lastY()).toBe(398);
+  });
+});
+
 describe("EditorStateManager floating menu", () => {
   function setupMenu(): { manager: EditorStateManager; engine: FakeEditorEngine } {
     const { manager, engine } = setup("0123456789\nsecond\nthird\nfourth\nfifth");

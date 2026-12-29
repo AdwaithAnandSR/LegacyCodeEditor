@@ -1,21 +1,25 @@
 import { flattenWorkspaceTree, type WorkspaceTreeInput } from "../workspaceTree";
-import type { WorkspaceEntry } from "../workspaceFiles";
+import type { WorkspaceEntry, WorkspaceFolder } from "../workspaceFiles";
 
-const ROOT = "content://tree/primary%3AProject";
+const ROOT_URI = "content://tree/primary%3AProject";
+const OTHER_ROOT_URI = "content://tree/primary%3AOther";
+const ROOT: WorkspaceFolder = { uri: ROOT_URI, name: "Project" };
+const OTHER_ROOT: WorkspaceFolder = { uri: OTHER_ROOT_URI, name: "Other" };
 
-function dir(name: string, parent = ROOT, path = name): WorkspaceEntry {
+function dir(name: string, parent = ROOT_URI, path = name): WorkspaceEntry {
   return { uri: `${parent}/dir/${path}`, name, isDirectory: true };
 }
 
-function file(name: string, parent = ROOT): WorkspaceEntry {
+function file(name: string, parent = ROOT_URI): WorkspaceEntry {
   return { uri: `${parent}/file/${name}`, name, isDirectory: false };
 }
 
 function makeInput(overrides: Partial<WorkspaceTreeInput> = {}): WorkspaceTreeInput {
   return {
-    rootUri: ROOT,
+    folders: [ROOT],
     entriesByDir: {},
     expandedDirs: {},
+    collapsedRoots: {},
     loadingDirs: {},
     errorByDir: {},
     ...overrides,
@@ -23,25 +27,38 @@ function makeInput(overrides: Partial<WorkspaceTreeInput> = {}): WorkspaceTreeIn
 }
 
 describe("flattenWorkspaceTree", () => {
-  test("returns no rows without a root or before the root is loaded", () => {
-    expect(flattenWorkspaceTree(makeInput({ rootUri: null }))).toEqual([]);
-    expect(flattenWorkspaceTree(makeInput())).toEqual([]);
+  test("returns only root rows without folders or loaded entries", () => {
+    expect(flattenWorkspaceTree(makeInput({ folders: [] }))).toEqual([]);
+    expect(flattenWorkspaceTree(makeInput())).toEqual([
+      { key: `root:${ROOT_URI}`, kind: "root", depth: 0, folder: ROOT },
+    ]);
   });
 
   test("flattens visible entries depth-first and hides collapsed children", () => {
-    const src = dir("src", ROOT, "src");
+    const src = dir("src", ROOT_URI, "src");
     const utils = dir("utils", src.uri, "src/utils");
     const index = file("index.ts", src.uri);
     const readme = file("README.md");
     const entriesByDir: Record<string, WorkspaceEntry[]> = {
-      [ROOT]: [src, readme],
+      [ROOT_URI]: [src, readme],
       [src.uri]: [utils, index],
       [utils.uri]: [file("math.ts", utils.uri)],
     };
 
     expect(flattenWorkspaceTree(makeInput({ entriesByDir }))).toEqual([
-      { key: src.uri, kind: "entry", depth: 0, entry: src },
-      { key: readme.uri, kind: "entry", depth: 0, entry: readme },
+      { key: `root:${ROOT_URI}`, kind: "root", depth: 0, folder: ROOT },
+      {
+        key: `${ROOT_URI}:entry:${src.uri}`,
+        kind: "entry",
+        depth: 1,
+        entry: src,
+      },
+      {
+        key: `${ROOT_URI}:entry:${readme.uri}`,
+        kind: "entry",
+        depth: 1,
+        entry: readme,
+      },
     ]);
 
     expect(
@@ -49,10 +66,31 @@ describe("flattenWorkspaceTree", () => {
         makeInput({ entriesByDir, expandedDirs: { [src.uri]: true } }),
       ),
     ).toEqual([
-      { key: src.uri, kind: "entry", depth: 0, entry: src },
-      { key: utils.uri, kind: "entry", depth: 1, entry: utils },
-      { key: index.uri, kind: "entry", depth: 1, entry: index },
-      { key: readme.uri, kind: "entry", depth: 0, entry: readme },
+      { key: `root:${ROOT_URI}`, kind: "root", depth: 0, folder: ROOT },
+      {
+        key: `${ROOT_URI}:entry:${src.uri}`,
+        kind: "entry",
+        depth: 1,
+        entry: src,
+      },
+      {
+        key: `${ROOT_URI}:entry:${utils.uri}`,
+        kind: "entry",
+        depth: 2,
+        entry: utils,
+      },
+      {
+        key: `${ROOT_URI}:entry:${index.uri}`,
+        kind: "entry",
+        depth: 2,
+        entry: index,
+      },
+      {
+        key: `${ROOT_URI}:entry:${readme.uri}`,
+        kind: "entry",
+        depth: 1,
+        entry: readme,
+      },
     ]);
 
     expect(
@@ -61,26 +99,33 @@ describe("flattenWorkspaceTree", () => {
           entriesByDir,
           expandedDirs: { [src.uri]: true, [utils.uri]: true },
         }),
-      ).map((row) => [row.depth, row.kind === "entry" ? row.entry.name : row.kind]),
+      ).map((row) =>
+        row.kind === "entry"
+          ? [row.depth, row.entry.name]
+          : row.kind === "root"
+            ? [row.depth, row.folder.name]
+            : [row.depth, row.kind],
+      ),
     ).toEqual([
-      [0, "src"],
-      [1, "utils"],
-      [2, "math.ts"],
-      [1, "index.ts"],
-      [0, "README.md"],
+      [0, "Project"],
+      [1, "src"],
+      [2, "utils"],
+      [3, "math.ts"],
+      [2, "index.ts"],
+      [1, "README.md"],
     ]);
   });
 
   test("shows placeholders for empty folders and errors after the folder row", () => {
-    const emptyDir = dir("empty", ROOT, "empty");
-    const brokenDir = dir("broken", ROOT, "broken");
-    const loadingDir = dir("loading", ROOT, "loading");
-    const pendingDir = dir("pending", ROOT, "pending");
+    const emptyDir = dir("empty", ROOT_URI, "empty");
+    const brokenDir = dir("broken", ROOT_URI, "broken");
+    const loadingDir = dir("loading", ROOT_URI, "loading");
+    const pendingDir = dir("pending", ROOT_URI, "pending");
 
     const rows = flattenWorkspaceTree(
       makeInput({
         entriesByDir: {
-          [ROOT]: [emptyDir, brokenDir, loadingDir, pendingDir],
+          [ROOT_URI]: [emptyDir, brokenDir, loadingDir, pendingDir],
           [emptyDir.uri]: [],
           [brokenDir.uri]: [file("hidden.ts", brokenDir.uri)],
         },
@@ -96,18 +141,112 @@ describe("flattenWorkspaceTree", () => {
     );
 
     expect(rows).toEqual([
-      { key: emptyDir.uri, kind: "entry", depth: 0, entry: emptyDir },
-      { key: `empty:${emptyDir.uri}`, kind: "empty", depth: 1, uri: emptyDir.uri },
-      { key: brokenDir.uri, kind: "entry", depth: 0, entry: brokenDir },
+      { key: `root:${ROOT_URI}`, kind: "root", depth: 0, folder: ROOT },
       {
-        key: `error:${brokenDir.uri}`,
-        kind: "error",
+        key: `${ROOT_URI}:entry:${emptyDir.uri}`,
+        kind: "entry",
         depth: 1,
+        entry: emptyDir,
+      },
+      {
+        key: `${ROOT_URI}:empty:${emptyDir.uri}`,
+        kind: "empty",
+        depth: 2,
+        uri: emptyDir.uri,
+      },
+      {
+        key: `${ROOT_URI}:entry:${brokenDir.uri}`,
+        kind: "entry",
+        depth: 1,
+        entry: brokenDir,
+      },
+      {
+        key: `${ROOT_URI}:error:${brokenDir.uri}`,
+        kind: "error",
+        depth: 2,
         uri: brokenDir.uri,
         message: "Permission denied",
       },
-      { key: loadingDir.uri, kind: "entry", depth: 0, entry: loadingDir },
-      { key: pendingDir.uri, kind: "entry", depth: 0, entry: pendingDir },
+      {
+        key: `${ROOT_URI}:entry:${loadingDir.uri}`,
+        kind: "entry",
+        depth: 1,
+        entry: loadingDir,
+      },
+      {
+        key: `${ROOT_URI}:entry:${pendingDir.uri}`,
+        kind: "entry",
+        depth: 1,
+        entry: pendingDir,
+      },
+    ]);
+  });
+
+  test("renders multiple roots with scoped keys and placeholders", () => {
+    const readme = file("README.md");
+
+    const rows = flattenWorkspaceTree(
+      makeInput({
+        folders: [ROOT, OTHER_ROOT],
+        entriesByDir: {
+          [ROOT_URI]: [readme],
+          [OTHER_ROOT_URI]: [],
+        },
+      }),
+    );
+
+    expect(rows.map((row) => [row.kind, row.depth, row.key])).toEqual([
+      ["root", 0, `root:${ROOT_URI}`],
+      ["entry", 1, `${ROOT_URI}:entry:${readme.uri}`],
+      ["root", 0, `root:${OTHER_ROOT_URI}`],
+      ["empty", 1, `${OTHER_ROOT_URI}:empty:${OTHER_ROOT_URI}`],
+    ]);
+  });
+
+  test("shows root listing errors beneath the root row", () => {
+    const rows = flattenWorkspaceTree(
+      makeInput({
+        errorByDir: { [ROOT_URI]: "Permission denied" },
+      }),
+    );
+
+    expect(rows).toEqual([
+      { key: `root:${ROOT_URI}`, kind: "root", depth: 0, folder: ROOT },
+      {
+        key: `${ROOT_URI}:error:${ROOT_URI}`,
+        kind: "error",
+        depth: 1,
+        uri: ROOT_URI,
+        message: "Permission denied",
+      },
+    ]);
+  });
+
+  test("hides children, placeholders, and errors for collapsed roots", () => {
+    const src = dir("src");
+    const readme = file("README.md");
+
+    const rows = flattenWorkspaceTree(
+      makeInput({
+        folders: [ROOT, OTHER_ROOT],
+        entriesByDir: {
+          [ROOT_URI]: [src, readme],
+        },
+        collapsedRoots: { [ROOT_URI]: true },
+        errorByDir: { [OTHER_ROOT_URI]: "Permission denied" },
+      }),
+    );
+
+    expect(rows).toEqual([
+      { key: `root:${ROOT_URI}`, kind: "root", depth: 0, folder: ROOT },
+      { key: `root:${OTHER_ROOT_URI}`, kind: "root", depth: 0, folder: OTHER_ROOT },
+      {
+        key: `${OTHER_ROOT_URI}:error:${OTHER_ROOT_URI}`,
+        kind: "error",
+        depth: 1,
+        uri: OTHER_ROOT_URI,
+        message: "Permission denied",
+      },
     ]);
   });
 });

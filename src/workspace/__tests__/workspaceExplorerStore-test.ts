@@ -36,9 +36,9 @@ function makeDeps(
     pickFolder: jest.fn(async () => null),
     listDirectory: jest.fn(async () => []),
     isFolderAccessible: jest.fn(() => true),
-    readFolder: jest.fn(() => null),
-    writeFolder: jest.fn(),
-    clearFolder: jest.fn(),
+    readFolders: jest.fn(() => []),
+    writeFolders: jest.fn(),
+    clearFolders: jest.fn(),
     ...overrides,
   };
 }
@@ -83,14 +83,14 @@ describe("workspace explorer initialization", () => {
     await store.getState().initialize();
 
     expect(store.getState()).toMatchObject({
-      folder: null,
+      folders: [],
       entriesByDir: {},
       initialized: true,
       initializing: false,
       notice: null,
       error: null,
     });
-    expect(deps.readFolder).toHaveBeenCalledTimes(1);
+    expect(deps.readFolders).toHaveBeenCalledTimes(1);
     expect(deps.isFolderAccessible).not.toHaveBeenCalled();
     expect(deps.listDirectory).not.toHaveBeenCalled();
   });
@@ -98,7 +98,7 @@ describe("workspace explorer initialization", () => {
   test("restores the persisted folder and lists its root once", async () => {
     const rootEntries = [dirEntry("src"), fileEntry("README.md")];
     const deps = makeDeps({
-      readFolder: jest.fn(() => ROOT),
+      readFolders: jest.fn(() => [ROOT]),
       listDirectory: jest.fn(async () => rootEntries),
     });
     const store = createWorkspaceExplorerStore(deps);
@@ -106,7 +106,7 @@ describe("workspace explorer initialization", () => {
     await store.getState().initialize();
 
     expect(store.getState()).toMatchObject({
-      folder: ROOT,
+      folders: [ROOT],
       entriesByDir: { [ROOT.uri]: rootEntries },
       expandedDirs: {},
       errorByDir: {},
@@ -118,22 +118,45 @@ describe("workspace explorer initialization", () => {
 
     await store.getState().initialize();
     expect(deps.listDirectory).toHaveBeenCalledTimes(1);
-    expect(deps.readFolder).toHaveBeenCalledTimes(1);
+    expect(deps.readFolders).toHaveBeenCalledTimes(1);
+  });
+
+  test("restores multiple persisted folders and lists every root", async () => {
+    const rootEntries = [fileEntry("main.ts")];
+    const otherEntries = [fileEntry("lib.ts", OTHER_ROOT.uri)];
+    const deps = makeDeps({
+      readFolders: jest.fn(() => [ROOT, OTHER_ROOT]),
+      listDirectory: jest.fn(async (uri) =>
+        uri === ROOT.uri ? rootEntries : otherEntries,
+      ),
+    });
+    const store = createWorkspaceExplorerStore(deps);
+
+    await store.getState().initialize();
+
+    expect(store.getState().folders).toEqual([ROOT, OTHER_ROOT]);
+    expect(store.getState().entriesByDir).toEqual({
+      [ROOT.uri]: rootEntries,
+      [OTHER_ROOT.uri]: otherEntries,
+    });
+    expect(deps.listDirectory).toHaveBeenCalledWith(ROOT.uri);
+    expect(deps.listDirectory).toHaveBeenCalledWith(OTHER_ROOT.uri);
+    expect(deps.writeFolders).not.toHaveBeenCalled();
   });
 
   test("clears stale folder access and explains why", async () => {
     const deps = makeDeps({
-      readFolder: jest.fn(() => ROOT),
+      readFolders: jest.fn(() => [ROOT]),
       isFolderAccessible: jest.fn(() => false),
     });
     const store = createWorkspaceExplorerStore(deps);
 
     await store.getState().initialize();
 
-    expect(deps.clearFolder).toHaveBeenCalledTimes(1);
+    expect(deps.clearFolders).toHaveBeenCalledTimes(1);
     expect(deps.listDirectory).not.toHaveBeenCalled();
     expect(store.getState()).toMatchObject({
-      folder: null,
+      folders: [],
       entriesByDir: {},
       initializing: false,
       initialized: true,
@@ -141,9 +164,9 @@ describe("workspace explorer initialization", () => {
     expect(store.getState().notice).toContain("no longer available");
   });
 
-  test("clears the folder when restoring its listing fails", async () => {
+  test("clears persisted folders when restoring their listings fails", async () => {
     const deps = makeDeps({
-      readFolder: jest.fn(() => ROOT),
+      readFolders: jest.fn(() => [ROOT]),
       listDirectory: jest.fn(async () => {
         throw new Error("Permission denied");
       }),
@@ -152,9 +175,9 @@ describe("workspace explorer initialization", () => {
 
     await store.getState().initialize();
 
-    expect(deps.clearFolder).toHaveBeenCalledTimes(1);
+    expect(deps.clearFolders).toHaveBeenCalledTimes(1);
     expect(store.getState()).toMatchObject({
-      folder: null,
+      folders: [],
       entriesByDir: {},
       initializing: false,
       initialized: true,
@@ -162,6 +185,29 @@ describe("workspace explorer initialization", () => {
     expect(store.getState().notice).toBe(
       "Could not restore the folder: Permission denied",
     );
+  });
+
+  test("keeps restorable folders and drops unavailable ones", async () => {
+    const rootEntries = [fileEntry("main.ts")];
+    const deps = makeDeps({
+      readFolders: jest.fn(() => [ROOT, OTHER_ROOT]),
+      listDirectory: jest.fn(async (uri) => {
+        if (uri === OTHER_ROOT.uri) throw new Error("Permission denied");
+        return rootEntries;
+      }),
+    });
+    const store = createWorkspaceExplorerStore(deps);
+
+    await store.getState().initialize();
+
+    expect(deps.writeFolders).toHaveBeenCalledWith([ROOT]);
+    expect(deps.clearFolders).not.toHaveBeenCalled();
+    expect(store.getState()).toMatchObject({
+      folders: [ROOT],
+      entriesByDir: { [ROOT.uri]: rootEntries },
+      initializing: false,
+      notice: "Could not restore 1 folder: Permission denied",
+    });
   });
 });
 
@@ -175,10 +221,10 @@ describe("workspace explorer folder selection", () => {
 
     await store.getState().chooseFolder();
 
-    expect(deps.writeFolder).toHaveBeenCalledWith(ROOT);
+    expect(deps.writeFolders).toHaveBeenCalledWith([ROOT]);
     expect(deps.listDirectory).toHaveBeenCalledWith(ROOT.uri);
     expect(store.getState()).toMatchObject({
-      folder: ROOT,
+      folders: [ROOT],
       entriesByDir: { [ROOT.uri]: rootEntries },
       expandedDirs: {},
       loadingDirs: {},
@@ -190,6 +236,47 @@ describe("workspace explorer folder selection", () => {
     });
   });
 
+  test("adds another folder while keeping existing folders and tree state", async () => {
+    const deps = makeDeps();
+    const src = dirEntry("src");
+    const store = await setupChosenFolder(deps, [src]);
+    jest.mocked(deps.listDirectory).mockResolvedValue([fileEntry("index.ts", src.uri)]);
+    await store.getState().toggleDirectory(src.uri);
+    expect(store.getState().expandedDirs[src.uri]).toBe(true);
+
+    const otherEntries = [fileEntry("main.ts", OTHER_ROOT.uri)];
+    jest.mocked(deps.pickFolder).mockResolvedValue(OTHER_ROOT);
+    jest.mocked(deps.listDirectory).mockResolvedValue(otherEntries);
+
+    await store.getState().chooseFolder();
+
+    expect(deps.writeFolders).toHaveBeenLastCalledWith([ROOT, OTHER_ROOT]);
+    expect(store.getState()).toMatchObject({
+      folders: [ROOT, OTHER_ROOT],
+      entriesByDir: {
+        [ROOT.uri]: [src],
+        [src.uri]: [fileEntry("index.ts", src.uri)],
+        [OTHER_ROOT.uri]: otherEntries,
+      },
+      expandedDirs: { [src.uri]: true },
+      errorByDir: {},
+    });
+  });
+
+  test("does not add the same folder twice", async () => {
+    const deps = makeDeps();
+    const rootEntries = [fileEntry("main.ts")];
+    const store = await setupChosenFolder(deps, rootEntries);
+    const listDirectory = jest.mocked(deps.listDirectory);
+
+    await store.getState().chooseFolder();
+
+    expect(store.getState().notice).toBe("That folder is already open.");
+    expect(store.getState().folders).toEqual([ROOT]);
+    expect(deps.writeFolders).toHaveBeenCalledTimes(1);
+    expect(listDirectory).toHaveBeenCalledTimes(1);
+  });
+
   test("stays quiet when the picker is canceled", async () => {
     const deps = makeDeps();
     jest.mocked(deps.pickFolder).mockResolvedValue(null);
@@ -198,12 +285,12 @@ describe("workspace explorer folder selection", () => {
     await store.getState().chooseFolder();
 
     expect(store.getState()).toMatchObject({
-      folder: null,
+      folders: [],
       busy: false,
       error: null,
       entriesByDir: {},
     });
-    expect(deps.writeFolder).not.toHaveBeenCalled();
+    expect(deps.writeFolders).not.toHaveBeenCalled();
     expect(deps.listDirectory).not.toHaveBeenCalled();
   });
 
@@ -215,14 +302,14 @@ describe("workspace explorer folder selection", () => {
     await store.getState().chooseFolder();
 
     expect(store.getState()).toMatchObject({
-      folder: null,
+      folders: [],
       busy: false,
       error: "picker crashed",
     });
-    expect(deps.writeFolder).not.toHaveBeenCalled();
+    expect(deps.writeFolders).not.toHaveBeenCalled();
   });
 
-  test("reports listing failures without replacing the current folder", async () => {
+  test("reports listing failures without replacing current folders", async () => {
     const deps = makeDeps();
     const store = await setupChosenFolder(deps, [fileEntry("one.ts")]);
     const previousEntries = store.getState().entriesByDir;
@@ -233,35 +320,12 @@ describe("workspace explorer folder selection", () => {
     await store.getState().chooseFolder();
 
     expect(store.getState()).toMatchObject({
-      folder: ROOT,
+      folders: [ROOT],
       entriesByDir: previousEntries,
       busy: false,
       error: "Permission denied",
     });
-    expect(deps.writeFolder).toHaveBeenCalledTimes(1);
-  });
-
-  test("resets tree state when switching folders", async () => {
-    const deps = makeDeps();
-    const src = dirEntry("src");
-    const store = await setupChosenFolder(deps, [src]);
-    jest.mocked(deps.listDirectory).mockResolvedValue([fileEntry("index.ts", src.uri)]);
-    await store.getState().toggleDirectory(src.uri);
-    expect(store.getState().expandedDirs[src.uri]).toBe(true);
-
-    jest.mocked(deps.pickFolder).mockResolvedValue(OTHER_ROOT);
-    jest.mocked(deps.listDirectory).mockResolvedValue([fileEntry("main.ts", OTHER_ROOT.uri)]);
-
-    await store.getState().chooseFolder();
-
-    expect(store.getState()).toMatchObject({
-      folder: OTHER_ROOT,
-      entriesByDir: {
-        [OTHER_ROOT.uri]: [fileEntry("main.ts", OTHER_ROOT.uri)],
-      },
-      expandedDirs: {},
-      errorByDir: {},
-    });
+    expect(deps.writeFolders).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -412,7 +476,51 @@ describe("workspace explorer refresh", () => {
     expect(listDirectory).not.toHaveBeenCalledWith(assets.uri);
   });
 
-  test("keeps current state when refreshing the root fails", async () => {
+  test("refreshes every open root and preserves expanded branches in each", async () => {
+    const rootSrc = dirEntry("src", ROOT.uri);
+    const rootFile = fileEntry("main.ts", ROOT.uri);
+    const otherSrc = dirEntry("lib", OTHER_ROOT.uri);
+    const otherFile = fileEntry("index.ts", OTHER_ROOT.uri);
+    let includeNewFiles = false;
+
+    const deps = makeDeps();
+    const listDirectory = jest.mocked(deps.listDirectory);
+    listDirectory.mockImplementation(async (uri) => {
+      if (uri === ROOT.uri) {
+        return includeNewFiles ? [rootSrc, rootFile, fileEntry("new.ts")] : [rootSrc, rootFile];
+      }
+      if (uri === rootSrc.uri) return [fileEntry("child.ts", rootSrc.uri)];
+      if (uri === OTHER_ROOT.uri) return [otherSrc, otherFile];
+      if (uri === otherSrc.uri) return [fileEntry("utils.ts", otherSrc.uri)];
+      return [];
+    });
+    jest.mocked(deps.pickFolder)
+      .mockResolvedValueOnce(ROOT)
+      .mockResolvedValueOnce(OTHER_ROOT);
+    const store = createWorkspaceExplorerStore(deps);
+
+    await store.getState().chooseFolder();
+    await store.getState().chooseFolder();
+    await store.getState().toggleDirectory(rootSrc.uri);
+    await store.getState().toggleDirectory(otherSrc.uri);
+
+    includeNewFiles = true;
+    await store.getState().refresh();
+
+    expect(store.getState().expandedDirs).toEqual({
+      [rootSrc.uri]: true,
+      [otherSrc.uri]: true,
+    });
+    expect(store.getState().entriesByDir[ROOT.uri]).toContainEqual(fileEntry("new.ts"));
+    expect(store.getState().entriesByDir[rootSrc.uri]).toEqual([
+      fileEntry("child.ts", rootSrc.uri),
+    ]);
+    expect(store.getState().entriesByDir[otherSrc.uri]).toEqual([
+      fileEntry("utils.ts", otherSrc.uri),
+    ]);
+  });
+
+  test("keeps current state when refreshing a root fails", async () => {
     const deps = makeDeps();
     const src = dirEntry("src");
     const store = await setupChosenFolder(deps, [src]);
@@ -425,7 +533,7 @@ describe("workspace explorer refresh", () => {
 
     const state = store.getState();
     expect(state).toMatchObject({
-      folder: ROOT,
+      folders: [ROOT],
       refreshing: false,
       error: "Device offline",
     });
@@ -455,16 +563,81 @@ describe("workspace explorer refresh", () => {
   });
 });
 
+describe("workspace explorer root folding", () => {
+  test("toggles a root collapsed state and ignores unknown roots", async () => {
+    const deps = makeDeps();
+    const store = await setupChosenFolder(deps, [dirEntry("src")]);
+
+    expect(store.getState().collapsedRoots).toEqual({});
+
+    store.getState().toggleRoot(ROOT.uri);
+    expect(store.getState().collapsedRoots).toEqual({ [ROOT.uri]: true });
+
+    store.getState().toggleRoot("content://tree/unknown");
+    expect(store.getState().collapsedRoots).toEqual({ [ROOT.uri]: true });
+
+    store.getState().toggleRoot(ROOT.uri);
+    expect(store.getState().collapsedRoots).toEqual({});
+  });
+
+  test("preserves collapsed roots across refresh and clears them on removal", async () => {
+    const deps = makeDeps();
+    const store = await setupChosenFolder(deps, [fileEntry("main.ts")]);
+    jest.mocked(deps.pickFolder).mockResolvedValue(OTHER_ROOT);
+    jest.mocked(deps.listDirectory).mockResolvedValue([fileEntry("lib.ts", OTHER_ROOT.uri)]);
+    await store.getState().chooseFolder();
+
+    store.getState().toggleRoot(ROOT.uri);
+    await store.getState().refresh();
+    expect(store.getState().collapsedRoots).toEqual({ [ROOT.uri]: true });
+
+    store.getState().removeFolder(ROOT.uri);
+    expect(store.getState().collapsedRoots).toEqual({});
+  });
+});
+
 describe("workspace explorer cleanup and stale requests", () => {
-  test("closeFolder clears explorer state and persisted folder", async () => {
+  test("removeFolder clears only the removed folder's state and persists the rest", async () => {
+    const deps = makeDeps();
+    const src = dirEntry("src");
+    const otherEntries = [fileEntry("lib.ts", OTHER_ROOT.uri)];
+    const store = await setupChosenFolder(deps, [src]);
+    const rootChild = fileEntry("index.ts", src.uri);
+    jest.mocked(deps.listDirectory).mockImplementation(async (uri) =>
+      uri === src.uri ? [rootChild] : [],
+    );
+    await store.getState().toggleDirectory(src.uri);
+
+    jest.mocked(deps.pickFolder).mockResolvedValue(OTHER_ROOT);
+    jest.mocked(deps.listDirectory).mockResolvedValue(otherEntries);
+    await store.getState().chooseFolder();
+
+    store.getState().removeFolder(ROOT.uri);
+
+    expect(deps.writeFolders).toHaveBeenLastCalledWith([OTHER_ROOT]);
+    expect(deps.clearFolders).not.toHaveBeenCalled();
+    expect(store.getState()).toMatchObject({
+      folders: [OTHER_ROOT],
+      entriesByDir: { [OTHER_ROOT.uri]: otherEntries },
+      expandedDirs: {},
+      loadingDirs: {},
+      errorByDir: {},
+    });
+
+    store.getState().removeFolder(OTHER_ROOT.uri);
+    expect(deps.clearFolders).toHaveBeenCalledTimes(1);
+    expect(store.getState().folders).toEqual([]);
+  });
+
+  test("closeFolder clears explorer state and persisted folders", async () => {
     const deps = makeDeps();
     const store = await setupChosenFolder(deps, [dirEntry("src")]);
 
     store.getState().closeFolder();
 
-    expect(deps.clearFolder).toHaveBeenCalledTimes(1);
+    expect(deps.clearFolders).toHaveBeenCalledTimes(1);
     expect(store.getState()).toMatchObject({
-      folder: null,
+      folders: [],
       entriesByDir: {},
       expandedDirs: {},
       loadingDirs: {},
@@ -491,9 +664,9 @@ describe("workspace explorer cleanup and stale requests", () => {
     listing.resolve([fileEntry("stale.ts")]);
     await choosing;
 
-    expect(deps.writeFolder).not.toHaveBeenCalled();
+    expect(deps.writeFolders).not.toHaveBeenCalled();
     expect(store.getState()).toMatchObject({
-      folder: null,
+      folders: [],
       entriesByDir: {},
       busy: false,
       error: null,
@@ -514,7 +687,28 @@ describe("workspace explorer cleanup and stale requests", () => {
     await expanding;
 
     expect(store.getState()).toMatchObject({
-      folder: null,
+      folders: [],
+      entriesByDir: {},
+      expandedDirs: {},
+      loadingDirs: {},
+    });
+  });
+
+  test("dropping a directory listing after its folder is removed", async () => {
+    const deps = makeDeps();
+    const src = dirEntry("src");
+    const store = await setupChosenFolder(deps, [src]);
+
+    const listing = deferred<WorkspaceEntry[]>();
+    jest.mocked(deps.listDirectory).mockReturnValue(listing.promise);
+    const expanding = store.getState().toggleDirectory(src.uri);
+
+    store.getState().removeFolder(ROOT.uri);
+    listing.resolve([fileEntry("stale.ts", src.uri)]);
+    await expanding;
+
+    expect(store.getState()).toMatchObject({
+      folders: [],
       entriesByDir: {},
       expandedDirs: {},
       loadingDirs: {},
@@ -534,7 +728,7 @@ describe("workspace explorer cleanup and stale requests", () => {
     await refreshing;
 
     expect(store.getState()).toMatchObject({
-      folder: null,
+      folders: [],
       entriesByDir: {},
       refreshing: false,
     });

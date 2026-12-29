@@ -2090,25 +2090,35 @@ export class EditorStateManager {
     const cursorY = contentPaddingTop + (this.cursorLine - 1) * lineHeight;
     
     // --- Y Scrolling Math ---
-    let targetY = base.y;
+    // Treat the top 75% of the visible viewport as the safe area for the
+    // cursor. Only scroll vertically once the cursor leaves that area.
+    const CURSOR_VIEWPORT_RATIO = 0.75;
     const visibleHeight = Math.max(1, this.viewport.height - this.keyboardHeight);
     const viewTop = base.y;
-    const viewBottom = viewTop + visibleHeight;
-    
-    // Only apply typewriter centering if keyboard is visible, we are typing (not tapping/dragging),
-    // and the cursor goes beyond 50% of the visible screen height.
-    const isBeyond50 = cursorY + lineHeight > viewTop + visibleHeight * 0.5;
-    const shouldCenter = forceCenter || (!preventTypewriter && this.isKeyboardVisible && !this.isDraggingSelection && !this.selection && isBeyond50);
-    
-    if (shouldCenter) {
-      targetY = cursorY - visibleHeight * EDITOR_THEME.typewriterOffset + lineHeight / 2;
-    } else {
-      const SCROLL_MARGIN_Y = 40;
+    const viewBottom = viewTop + visibleHeight * CURSOR_VIEWPORT_RATIO;
+    const cursorBottom = cursorY + lineHeight;
+    const cursorAboveViewport = cursorY < viewTop;
+    const cursorBelowViewport = cursorBottom > viewBottom;
+    const cursorOutsideViewport = cursorAboveViewport || cursorBelowViewport;
 
-      if (cursorY < viewTop + SCROLL_MARGIN_Y) {
-        targetY = cursorY - SCROLL_MARGIN_Y;
-      } else if (cursorY + lineHeight > viewBottom - SCROLL_MARGIN_Y) {
-        targetY = cursorY + lineHeight - visibleHeight + SCROLL_MARGIN_Y;
+    let targetY = base.y;
+    if (cursorOutsideViewport) {
+      // Only apply typewriter centering if keyboard is visible, we are typing
+      // (not tapping/dragging), and the cursor has dropped below the safe area.
+      const shouldCenter =
+        forceCenter ||
+        (!preventTypewriter &&
+          this.isKeyboardVisible &&
+          !this.isDraggingSelection &&
+          !this.selection &&
+          cursorBelowViewport);
+
+      if (shouldCenter) {
+        targetY = cursorY - visibleHeight * EDITOR_THEME.typewriterOffset + lineHeight / 2;
+      } else if (cursorAboveViewport) {
+        targetY = cursorY;
+      } else {
+        targetY = cursorBottom - visibleHeight * CURSOR_VIEWPORT_RATIO;
       }
     }
 
