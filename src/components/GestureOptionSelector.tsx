@@ -197,7 +197,16 @@ export function GestureOptionSelector<T extends string | number>({
     centerFraction.set(
       reduceMotion ? nextCenter : withSpring(nextCenter, SELECTION_SPRING),
     );
-  });
+  }, [
+    options,
+    value,
+    geometry,
+    reduceMotion,
+    selectedIndex,
+    activeIndex,
+    previewIndex,
+    centerFraction,
+  ]);
 
   const handleLayout = useCallback(
     (event: LayoutChangeEvent) => {
