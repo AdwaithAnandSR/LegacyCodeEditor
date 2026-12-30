@@ -137,6 +137,57 @@ export function createManagedEditorGestures({
     stateManager.invalidate();
   };
 
+  const startSelectionOnJS = (x: number, y: number, wasScrolling: boolean) => {
+    state.gestureOwner = 'selection';
+    state.wasScrolling = wasScrolling;
+    stateManager.clearScrollTarget();
+
+    const handle = stateManager.getHandleAt(x, y);
+    if (handle) {
+      stateManager.activeHandle = handle;
+      stateManager.isDraggingSelection = true;
+      return;
+    }
+
+    const pos = stateManager.getLineColumn(x, y);
+    if (
+      stateManager.selection &&
+      stateManager.selection.startLine === stateManager.selection.endLine &&
+      stateManager.selection.startColumn === stateManager.selection.endColumn &&
+      stateManager.selection.startLine === pos.line &&
+      stateManager.selection.startColumn === pos.column
+    ) {
+      return;
+    }
+
+    stateManager.isDraggingSelection = true;
+    stateManager.handleSelectionStart(x, y);
+  };
+
+  const updateSelectionOnJS = (x: number, y: number) => {
+    if (!stateManager.isDraggingSelection) return;
+    if (stateManager.activeHandle) {
+      stateManager.handleHandleDrag(x, y);
+      return;
+    }
+    stateManager.handleSelectionUpdate(x, y);
+  };
+
+  const finishSelectionOnJS = () => {
+    const wasActive =
+      stateManager.isDraggingSelection ||
+      stateManager.activeHandle !== null ||
+      state.gestureOwner === 'selection';
+    stateManager.isDraggingSelection = false;
+    stateManager.activeHandle = null;
+    if (state.gestureOwner === 'selection') {
+      stateManager.handleSelectionEnd();
+      state.gestureOwner = null;
+    } else if (wasActive) {
+      stateManager.invalidate();
+    }
+  };
+
   const handleTapOnJS = (x: number, y: number, wasScrolling: boolean) => {
     state.startedInMenu = stateManager.isPointInFloatingMenu(x, y);
     if (state.startedInMenu) return;
@@ -310,64 +361,28 @@ export function createManagedEditorGestures({
     })
     .minDistance(5);
 
-  // 2. Long-Press Selection Gesture
+  // 2. Long-Press Selection Gesture (UI-thread worklets; JS handles document work)
   const selectionPanGesture = Gesture.Pan()
     .activateAfterLongPress(300)
     .onStart((e) => {
-      state.gestureOwner = 'selection';
-      state.wasScrolling = isScrolling.value || isDecayingX.value || isDecayingY.value;
-      stateManager.clearScrollTarget();
+      "worklet";
+      const wasScrolling =
+        isScrolling.value || isDecayingX.value || isDecayingY.value;
       cancelAnimation(scrollX);
       cancelAnimation(scrollY);
       isDecayingX.value = false;
       isDecayingY.value = false;
       isScrolling.value = false;
-
-      const handle = stateManager.getHandleAt(e.x, e.y);
-      if (handle) {
-        stateManager.activeHandle = handle;
-        stateManager.isDraggingSelection = true;
-        return;
-      }
-
-      const pos = stateManager.getLineColumn(e.x, e.y);
-      if (
-        stateManager.selection &&
-        stateManager.selection.startLine === stateManager.selection.endLine &&
-        stateManager.selection.startColumn === stateManager.selection.endColumn &&
-        stateManager.selection.startLine === pos.line &&
-        stateManager.selection.startColumn === pos.column
-      ) {
-        return;
-      }
-
-      stateManager.isDraggingSelection = true;
-      stateManager.handleSelectionStart(e.x, e.y);
+      runOnJS(startSelectionOnJS)(e.x, e.y, wasScrolling);
     })
     .onUpdate((e) => {
-      if (!stateManager.isDraggingSelection) return;
-
-      if (stateManager.activeHandle) {
-        stateManager.handleHandleDrag(e.x, e.y);
-        return;
-      }
-      stateManager.handleSelectionUpdate(e.x, e.y);
+      "worklet";
+      runOnJS(updateSelectionOnJS)(e.x, e.y);
     })
     .onFinalize(() => {
-      const wasActive =
-        stateManager.isDraggingSelection ||
-        stateManager.activeHandle !== null ||
-        state.gestureOwner === 'selection';
-      stateManager.isDraggingSelection = false;
-      stateManager.activeHandle = null;
-      if (state.gestureOwner === 'selection') {
-        stateManager.handleSelectionEnd();
-        state.gestureOwner = null;
-      } else if (wasActive) {
-        stateManager.invalidate();
-      }
-    })
-    .runOnJS(true);
+      "worklet";
+      runOnJS(finishSelectionOnJS)();
+    });
 
   // 3. Instant Tap Gesture
   const tapGesture = Gesture.Tap()

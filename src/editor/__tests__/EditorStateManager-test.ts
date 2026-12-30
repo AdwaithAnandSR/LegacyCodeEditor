@@ -214,6 +214,31 @@ afterEach(() => {
   setEmojiCells(2);
 });
 
+describe("cursor movement batching", () => {
+  test("moves across multiple graphemes without per-grapheme engine reads", () => {
+    const { manager, engine } = setup("a👨‍👩‍👧‍👦b\nsecond");
+    const getLine = jest.spyOn(engine, "getLine");
+    const getLineLength = jest.spyOn(engine, "getLineLength");
+    manager.setCursor(1, 0);
+
+    getLine.mockClear();
+    getLineLength.mockClear();
+    manager.moveCursorHorizontal(2, true);
+    expect(manager.cursorLine).toBe(1);
+    expect(manager.cursorColumn).toBe(12);
+    expect(getLine).not.toHaveBeenCalled();
+    expect(getLineLength).not.toHaveBeenCalled();
+
+    getLine.mockClear();
+    getLineLength.mockClear();
+    manager.moveCursorHorizontal(2, true);
+    expect(manager.cursorLine).toBe(2);
+    expect(manager.cursorColumn).toBe(0);
+    expect(getLine.mock.calls.length).toBeLessThanOrEqual(1);
+    expect(getLineLength.mock.calls.length).toBeLessThanOrEqual(1);
+  });
+});
+
 describe("editor text and grapheme utilities", () => {
   test("maps columns, tab stops, and cells consistently", () => {
     expect(columnToVisual("a\tb", 3, 2)).toBe(3);

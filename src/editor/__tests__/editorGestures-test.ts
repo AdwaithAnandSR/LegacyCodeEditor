@@ -22,6 +22,7 @@ interface MockGestureEvent {
 interface MockGestureBuilder {
   kind: string;
   handlers: Record<string, MockGestureHandler>;
+  runOnJSCalls: boolean[];
   onBegin(fn: MockGestureHandler): MockGestureBuilder;
   onStart(fn: MockGestureHandler): MockGestureBuilder;
   onUpdate(fn: MockGestureHandler): MockGestureBuilder;
@@ -42,6 +43,7 @@ jest.mock("react-native-gesture-handler", () => {
     const builder: MockGestureBuilder = {
       kind,
       handlers,
+      runOnJSCalls: [],
       onBegin(fn) {
         handlers.onBegin = fn;
         return builder;
@@ -65,7 +67,8 @@ jest.mock("react-native-gesture-handler", () => {
       activateAfterLongPress() {
         return builder;
       },
-      runOnJS() {
+      runOnJS(enabled) {
+        builder.runOnJSCalls.push(enabled);
         return builder;
       },
       minDistance() {
@@ -304,6 +307,7 @@ describe("editor gestures", () => {
       selectionGesture: selection,
     } = setupGestures(state);
 
+    expect(selection.runOnJSCalls).not.toContain(true);
     invoke(selection, "onStart", panEvent({ x: 10, y: 20 }));
     expect(state.gestureOwner).toBe("selection");
     expect(fakeStateManager.handleSelectionStart).toHaveBeenCalledWith(10, 20);

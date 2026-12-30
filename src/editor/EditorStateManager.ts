@@ -1395,39 +1395,133 @@ export class EditorStateManager {
     this.resetBlink();
   }
 
+  /** Move up to `limit` graphemes left within one line using one line load. */
+  private stepCursorLeftOnLine(limit: number, knownLineLen: number | null = null): number {
+    if (limit <= 0 || this.cursorColumn <= 0) return 0;
+    const lineNum = this.cursorLine;
+    const lineLen =
+      knownLineLen ??
+      (this._cachedLineNum === lineNum
+        ? this._cachedLineText.length
+        : this.engine.getLineLength(lineNum));
+
+    if (lineLen <= LONG_LINE_THRESHOLD) {
+      const lineText = this.getLineCached(lineNum);
+      let column = Math.min(this.cursorColumn, lineText.length);
+      let moved = 0;
+      while (moved < limit && column > 0) {
+        column = prevGraphemeColumn(lineText, column);
+        moved += 1;
+      }
+      this.cursorColumn = column;
+      return moved;
+    }
+
+    let moved = 0;
+    while (moved < limit && this.cursorColumn > 0) {
+      const slice = this.getLineSliceAround(lineNum, this.cursorColumn, 64);
+      let local = Math.min(slice.text.length, Math.max(0, this.cursorColumn - slice.startCol));
+      let sliceMoved = 0;
+      while (sliceMoved < limit - moved && local > 0) {
+        local = prevGraphemeColumn(slice.text, local);
+        sliceMoved += 1;
+      }
+      const newColumn = slice.startCol + local;
+      if (sliceMoved > 0 && newColumn < this.cursorColumn) {
+        this.cursorColumn = newColumn;
+        moved += sliceMoved;
+      } else {
+        // Guarantee progress if a slice boundary landed inside a grapheme.
+        this.cursorColumn = Math.max(0, this.cursorColumn - 1);
+        moved += 1;
+      }
+    }
+    return moved;
+  }
+
+  /** Move up to `limit` graphemes right within one line using one line load. */
+  private stepCursorRightOnLine(lineLen: number, limit: number): number {
+    if (limit <= 0 || this.cursorColumn >= lineLen) return 0;
+    const lineNum = this.cursorLine;
+
+    if (lineLen <= LONG_LINE_THRESHOLD) {
+      const lineText = this.getLineCached(lineNum);
+      let column = Math.min(this.cursorColumn, lineText.length);
+      let moved = 0;
+      while (moved < limit && column < lineText.length) {
+        column = nextGraphemeColumn(lineText, column);
+        moved += 1;
+      }
+      this.cursorColumn = column;
+      return moved;
+    }
+
+    let moved = 0;
+    while (moved < limit && this.cursorColumn < lineLen) {
+      const slice = this.getLineSliceAround(lineNum, this.cursorColumn, 64);
+      let local = Math.min(slice.text.length, Math.max(0, this.cursorColumn - slice.startCol));
+      let sliceMoved = 0;
+      while (sliceMoved < limit - moved && local < slice.text.length) {
+        local = nextGraphemeColumn(slice.text, local);
+        sliceMoved += 1;
+      }
+      const newColumn = Math.min(lineLen, slice.startCol + local);
+      if (sliceMoved > 0 && newColumn > this.cursorColumn) {
+        this.cursorColumn = newColumn;
+        moved += sliceMoved;
+      } else {
+        // Guarantee progress if a slice boundary landed inside a grapheme.
+        this.cursorColumn = Math.min(lineLen, this.cursorColumn + 1);
+        moved += 1;
+      }
+    }
+    return moved;
+  }
+
   moveCursorHorizontal(steps: number, skipClearOSBuffer = false) {
     if (this._disposed || steps === 0) return;
     this.selection = null;
     if (steps < 0) {
       let remaining = -steps;
+      let lineLen: number | null = null;
       while (remaining > 0) {
         if (this.cursorColumn > 0) {
-          const slice = this.getLineSliceAround(this.cursorLine, this.cursorColumn, 32);
-          this.cursorColumn = slice.startCol + prevGraphemeColumn(slice.text, this.cursorColumn - slice.startCol);
+          const moved = this.stepCursorLeftOnLine(remaining, lineLen);
+          if (moved === 0) break;
+          remaining -= moved;
+          lineLen = null;
         } else if (this.cursorLine > 1) {
           this.cursorLine--;
-          this.cursorColumn = this.engine.getLineLength(this.cursorLine);
+          lineLen = this.engine.getLineLength(this.cursorLine);
+          this.cursorColumn = lineLen;
+          remaining -= 1;
         } else {
           break;
         }
-        remaining--;
       }
     } else {
       let remaining = steps;
       const totalLines = this.lineCount;
-      let lineLen = this.engine.getLineLength(this.cursorLine);
+      let lineLen =
+        this._cachedLineNum === this.cursorLine
+          ? this._cachedLineText.length
+          : this.engine.getLineLength(this.cursorLine);
       while (remaining > 0) {
         if (this.cursorColumn < lineLen) {
-          const slice = this.getLineSliceAround(this.cursorLine, this.cursorColumn, 32);
-          this.cursorColumn = slice.startCol + nextGraphemeColumn(slice.text, this.cursorColumn - slice.startCol);
+          const moved = this.stepCursorRightOnLine(lineLen, remaining);
+          if (moved === 0) break;
+          remaining -= moved;
         } else if (this.cursorLine < totalLines) {
           this.cursorLine++;
           this.cursorColumn = 0;
-          lineLen = this.engine.getLineLength(this.cursorLine);
+          remaining -= 1;
+          lineLen =
+            this._cachedLineNum === this.cursorLine
+              ? this._cachedLineText.length
+              : this.engine.getLineLength(this.cursorLine);
         } else {
           break;
         }
-        remaining--;
       }
     }
     this.resetBlink();
