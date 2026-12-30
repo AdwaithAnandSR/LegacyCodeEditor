@@ -1529,31 +1529,50 @@ private:
     uint64_t savedDocumentVersion_ = 0;
     uint64_t nextVersionId_ = 0;
 
-    // A content fingerprint identifies the saved baseline independently of
-    // edit history, so undoing an edit by retyping/deleting can clear modified.
+    // A positional content fingerprint identifies the saved baseline
+    // independently of edit history. Its two independent polynomial sums let
+    // same-length replacements be updated in O(changed bytes) instead of
+    // rehashing the entire document after every overwrite.
     struct ContentFingerprint {
-        uint64_t fnv1a = 14695981039346656037ULL;
-        uint64_t polynomial = 0x243F6A8885A308D3ULL;
+        uint64_t hash1 = 0;
+        uint64_t hash2 = 0;
         size_t length = 0;
-
-        void consume(const char* data, size_t len) {
-            for (size_t i = 0; i < len; ++i) {
-                const uint64_t byte = static_cast<unsigned char>(data[i]);
-                fnv1a ^= byte;
-                fnv1a *= 1099511628211ULL;
-                polynomial = polynomial * 0x9E3779B185EBCA87ULL + byte + 1;
-            }
-            length += len;
-        }
 
         bool operator==(const ContentFingerprint& other) const {
             return length == other.length &&
-                   fnv1a == other.fnv1a &&
-                   polynomial == other.polynomial;
+                   hash1 == other.hash1 &&
+                   hash2 == other.hash2;
         }
     };
 
+    static constexpr uint64_t FINGERPRINT_BASE1 = 0x9E3779B185EBCA87ULL;
+    static constexpr uint64_t FINGERPRINT_BASE2 = 0xC2B2AE3D27D4EB4FULL;
+
+    static uint64_t fingerprintContribution1(unsigned char b) {
+        uint64_t x = static_cast<uint64_t>(b) + 0x101ULL;
+        x ^= x >> 7;
+        return x * 0xBF58476D1CE4E5B9ULL;
+    }
+
+    static uint64_t fingerprintContribution2(unsigned char b) {
+        uint64_t x = static_cast<uint64_t>(b) + 0x203ULL;
+        x ^= x >> 9;
+        return x * 0x94D049BB133111EBULL;
+    }
+
+    static uint64_t fingerprintPower(uint64_t base, size_t exponent) {
+        uint64_t result = 1;
+        while (exponent > 0) {
+            if (exponent & 1U) result *= base;
+            base *= base;
+            exponent >>= 1U;
+        }
+        return result;
+    }
+
     ContentFingerprint savedFingerprint_{};
+    ContentFingerprint currentFingerprint_{};
+    bool currentFingerprintValid_ = false;
     bool modifiedCached_ = false;
     uint64_t modifiedCachedVersion_ = 0;
     uint64_t modifiedCachedSavedVersion_ = 0;
@@ -1562,18 +1581,60 @@ private:
 
     ContentFingerprint fingerprintContent() const {
         ContentFingerprint fp;
+        uint64_t power1 = 1;
+        uint64_t power2 = 1;
         const size_t docLen = pieceTable_.length();
         size_t cur = 0;
         while (cur < docLen) {
             auto [ptr, len] = pieceTable_.getChunkAtOffset(cur);
             if (!ptr || len == 0) break;
-            fp.consume(ptr, len);
+            for (size_t i = 0; i < len; ++i) {
+                const unsigned char byte = static_cast<unsigned char>(ptr[i]);
+                fp.hash1 += fingerprintContribution1(byte) * power1;
+                fp.hash2 += fingerprintContribution2(byte) * power2;
+                power1 *= FINGERPRINT_BASE1;
+                power2 *= FINGERPRINT_BASE2;
+            }
+            fp.length += len;
             cur += len;
         }
         return fp;
     }
 
+    void updateFingerprintForReplacement(
+        size_t offset,
+        const std::string& oldText,
+        const std::string& newText
+    ) {
+        if (!currentFingerprintValid_) return;
+        if (oldText.size() != newText.size()) {
+            currentFingerprintValid_ = false;
+            return;
+        }
+        if (oldText.empty()) return;
+
+        uint64_t delta1 = 0;
+        uint64_t delta2 = 0;
+        uint64_t localPower1 = 1;
+        uint64_t localPower2 = 1;
+        for (size_t i = 0; i < oldText.size(); ++i) {
+            const unsigned char oldByte = static_cast<unsigned char>(oldText[i]);
+            const unsigned char newByte = static_cast<unsigned char>(newText[i]);
+            delta1 += (fingerprintContribution1(newByte) -
+                       fingerprintContribution1(oldByte)) * localPower1;
+            delta2 += (fingerprintContribution2(newByte) -
+                       fingerprintContribution2(oldByte)) * localPower2;
+            localPower1 *= FINGERPRINT_BASE1;
+            localPower2 *= FINGERPRINT_BASE2;
+        }
+        currentFingerprint_.hash1 +=
+            delta1 * fingerprintPower(FINGERPRINT_BASE1, offset);
+        currentFingerprint_.hash2 +=
+            delta2 * fingerprintPower(FINGERPRINT_BASE2, offset);
+    }
+
     void recordEdit(size_t offset, const std::string& before, const std::string& after) {
+        updateFingerprintForReplacement(offset, before, after);
         const uint64_t vBefore = documentVersion_;
         documentVersion_ = ++nextVersionId_;
         undoManager_.recordEdit(offset, before, after, vBefore, documentVersion_);
@@ -1691,6 +1752,8 @@ public:
         savedDocumentVersion_ = 0;
         nextVersionId_ = 0;
         savedFingerprint_ = ContentFingerprint{};
+        currentFingerprint_ = ContentFingerprint{};
+        currentFingerprintValid_ = false;
         modified_ = false;
         modifiedCached_ = false;
         modifiedCachedVersion_ = 0;
@@ -1709,6 +1772,8 @@ public:
 
     bool getModified() override {
         if (documentVersion_ == savedDocumentVersion_) {
+            currentFingerprint_ = savedFingerprint_;
+            currentFingerprintValid_ = true;
             modified_ = false;
             modifiedCached_ = true;
             modifiedCachedVersion_ = documentVersion_;
@@ -1723,7 +1788,11 @@ public:
         if (pieceTable_.length() != savedFingerprint_.length) {
             modified_ = true;
         } else {
-            modified_ = !(fingerprintContent() == savedFingerprint_);
+            if (!currentFingerprintValid_) {
+                currentFingerprint_ = fingerprintContent();
+                currentFingerprintValid_ = true;
+            }
+            modified_ = !(currentFingerprint_ == savedFingerprint_);
         }
         modifiedCached_ = true;
         modifiedCachedVersion_ = documentVersion_;
@@ -1776,8 +1845,9 @@ public:
         documentVersion_ = 0;
         savedDocumentVersion_ = 0;
         nextVersionId_ = 0;
-        savedFingerprint_ = ContentFingerprint{};
-        savedFingerprint_.consume(content.data(), content.size());
+        savedFingerprint_ = fingerprintContent();
+        currentFingerprint_ = savedFingerprint_;
+        currentFingerprintValid_ = true;
         modified_ = false;
         modifiedCached_ = true;
         modifiedCachedVersion_ = 0;
@@ -1800,9 +1870,15 @@ public:
 
     void markSaved() override {
         if (documentVersion_ != savedDocumentVersion_) {
-            savedFingerprint_ = fingerprintContent();
+            if (!currentFingerprintValid_) {
+                currentFingerprint_ = fingerprintContent();
+                currentFingerprintValid_ = true;
+            }
+            savedFingerprint_ = currentFingerprint_;
         }
         savedDocumentVersion_ = documentVersion_;
+        currentFingerprint_ = savedFingerprint_;
+        currentFingerprintValid_ = true;
         modified_ = false;
         modifiedCached_ = true;
         modifiedCachedVersion_ = documentVersion_;
@@ -2319,6 +2395,8 @@ public:
             size_t startOff = edit.byteOffset;
             size_t oldLen = edit.textAfter.size();
             size_t newLen = edit.textBefore.size();
+            updateFingerprintForReplacement(
+                startOff, edit.textAfter, edit.textBefore);
 
             TSPoint startPt = pieceTable_.byteOffsetToTSPoint(startOff);
             TSPoint oldEndPt = (oldLen > 0) ? pieceTable_.byteOffsetToTSPoint(startOff + oldLen) : startPt;
@@ -2348,6 +2426,8 @@ public:
             size_t startOff = edit.byteOffset;
             size_t oldLen = edit.textBefore.size();
             size_t newLen = edit.textAfter.size();
+            updateFingerprintForReplacement(
+                startOff, edit.textBefore, edit.textAfter);
 
             TSPoint startPt = pieceTable_.byteOffsetToTSPoint(startOff);
             TSPoint oldEndPt = (oldLen > 0) ? pieceTable_.byteOffsetToTSPoint(startOff + oldLen) : startPt;
@@ -2591,7 +2671,18 @@ public:
     }
 
     std::string getContentHash() override {
-        const uint64_t hash = fingerprintContent().fnv1a;
+        uint64_t hash = 14695981039346656037ULL;
+        const size_t docLen = pieceTable_.length();
+        size_t cur = 0;
+        while (cur < docLen) {
+            auto [ptr, len] = pieceTable_.getChunkAtOffset(cur);
+            if (!ptr || len == 0) break;
+            for (size_t i = 0; i < len; ++i) {
+                hash ^= static_cast<unsigned char>(ptr[i]);
+                hash *= 1099511628211ULL;
+            }
+            cur += len;
+        }
         std::ostringstream oss;
         oss << std::hex << hash;
         return oss.str();

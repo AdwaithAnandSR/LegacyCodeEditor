@@ -149,6 +149,27 @@ static void runCoreTests() {
   CHECK(e.getContent() == "abc");
   CHECK(!e.getModified());
 
+  // Long same-length replacements update the fingerprint incrementally and
+  // stay correct across markSaved and undo/redo.
+  e.loadContent(std::string(10000, 'a'));
+  e.replaceText(TextRange{1, 5000, 1, 5001}, "b");
+  CHECK(e.getModified());
+  e.replaceText(TextRange{1, 5000, 1, 5001}, "c");
+  CHECK(e.getModified());
+  e.replaceText(TextRange{1, 5000, 1, 5001}, "a");
+  CHECK(!e.getModified());
+  e.replaceText(TextRange{1, 0, 1, 1}, "z");
+  e.markSaved();
+  CHECK(!e.getModified());
+  e.replaceText(TextRange{1, 0, 1, 1}, "a");
+  CHECK(e.getModified());
+  e.replaceText(TextRange{1, 0, 1, 1}, "z");
+  CHECK(!e.getModified());
+  CHECK(e.undo().has_value());
+  CHECK(e.getModified());
+  CHECK(e.redo().has_value());
+  CHECK(!e.getModified());
+
   // markSaved advances the baseline and undo/redo stay consistent with it.
   e.loadContent("base");
   e.insertText(1, 4, "!");
@@ -177,6 +198,7 @@ static void runCoreTests() {
   CHECK(e.getUndoRedoState().undoCount == 1);
   e.undo();
   CHECK(e.getContent() == "one\ntwo");
+  CHECK(!e.getModified());
 
   // CRLF detection and newline normalization on insert.
   e.loadContent("a\r\nb");

@@ -784,11 +784,20 @@ export class EditorStateManager {
     this.updateMaxScrollShared();
     this._invalidate?.();
     this.notifyUI();
+  }
+
+  /** Refresh the dirty indicator only after operations that can edit content. */
+  private refreshModifiedState() {
     const modified = this.engine.modified;
     if (modified !== this._lastModified) {
       this._lastModified = modified;
       this._onDocumentChange?.();
     }
+  }
+
+  private invalidateContentChanged() {
+    this.invalidate();
+    this.refreshModifiedState();
   }
 
   isModified(): boolean {
@@ -802,7 +811,7 @@ export class EditorStateManager {
   markSaved() {
     if (this._disposed) return;
     this.engine.markSaved();
-    this.invalidate();
+    this.invalidateContentChanged();
   }
 
   setLanguage(language: SyntaxLanguage) {
@@ -918,7 +927,7 @@ export class EditorStateManager {
     this.maxRenderedLineNum = 0;
     this.resetSyntaxRefreshPolling();
     this._onResetScroll?.();
-    this.invalidate();
+    this.invalidateContentChanged();
     this.syncSyntaxRefreshTimer();
   }
 
@@ -949,7 +958,7 @@ export class EditorStateManager {
     }
     this.resetSyntaxRefreshPolling();
     this.scrollToCursor();
-    this.invalidate();
+    this.invalidateContentChanged();
     this.notifyContentChanged();
   }
 
@@ -968,7 +977,7 @@ export class EditorStateManager {
       this.setCursorTrusted(newPos.line, newPos.column);
       this.resetSyntaxRefreshPolling();
       this.scrollToCursor();
-      this.invalidate();
+      this.invalidateContentChanged();
       this.notifyContentChanged();
       return;
     }
@@ -1014,7 +1023,7 @@ export class EditorStateManager {
     this.setCursorTrusted(newPos.line, newPos.column);
     this.resetSyntaxRefreshPolling();
     this.scrollToCursor();
-    this.invalidate();
+    this.invalidateContentChanged();
     this.notifyContentChanged();
   }
 
@@ -1035,7 +1044,7 @@ export class EditorStateManager {
     this.resetSyntaxRefreshPolling();
     this.clearOSBuffer?.();
     this.scrollToCursor();
-    this.invalidate();
+    this.invalidateContentChanged();
     this.notifyContentChanged();
   }
 
@@ -1057,7 +1066,7 @@ export class EditorStateManager {
     this.setCursorTrusted(normSel.startLine, normSel.startColumn);
     this.resetSyntaxRefreshPolling();
     this.clearOSBuffer?.();
-    this.invalidate();
+    this.invalidateContentChanged();
     this.notifyContentChanged();
     return text;
   }
@@ -1081,7 +1090,7 @@ export class EditorStateManager {
     this.resetSyntaxRefreshPolling();
     this.clearOSBuffer?.();
     this.scrollToCursor();
-    this.invalidate();
+    this.invalidateContentChanged();
     this.notifyContentChanged();
   }
 
@@ -1095,7 +1104,7 @@ export class EditorStateManager {
     this.resetSyntaxRefreshPolling();
     this.clearOSBuffer?.();
     this.scrollToCursor(true);
-    this.invalidate();
+    this.invalidateContentChanged();
     this.notifyContentChanged();
   }
 
@@ -1109,7 +1118,7 @@ export class EditorStateManager {
     this.resetSyntaxRefreshPolling();
     this.clearOSBuffer?.();
     this.scrollToCursor(true);
-    this.invalidate();
+    this.invalidateContentChanged();
     this.notifyContentChanged();
   }
 
@@ -1164,7 +1173,7 @@ export class EditorStateManager {
     this.resetBlink();
     this.clearOSBuffer?.();
     this.scrollToCursor();
-    this.invalidate();
+    this.invalidateContentChanged();
     this.notifyContentChanged();
   }
 
@@ -1218,7 +1227,7 @@ export class EditorStateManager {
     this.resetBlink();
     this.clearOSBuffer?.();
     this.scrollToCursor();
-    this.invalidate();
+    this.invalidateContentChanged();
     this.notifyContentChanged();
   }
 
@@ -1235,7 +1244,7 @@ export class EditorStateManager {
       this.setCursorTrusted(normSel.startLine, normSel.startColumn);
       this.resetSyntaxRefreshPolling();
       this.scrollToCursor();
-      this.invalidate();
+      this.invalidateContentChanged();
       this.notifyContentChanged();
       return;
     }
@@ -1295,7 +1304,7 @@ export class EditorStateManager {
 
     this.resetSyntaxRefreshPolling();
     this.scrollToCursor();
-    this.invalidate();
+    this.invalidateContentChanged();
     this.notifyContentChanged();
   }
 
@@ -1313,7 +1322,7 @@ export class EditorStateManager {
       this.resetSyntaxRefreshPolling();
       this.clearOSBuffer?.();
       this.scrollToCursor();
-      this.invalidate();
+      this.invalidateContentChanged();
       this.notifyContentChanged();
       return;
     }
@@ -1348,7 +1357,7 @@ export class EditorStateManager {
     this.resetBlink();
     this.clearOSBuffer?.();
     this.scrollToCursor();
-    this.invalidate();
+    this.invalidateContentChanged();
     this.notifyContentChanged();
   }
 
