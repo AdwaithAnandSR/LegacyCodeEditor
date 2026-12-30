@@ -5,6 +5,7 @@ import {
   getDocumentUriAccess,
   persistDocumentUriAccess,
   releaseDocumentUriAccess,
+  resolveDocumentCanWrite,
 } from "../documentAccess";
 
 jest.mock("../../../modules/document-access", () => ({
@@ -44,6 +45,23 @@ describe("Android document access", () => {
     (Platform as { OS: string }).OS = "ios";
     expect(persistDocumentUriAccess("content://provider/doc/1")).toBeNull();
     expect(mockNative.persistUriPermission).not.toHaveBeenCalled();
+  });
+
+  test("does not default unknown content-provider access to writable", () => {
+    expect(resolveDocumentCanWrite("content://provider/doc/1", null)).toBe(false);
+    expect(
+      resolveDocumentCanWrite("content://provider/doc/1", {
+        canRead: true,
+        canWrite: false,
+      }),
+    ).toBe(false);
+    expect(
+      resolveDocumentCanWrite("content://provider/doc/1", {
+        canRead: true,
+        canWrite: true,
+      }),
+    ).toBe(true);
+    expect(resolveDocumentCanWrite("file:///notes.ts", null)).toBe(true);
   });
 
   test("checks and releases access without throwing on native failures", () => {

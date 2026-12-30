@@ -399,9 +399,11 @@ export function createWorkspaceSession(
 
         const forceDirty = entry.isDirty && usedDraft;
         let canWrite = entry.canWrite;
-        if (isContentUri(entry.uri) && deps.getUriAccess) {
-          const access = deps.getUriAccess(entry.uri);
-          if (access) canWrite = access.canWrite;
+        if (isContentUri(entry.uri)) {
+          const access = deps.getUriAccess ? deps.getUriAccess(entry.uri) : null;
+          // Unknown/revoked access for a content URI must never become writable
+          // just because the persisted session previously recorded it as such.
+          canWrite = access?.canWrite === true;
         }
 
         const id = store.getState().createDocument({

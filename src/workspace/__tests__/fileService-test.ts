@@ -216,6 +216,10 @@ jest.mock("../documentAccess", () => ({
   persistDocumentUriAccess: jest.fn(),
   getDocumentUriAccess: jest.fn(),
   releaseDocumentUriAccess: jest.fn(),
+  resolveDocumentCanWrite: (
+    uri: string,
+    access: { canWrite?: boolean } | null | undefined,
+  ) => !uri.startsWith("content://") || access?.canWrite === true,
 }));
 
 const mockPicker = DocumentPicker as jest.Mocked<typeof DocumentPicker>;
@@ -338,6 +342,48 @@ describe("pickTextDocument", () => {
       name: "readonly.txt",
       content: "hello",
       canWrite: false,
+    });
+  });
+
+  test("treats content URIs without persisted access as read-only", async () => {
+    fsState.files.set("content://provider/doc/temp", "hello");
+    mockDocumentAccess.persistDocumentUriAccess.mockReturnValueOnce(null);
+    mockPicker.getDocumentAsync.mockResolvedValueOnce({
+      canceled: false,
+      assets: [
+        {
+          name: "temp.txt",
+          uri: "content://provider/doc/temp",
+          lastModified: 0,
+        },
+      ],
+    });
+
+    await expect(pickTextDocument()).resolves.toMatchObject({
+      name: "temp.txt",
+      content: "hello",
+      canWrite: false,
+    });
+  });
+
+  test("keeps local file URIs writable without a content-provider grant", async () => {
+    fsState.files.set("file:///local/notes.ts", "local");
+    mockDocumentAccess.persistDocumentUriAccess.mockReturnValueOnce(null);
+    mockPicker.getDocumentAsync.mockResolvedValueOnce({
+      canceled: false,
+      assets: [
+        {
+          name: "notes.ts",
+          uri: "file:///local/notes.ts",
+          lastModified: 0,
+        },
+      ],
+    });
+
+    await expect(pickTextDocument()).resolves.toMatchObject({
+      name: "notes.ts",
+      content: "local",
+      canWrite: true,
     });
   });
 

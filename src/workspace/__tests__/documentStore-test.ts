@@ -196,6 +196,27 @@ describe("document store creation and opening", () => {
     expect(store.getState().documents.find((doc) => doc.id === id)?.language).toBe("json");
   });
 
+  test("defaults content-provider documents to read-only when access is unknown", () => {
+    const { store } = makeStore();
+    const contentId = store.getState().openDocument({
+      name: "provider.ts",
+      uri: "content://provider/unknown",
+      content: "const x = 1;",
+    });
+    expect(
+      store.getState().documents.find((doc) => doc.id === contentId)?.canWrite,
+    ).toBe(false);
+
+    const localId = store.getState().openDocument({
+      name: "local.ts",
+      uri: "file:///local.ts",
+      content: "const y = 2;",
+    });
+    expect(
+      store.getState().documents.find((doc) => doc.id === localId)?.canWrite,
+    ).toBe(true);
+  });
+
   test("tracks read-only external documents until saved as an editable copy", () => {
     const { store } = makeStore();
     const id = store.getState().openDocument({

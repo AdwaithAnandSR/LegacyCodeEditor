@@ -93,6 +93,10 @@ export interface DocumentStoreState {
   disposeAll: () => void;
 }
 
+function defaultCanWriteForUri(uri: string | null | undefined): boolean {
+  return !(typeof uri === "string" && uri.startsWith("content://"));
+}
+
 function isDocumentUriWithin(uri: string, parent: string): boolean {
   if (uri === parent) return true;
   const base = parent.replace(/\/+$/, "");
@@ -185,7 +189,7 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
           language,
           isDirty: forceDirty || manager.isModified(),
           forceDirty,
-          canWrite: options.canWrite ?? true,
+          canWrite: options.canWrite ?? defaultCanWriteForUri(options.uri),
           stateManager: manager,
         };
 
@@ -214,7 +218,7 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
           uri: input.uri,
           language: input.language ?? detectLanguageFromFilename(input.name),
           saved: true,
-          canWrite: input.canWrite ?? true,
+          canWrite: input.canWrite ?? defaultCanWriteForUri(input.uri),
         });
       },
 

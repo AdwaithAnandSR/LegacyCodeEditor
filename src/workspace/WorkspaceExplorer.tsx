@@ -29,6 +29,7 @@ import {
   useDocumentStore,
   type EditorDocument,
 } from "./documentStore";
+import { getDocumentUriAccess, resolveDocumentCanWrite } from "./documentAccess";
 import { getErrorMessage, readTextDocumentContent } from "./fileService";
 import { workspaceExplorerStore, useWorkspaceExplorerStore } from "./workspaceExplorerStore";
 import {
@@ -243,10 +244,12 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
       setOpeningUri(entry.uri);
       try {
         const { content } = await readTextDocumentContent(entry.uri, entry.name);
+        const access = getDocumentUriAccess(entry.uri);
         documentStore.getState().openDocument({
           name: entry.name,
           uri: entry.uri,
           content,
+          canWrite: resolveDocumentCanWrite(entry.uri, access),
         });
         navigation.closeDrawer();
       } catch (error) {

@@ -6,8 +6,24 @@ import DocumentAccessModule, {
 
 export type DocumentUriAccess = UriPermissionResult;
 
+export function isContentDocumentUri(uri: string): boolean {
+  return uri.startsWith("content://");
+}
+
+/**
+ * Content-provider URIs are only writable when a real write grant is known.
+ * Local/app file URIs remain writable by default.
+ */
+export function resolveDocumentCanWrite(
+  uri: string,
+  access: DocumentUriAccess | null | undefined,
+): boolean {
+  if (!isContentDocumentUri(uri)) return true;
+  return access?.canWrite === true;
+}
+
 function isAndroidContentUri(uri: string): boolean {
-  return Platform.OS === "android" && uri.startsWith("content://");
+  return Platform.OS === "android" && isContentDocumentUri(uri);
 }
 
 function normalizeAccess(result: UriPermissionResult): DocumentUriAccess {

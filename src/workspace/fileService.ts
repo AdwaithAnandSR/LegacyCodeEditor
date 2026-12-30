@@ -2,7 +2,10 @@ import * as DocumentPicker from "expo-document-picker";
 import { Directory, File, Paths } from "expo-file-system";
 import * as Sharing from "expo-sharing";
 
-import { persistDocumentUriAccess } from "./documentAccess";
+import {
+  persistDocumentUriAccess,
+  resolveDocumentCanWrite,
+} from "./documentAccess";
 import {
   detectLanguageFromFilename,
   mimeTypeForLanguage,
@@ -141,7 +144,7 @@ export async function pickTextDocument(): Promise<PickedTextDocument | null> {
     name: sanitizeFileName(asset.name, "untitled"),
     content,
     size,
-    canWrite: access?.canWrite ?? true,
+    canWrite: resolveDocumentCanWrite(asset.uri, access),
   };
 }
 

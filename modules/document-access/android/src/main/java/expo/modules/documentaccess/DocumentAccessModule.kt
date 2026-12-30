@@ -23,10 +23,34 @@ class DocumentAccessModule : Module() {
           try {
             context.contentResolver.takePersistableUriPermission(uri, grantedFlags)
           } catch (_: SecurityException) {
-            // Some providers only grant temporary access and cannot persist it.
+            // Some providers grant only part of the requested access persistably
+            // (for example read but not write), or only temporary access. Retry
+            // each flag separately so a partial grant can still be retained.
+            if ((grantedFlags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0) {
+              try {
+                context.contentResolver.takePersistableUriPermission(
+                  uri,
+                  Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+              } catch (_: SecurityException) {
+                // Read access is temporary only and cannot be persisted.
+              }
+            }
+            if ((grantedFlags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != 0) {
+              try {
+                context.contentResolver.takePersistableUriPermission(
+                  uri,
+                  Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+              } catch (_: SecurityException) {
+                // Write access is temporary only and cannot be persisted.
+              }
+            }
           }
         }
-        accessMap(context, uri)
+        // Report only persisted grants here. Temporary grants may still work in
+        // this process, but must not be mistaken for durable access after restart.
+        persistedAccessMap(context, uri)
       }
     }
 
@@ -80,6 +104,14 @@ class DocumentAccessModule : Module() {
     return mapOf(
       "canRead" to hasPermission(context, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION),
       "canWrite" to hasPermission(context, uri, Intent.FLAG_GRANT_WRITE_URI_PERMISSION),
+    )
+  }
+
+  private fun persistedAccessMap(context: Context, uri: Uri): Map<String, Boolean> {
+    val persisted = context.contentResolver.persistedUriPermissions.filter { it.uri == uri }
+    return mapOf(
+      "canRead" to persisted.any { it.isReadPermission },
+      "canWrite" to persisted.any { it.isWritePermission },
     )
   }
 

@@ -161,7 +161,12 @@ function createHarness(options: HarnessOptions = {}) {
     if (content === undefined) throw new Error(`Missing file: ${uri}`);
     return content;
   });
-  const getUriAccess = jest.fn((_uri: string) => ({ canRead: true, canWrite: true }));
+  const getUriAccess = jest.fn(
+    (_uri: string): { canRead: boolean; canWrite: boolean } | null => ({
+      canRead: true,
+      canWrite: true,
+    }),
+  );
   const releaseUriAccess = jest.fn();
 
   const session = createWorkspaceSession({
@@ -749,6 +754,42 @@ describe("workspace autosave and recovery", () => {
       isDirty: false,
       hasDraft: false,
     });
+  });
+
+  test("restores content-provider drafts read-only when access is unknown", async () => {
+    const harness = createHarness({
+      session: {
+        version: 1,
+        activeId: "doc-1",
+        untitledCounter: 0,
+        documents: [
+          {
+            id: "doc-1",
+            title: "external.ts",
+            uri: "content://provider/doc/unknown",
+            language: "typescript",
+            isDirty: true,
+            canWrite: true,
+            hasDraft: true,
+          },
+        ],
+      },
+      drafts: { "doc-1": "draft content" },
+    });
+    harness.getUriAccess.mockReturnValue(null);
+
+    const result = await harness.session.restore();
+
+    expect(result.recoveredDirtyTitles).toEqual(["external.ts"]);
+    expect(harness.store.getState().documents[0]).toMatchObject({
+      id: "doc-1",
+      uri: "content://provider/doc/unknown",
+      forceDirty: true,
+      canWrite: false,
+    });
+    expect(harness.store.getState().documents[0].stateManager.getContent()).toBe(
+      "draft content",
+    );
   });
 
   test("removes drafts and releases persisted URI access when a document closes or changes URI", async () => {
