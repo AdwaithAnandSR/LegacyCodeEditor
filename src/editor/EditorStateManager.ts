@@ -735,7 +735,21 @@ export class EditorStateManager {
     this._onContentChange = cb;
   }
 
+  private _contentRevision = 0;
+  private _renderRevision = 0;
+
+  /** Monotonic revision for document text changes (line/window text cache key). */
+  get contentRevision(): number {
+    return this._contentRevision;
+  }
+
+  /** Monotonic revision for visible render inputs (text or syntax token changes). */
+  get renderRevision(): number {
+    return this._renderRevision;
+  }
+
   private notifyContentChanged() {
+    this._contentRevision += 1;
     this._onContentChange?.();
   }
 
@@ -881,6 +895,7 @@ export class EditorStateManager {
   private _syntaxTokenCache: SyntaxToken[] = [];
 
   private invalidateSyntaxTokens() {
+    this._renderRevision += 1;
     this._syntaxTokenCacheKey = "";
     this._syntaxTokenCache = [];
   }
@@ -955,6 +970,7 @@ export class EditorStateManager {
   loadContent(text: string) {
     if (this._disposed) return;
     this.engine.loadContent(text);
+    this._contentRevision += 1;
     this.invalidateLineCache();
     this.cursorLine = 1;
     this.cursorColumn = 0;

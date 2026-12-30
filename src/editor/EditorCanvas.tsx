@@ -135,7 +135,9 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
   const maxScrollY = useSharedValue(0);
   const isScrolling = useSharedValue(false);
 
+  const selectionPictureSV = useSharedValue<SkPicture>(INITIAL_PICTURE);
   const contentPictureSV = useSharedValue<SkPicture>(INITIAL_PICTURE);
+  const overlayPictureSV = useSharedValue<SkPicture>(INITIAL_PICTURE);
   const gutterPictureSV = useSharedValue<SkPicture>(INITIAL_PICTURE);
   const windowTopYSV = useSharedValue(0);
   const windowLeftXSV = useSharedValue(0);
@@ -247,33 +249,56 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
         const recFirstCol =
           resources.charWidth > 0 ? Math.max(0, Math.floor(targetScrollX / resources.charWidth)) : 0;
 
+        if (
+          !pictures.contentChanged &&
+          !pictures.selectionChanged &&
+          !pictures.overlayChanged &&
+          !pictures.gutterChanged
+        ) {
+          return;
+        }
+
         runOnUI(
           (
             cPic: SkPicture,
+            sPic: SkPicture,
+            oPic: SkPicture,
             gPic: SkPicture,
             topY: number,
             leftX: number,
             gWidth: number,
             firstLine: number,
             firstCol: number,
+            contentChanged: boolean,
+            selectionChanged: boolean,
+            overlayChanged: boolean,
+            gutterChanged: boolean,
           ) => {
             "worklet";
             windowTopYSV.value = topY;
             windowLeftXSV.value = leftX;
             gutterWidthSV.value = gWidth;
-            contentPictureSV.value = cPic;
-            gutterPictureSV.value = gPic;
+            if (contentChanged) contentPictureSV.value = cPic;
+            if (selectionChanged) selectionPictureSV.value = sPic;
+            if (overlayChanged) overlayPictureSV.value = oPic;
+            if (gutterChanged) gutterPictureSV.value = gPic;
             lastRecordedFirstLine.value = firstLine;
             lastRecordedFirstCol.value = firstCol;
           },
         )(
           pictures.contentPicture,
+          pictures.selectionPicture,
+          pictures.overlayPicture,
           pictures.gutterPicture,
           pictures.windowTopY,
           pictures.windowLeftX,
           pictures.gutterWidth,
           recFirstLine,
           recFirstCol,
+          pictures.contentChanged,
+          pictures.selectionChanged,
+          pictures.overlayChanged,
+          pictures.gutterChanged,
         );
       });
     },
@@ -461,7 +486,9 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
           <Canvas style={StyleSheet.absoluteFill}>
             <Group clip={contentClipRect}>
               <Group transform={contentTransform}>
+                <Picture picture={selectionPictureSV} />
                 <Picture picture={contentPictureSV} />
+                <Picture picture={overlayPictureSV} />
               </Group>
             </Group>
 

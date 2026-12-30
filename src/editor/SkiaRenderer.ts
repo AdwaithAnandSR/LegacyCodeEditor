@@ -174,9 +174,19 @@ export interface SkiaRendererResources {
   gutterFontInitialized: boolean;
   lineParagraphCache: Map<string, SkParagraph>;
   lineNumberCache: Map<string, SkParagraph>;
+  cachedState: EditorStateManager | null;
+  cachedContentPicture: SkPicture | null;
+  cachedContentKey: string;
+  cachedSelectionPicture: SkPicture | null;
+  cachedSelectionKey: string;
+  cachedOverlayPicture: SkPicture | null;
+  cachedOverlayKey: string;
   cachedGutterPicture: SkPicture | null;
   cachedGutterKey: string;
+  cachedWindowLines: FetchedLine[];
+  cachedWindowLinesKey: string;
   cachedTokensSource: SyntaxToken[] | null;
+  cachedTokensRevision: number;
   cachedTokensFirstLine: number;
   cachedTokensLastLine: number;
   cachedTokensByRow: (SyntaxToken[] | undefined)[];
@@ -251,9 +261,19 @@ export function createRendererResources(
     gutterFontInitialized: true,
     lineParagraphCache: new Map(),
     lineNumberCache: new Map(),
+    cachedState: null,
+    cachedContentPicture: null,
+    cachedContentKey: "",
+    cachedSelectionPicture: null,
+    cachedSelectionKey: "",
+    cachedOverlayPicture: null,
+    cachedOverlayKey: "",
     cachedGutterPicture: null,
     cachedGutterKey: "",
+    cachedWindowLines: [],
+    cachedWindowLinesKey: "",
     cachedTokensSource: null,
+    cachedTokensRevision: -1,
     cachedTokensFirstLine: 0,
     cachedTokensLastLine: 0,
     cachedTokensByRow: [],
@@ -272,11 +292,21 @@ export function disposeRendererResources(resources: SkiaRendererResources | null
   }
   resources.lineNumberCache.clear();
 
-  // Never manually dispose cachedGutterPicture here: gutterPictureSV may still hold a
-  // reference to it on the Reanimated UI thread; dropping JS refs lets JSI GC release it safely.
+  // Never manually dispose cached pictures here: Reanimated SharedValues on the UI
+  // thread may still hold references to them; dropping JS refs lets JSI GC release safely.
+  resources.cachedState = null;
+  resources.cachedContentPicture = null;
+  resources.cachedContentKey = "";
+  resources.cachedSelectionPicture = null;
+  resources.cachedSelectionKey = "";
+  resources.cachedOverlayPicture = null;
+  resources.cachedOverlayKey = "";
   resources.cachedGutterPicture = null;
   resources.cachedGutterKey = "";
+  resources.cachedWindowLines = [];
+  resources.cachedWindowLinesKey = "";
   resources.cachedTokensSource = null;
+  resources.cachedTokensRevision = -1;
   resources.cachedTokensByRow = [];
 
   if (resources.gutterFont) {
@@ -396,7 +426,7 @@ function getCachedLineNumberParagraph(
 
 // ── Windowed Line Fetcher (Zero Multi-MB JSI Copies) ────────────────────────
 
-interface FetchedLine {
+export interface FetchedLine {
   isLong: boolean;
   lineLen: number;
   rawText: string;   // Full raw line for normal lines, or horizontal slice for long lines
@@ -462,36 +492,39 @@ function fetchWindowedLines(
 
 // ── Main Draw Functions (Window-Local X & Y Coordinates) ────────────────────
 
-function drawEditorContentToCanvas(
-  canvas: SkCanvas,
+function getFetchedLine(
+  fetchedLines: FetchedLine[],
+  firstLine: number,
+  lineNum: number,
+): FetchedLine | null {
+  const idx = lineNum - firstLine;
+  return idx >= 0 && idx < fetchedLines.length ? fetchedLines[idx] : null;
+}
+
+function colToCellsForEntry(
   state: EditorStateManager,
+  entry: FetchedLine | null,
+  lineNum: number,
+  col: number,
+): number {
+  if (!entry) return state.getVisualColumn(lineNum, col);
+  if (entry.isLong) return Math.min(col, entry.lineLen);
+  return columnToCells(entry.rawText, col, TAB_SIZE);
+}
+
+function getTokensByRow(
   resources: SkiaRendererResources,
+  state: EditorStateManager,
   firstLine: number,
   lastLine: number,
-  windowLeftX: number,
-  windowTopY: number,
-  windowWidth: number,
-  windowHeight: number,
-  windowStartCol: number,
-  windowColCount: number,
-  gutterWidth: number,
-) {
-  const { charWidth } = resources;
-  const { lineHeight, contentPaddingLeft, cursorWidth } = EDITOR_THEME;
-
-  // 1. Clear bounded window rect
-  canvas.drawRect(
-    Skia.XYWHRect(0, 0, windowWidth, windowHeight),
-    PAINTS.background,
-  );
-
-  // 2. Query syntax tokens into a flat array indexed by (lineNum - firstLine).
-  // Reuse the bucketed view while both the token array and line range are unchanged.
+): (SyntaxToken[] | undefined)[] {
   const lineCountInWin = Math.max(0, lastLine - firstLine + 1);
+  const renderRevision = state.renderRevision;
   const syntaxTokens = state.getSyntaxTokens(firstLine, lastLine);
   let tokensByRow = resources.cachedTokensByRow;
   if (
     resources.cachedTokensSource !== syntaxTokens ||
+    resources.cachedTokensRevision !== renderRevision ||
     resources.cachedTokensFirstLine !== firstLine ||
     resources.cachedTokensLastLine !== lastLine ||
     tokensByRow.length !== lineCountInWin
@@ -510,39 +543,38 @@ function drawEditorContentToCanvas(
       }
     }
     resources.cachedTokensSource = syntaxTokens;
+    resources.cachedTokensRevision = renderRevision;
     resources.cachedTokensFirstLine = firstLine;
     resources.cachedTokensLastLine = lastLine;
     resources.cachedTokensByRow = tokensByRow;
   }
+  return tokensByRow;
+}
 
-  // 3. Fetch visible lines (batched length probe + sequential lines; >4096-char lines sliced in C++)
-  const fetchedLines = fetchWindowedLines(
-    state,
-    firstLine,
-    lastLine,
-    windowStartCol,
-    windowColCount,
+// Dynamic behind-text layer: window background, current-line highlight and selection.
+function drawEditorDecorationsToCanvas(
+  canvas: SkCanvas,
+  state: EditorStateManager,
+  resources: SkiaRendererResources,
+  firstLine: number,
+  lastLine: number,
+  windowLeftX: number,
+  windowTopY: number,
+  windowWidth: number,
+  windowHeight: number,
+  gutterWidth: number,
+  fetchedLines: FetchedLine[],
+) {
+  const { charWidth } = resources;
+  const { lineHeight, contentPaddingLeft } = EDITOR_THEME;
+
+  // Clear bounded window rect.
+  canvas.drawRect(
+    Skia.XYWHRect(0, 0, windowWidth, windowHeight),
+    PAINTS.background,
   );
 
-  const getLineEntry = (lineNum: number): FetchedLine | null => {
-    const idx = lineNum - firstLine;
-    return idx >= 0 && idx < fetchedLines.length ? fetchedLines[idx] : null;
-  };
-
-  if (state.cursorLine >= firstLine && state.cursorLine <= lastLine) {
-    const cursorEntry = getLineEntry(state.cursorLine);
-    if (cursorEntry && !cursorEntry.isLong) {
-      state.primeCursorLineCache(state.cursorLine, cursorEntry.rawText);
-    }
-  }
-
-  const colToCellsFast = (entry: FetchedLine | null, lineNum: number, col: number): number => {
-    if (!entry) return state.getVisualColumn(lineNum, col);
-    if (entry.isLong) return Math.min(col, entry.lineLen);
-    return columnToCells(entry.rawText, col, TAB_SIZE);
-  };
-
-  // 4. Current line highlight (window-local X & Y)
+  // Current line highlight (window-local X & Y).
   if (state.cursorLine >= firstLine && state.cursorLine <= lastLine) {
     const cursorLineLocalY = state.getLineY(state.cursorLine) - windowTopY;
     canvas.drawRect(
@@ -551,7 +583,7 @@ function drawEditorContentToCanvas(
     );
   }
 
-  // 5. Selection background (clamped to horizontal window bounds)
+  // Selection background (clamped to horizontal window bounds).
   if (
     state.selection &&
     charWidth > 0 &&
@@ -575,15 +607,15 @@ function drawEditorContentToCanvas(
       const localY = state.getLineY(lineNum) - windowTopY;
       const isFirst = lineNum === sLine;
       const isLast = lineNum === eLine;
-      const entry = getLineEntry(lineNum);
+      const entry = getFetchedLine(fetchedLines, firstLine, lineNum);
       const lineLen = entry ? entry.lineLen : state.engine.getLineLength(lineNum);
 
       const colStart = isFirst ? sCol : 0;
       const colEnd = isLast ? eCol : lineLen + 1;
 
       if (colEnd > colStart) {
-        const visualColStart = colToCellsFast(entry, lineNum, colStart);
-        const visualColEnd = colToCellsFast(entry, lineNum, colEnd);
+        const visualColStart = colToCellsForEntry(state, entry, lineNum, colStart);
+        const visualColEnd = colToCellsForEntry(state, entry, lineNum, colEnd);
         const rawStartX = gutterWidth + contentPaddingLeft + visualColStart * charWidth - windowLeftX;
         const rawEndX = gutterWidth + contentPaddingLeft + visualColEnd * charWidth - windowLeftX;
         const clampedStartX = Math.max(0, rawStartX);
@@ -598,8 +630,25 @@ function drawEditorContentToCanvas(
       }
     }
   }
+}
 
-  // 6. Visible lines text (both vertically and horizontally virtualized)
+// Static text layer: only re-recorded when window/content/syntax changes.
+function drawEditorTextToCanvas(
+  canvas: SkCanvas,
+  state: EditorStateManager,
+  resources: SkiaRendererResources,
+  firstLine: number,
+  lastLine: number,
+  windowLeftX: number,
+  windowTopY: number,
+  windowStartCol: number,
+  windowColCount: number,
+  gutterWidth: number,
+  fetchedLines: FetchedLine[],
+  tokensByRow: (SyntaxToken[] | undefined)[],
+) {
+  const { charWidth } = resources;
+  const { lineHeight, contentPaddingLeft } = EDITOR_THEME;
   let maxLenGrew = false;
 
   for (let i = 0; i < fetchedLines.length; i++) {
@@ -677,8 +726,23 @@ function drawEditorContentToCanvas(
   }
 
   if (maxLenGrew) state.updateMaxScrollShared();
+}
 
-  // 7. Stationary Zero-Width Selection Handle (Teardrop)
+// Dynamic front layer: cursor teardrop and selection handles above text.
+function drawEditorHandlesToCanvas(
+  canvas: SkCanvas,
+  state: EditorStateManager,
+  resources: SkiaRendererResources,
+  firstLine: number,
+  lastLine: number,
+  windowLeftX: number,
+  windowTopY: number,
+  windowWidth: number,
+  gutterWidth: number,
+  fetchedLines: FetchedLine[],
+) {
+  const { charWidth } = resources;
+  const { lineHeight, contentPaddingLeft, cursorWidth } = EDITOR_THEME;
   const hasRangeSelection =
     state.selection &&
     (state.selection.startLine !== state.selection.endLine ||
@@ -686,11 +750,11 @@ function drawEditorContentToCanvas(
   const isZeroWidthSelection = state.selection && !hasRangeSelection;
 
   if (isZeroWidthSelection && charWidth > 0 && state.cursorLine >= firstLine && state.cursorLine <= lastLine) {
-    const entry = getLineEntry(state.cursorLine);
+    const entry = getFetchedLine(fetchedLines, firstLine, state.cursorLine);
     const cx =
       gutterWidth +
       contentPaddingLeft +
-      colToCellsFast(entry, state.cursorLine, state.cursorColumn) * charWidth -
+      colToCellsForEntry(state, entry, state.cursorLine, state.cursorColumn) * charWidth -
       windowLeftX;
     const cy = state.getLineY(state.cursorLine) - windowTopY;
 
@@ -703,13 +767,12 @@ function drawEditorContentToCanvas(
     }
   }
 
-  // 8. Selection handles for range selection
   if (hasRangeSelection && charWidth > 0) {
     const { startLine, startColumn, endLine, endColumn } = state.selection!;
     const drawHandle = (line: number, col: number) => {
       if (line >= firstLine && line <= lastLine) {
-        const entry = getLineEntry(line);
-        const visualCol = colToCellsFast(entry, line, col);
+        const entry = getFetchedLine(fetchedLines, firstLine, line);
+        const visualCol = colToCellsForEntry(state, entry, line, col);
         const x = gutterWidth + contentPaddingLeft + visualCol * charWidth - windowLeftX;
         const y = state.getLineY(line) - windowTopY;
 
@@ -771,10 +834,16 @@ function drawEditorGutterToCanvas(
 
 export interface EditorPictures {
   contentPicture: SkPicture;
+  selectionPicture: SkPicture;
+  overlayPicture: SkPicture;
   gutterPicture: SkPicture;
   windowTopY: number;
   windowLeftX: number;
   gutterWidth: number;
+  contentChanged: boolean;
+  selectionChanged: boolean;
+  overlayChanged: boolean;
+  gutterChanged: boolean;
 }
 
 export function createEditorPictures(
@@ -804,27 +873,155 @@ export function createEditorPictures(
     gutterWidth + EDITOR_THEME.contentPaddingLeft + (windowColCount + 40) * Math.max(charWidth, 8),
   );
 
-  const contentPicture = createPicture(
-    (canvas) => {
-      drawEditorContentToCanvas(
-        canvas,
+  if (resources.cachedState !== state) {
+    resources.cachedState = state;
+    resources.cachedContentPicture = null;
+    resources.cachedContentKey = "";
+    resources.cachedSelectionPicture = null;
+    resources.cachedSelectionKey = "";
+    resources.cachedOverlayPicture = null;
+    resources.cachedOverlayKey = "";
+    resources.cachedGutterPicture = null;
+    resources.cachedGutterKey = "";
+    resources.cachedWindowLines = [];
+    resources.cachedWindowLinesKey = "";
+    resources.cachedTokensSource = null;
+    resources.cachedTokensRevision = -1;
+    resources.cachedTokensByRow = [];
+  }
+
+  const lineCountInWin = Math.max(0, lastLine - firstLine + 1);
+  const windowLinesKey = `${state.contentRevision}:${firstLine}:${lastLine}:${windowStartCol}:${windowColCount}`;
+  const layoutKey = [
+    state.contentRevision,
+    state.lineCount,
+    charWidth,
+    canvasWidth,
+    canvasHeight,
+    firstLine,
+    lastLine,
+    windowStartCol,
+    windowColCount,
+    windowLeftX,
+    windowTopY,
+    windowWidth,
+    windowHeight,
+    gutterWidth,
+  ].join(":");
+  const contentKey = `${state.renderRevision}:${layoutKey}`;
+
+  let fetchedLines = resources.cachedWindowLines;
+  const linesCacheMatches =
+    resources.cachedWindowLinesKey === windowLinesKey && fetchedLines.length === lineCountInWin;
+  const contentCacheMatches =
+    resources.cachedContentPicture !== null &&
+    resources.cachedContentKey === contentKey &&
+    linesCacheMatches;
+
+  let contentChanged = false;
+  if (!contentCacheMatches) {
+    if (!linesCacheMatches) {
+      fetchedLines = fetchWindowedLines(
         state,
-        resources,
         firstLine,
         lastLine,
-        windowLeftX,
-        windowTopY,
-        windowWidth,
-        windowHeight,
         windowStartCol,
         windowColCount,
-        gutterWidth,
       );
-    },
-    { width: windowWidth, height: windowHeight },
-  );
+      resources.cachedWindowLines = fetchedLines;
+      resources.cachedWindowLinesKey = windowLinesKey;
+    }
+    const tokensByRow = getTokensByRow(resources, state, firstLine, lastLine);
+    resources.cachedContentPicture = createPicture(
+      (canvas) => {
+        drawEditorTextToCanvas(
+          canvas,
+          state,
+          resources,
+          firstLine,
+          lastLine,
+          windowLeftX,
+          windowTopY,
+          windowStartCol,
+          windowColCount,
+          gutterWidth,
+          fetchedLines,
+          tokensByRow,
+        );
+      },
+      { width: windowWidth, height: windowHeight },
+    );
+    resources.cachedContentKey = contentKey;
+    contentChanged = true;
+  }
+  const contentPicture = resources.cachedContentPicture!;
+
+  if (state.cursorLine >= firstLine && state.cursorLine <= lastLine) {
+    const cursorEntry = getFetchedLine(fetchedLines, firstLine, state.cursorLine);
+    if (cursorEntry && !cursorEntry.isLong) {
+      state.primeCursorLineCache(state.cursorLine, cursorEntry.rawText);
+    }
+  }
+
+  const selection = state.selection;
+  const selectionPart = selection
+    ? `${selection.startLine}:${selection.startColumn}:${selection.endLine}:${selection.endColumn}`
+    : "none";
+  const selectionKey = `${layoutKey}|line:${state.cursorLine}|sel:${selectionPart}`;
+  let selectionChanged = false;
+  if (!resources.cachedSelectionPicture || resources.cachedSelectionKey !== selectionKey) {
+    resources.cachedSelectionPicture = createPicture(
+      (canvas) => {
+        drawEditorDecorationsToCanvas(
+          canvas,
+          state,
+          resources,
+          firstLine,
+          lastLine,
+          windowLeftX,
+          windowTopY,
+          windowWidth,
+          windowHeight,
+          gutterWidth,
+          fetchedLines,
+        );
+      },
+      { width: windowWidth, height: windowHeight },
+    );
+    resources.cachedSelectionKey = selectionKey;
+    selectionChanged = true;
+  }
+  const selectionPicture = resources.cachedSelectionPicture!;
+
+  const overlayKey = selection
+    ? `${layoutKey}|cur:${state.cursorLine}:${state.cursorColumn}|sel:${selectionPart}`
+    : `${layoutKey}|none`;
+  let overlayChanged = false;
+  if (!resources.cachedOverlayPicture || resources.cachedOverlayKey !== overlayKey) {
+    resources.cachedOverlayPicture = createPicture(
+      (canvas) => {
+        drawEditorHandlesToCanvas(
+          canvas,
+          state,
+          resources,
+          firstLine,
+          lastLine,
+          windowLeftX,
+          windowTopY,
+          windowWidth,
+          gutterWidth,
+          fetchedLines,
+        );
+      },
+      { width: windowWidth, height: windowHeight },
+    );
+    resources.cachedOverlayKey = overlayKey;
+    overlayChanged = true;
+  }
+  const overlayPicture = resources.cachedOverlayPicture!;
 
   const gutterKey = `${firstLine}:${lastLine}:${state.cursorLine}:${windowHeight}:${gutterWidth}`;
+  let gutterChanged = false;
   if (!resources.cachedGutterPicture || resources.cachedGutterKey !== gutterKey) {
     // Do not call dispose() on the replaced SkPicture while the UI thread may still read it
     // from gutterPictureSV; let JSI/Hermes GC release it once UI swaps to the new picture.
@@ -843,13 +1040,20 @@ export function createEditorPictures(
       },
       { width: gutterWidth, height: windowHeight },
     );
+    gutterChanged = true;
   }
 
   return {
     contentPicture,
-    gutterPicture: resources.cachedGutterPicture,
+    selectionPicture,
+    overlayPicture,
+    gutterPicture: resources.cachedGutterPicture!,
     windowTopY,
     windowLeftX,
     gutterWidth,
+    contentChanged,
+    selectionChanged,
+    overlayChanged,
+    gutterChanged,
   };
 }
