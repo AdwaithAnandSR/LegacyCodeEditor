@@ -16,10 +16,12 @@ import {
   removeRecoveryDraft,
   writeRecoveryDraft,
 } from "./recoveryStorage";
+import { SAMPLE_CODE, SAMPLE_DOCUMENT_NAME } from "./sampleDocument";
 import {
   clearWorkspaceSession,
   readWorkspaceSession,
   writeWorkspaceSession,
+  type PersistedDocumentSession,
   type PersistedWorkspaceSession,
 } from "./sessionStorage";
 
@@ -77,6 +79,24 @@ function needsDraft(doc: EditorDocument): boolean {
 
 function isContentUri(uri: string | null | undefined): uri is string {
   return typeof uri === "string" && uri.startsWith("content://");
+}
+
+/**
+ * Earlier versions auto-created an untitled sample `main.ts` on every launch
+ * when no files were open. Once sessions persisted, that sample was saved and
+ * kept restoring, hiding the welcome screen. Drop it when restoring unmodified.
+ */
+function isLegacySampleDocument(
+  entry: PersistedDocumentSession,
+  content: string,
+): boolean {
+  return (
+    entry.uri === null &&
+    entry.title === SAMPLE_DOCUMENT_NAME &&
+    entry.language === "typescript" &&
+    !entry.isDirty &&
+    (content === SAMPLE_CODE || content === "")
+  );
 }
 
 export function createWorkspaceSession(
@@ -251,6 +271,7 @@ export function createWorkspaceSession(
       }
 
       const restoredIds = new Set<string>();
+      let skippedLegacySamples = 0;
       for (const entry of session.documents) {
         let content: string | null = null;
         let usedDraft = false;
@@ -277,6 +298,12 @@ export function createWorkspaceSession(
           } else {
             content = "";
           }
+        }
+
+        if (isLegacySampleDocument(entry, content)) {
+          safeRemoveDraft(entry.id);
+          skippedLegacySamples += 1;
+          continue;
         }
 
         if (entry.isDirty && !usedDraft) {
@@ -328,6 +355,18 @@ export function createWorkspaceSession(
         if (!restoredIds.has(entry.id)) {
           safeRemoveDraft(entry.id);
         }
+      }
+
+      if (
+        restoredIds.size === 0 &&
+        skippedLegacySamples === session.documents.length
+      ) {
+        try {
+          metadata.clear();
+        } catch (error) {
+          console.warn("Failed to clear legacy sample session", error);
+        }
+        return result;
       }
 
       const restoredState = store.getState();

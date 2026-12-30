@@ -2,6 +2,7 @@ import type { SyntaxLanguage } from "editor-engine";
 
 import { useEditorPreferences } from "../../store/useEditorPreferences";
 import { createDocumentStore } from "../documentStore";
+import { SAMPLE_CODE, SAMPLE_DOCUMENT_NAME } from "../sampleDocument";
 import type { PersistedWorkspaceSession } from "../sessionStorage";
 import {
   createWorkspaceSession,
@@ -379,6 +380,69 @@ describe("workspace session restore", () => {
     });
     expect(harness.store.getState().documents[0].stateManager.getContent()).toBe("saved content");
     expect(harness.draftStorage.remove).toHaveBeenCalledWith("doc-1");
+  });
+
+  test("drops the legacy auto-created sample document so the workspace is empty", async () => {
+    const harness = createHarness({
+      session: {
+        version: 1,
+        activeId: "doc-1",
+        untitledCounter: 1,
+        documents: [
+          {
+            id: "doc-1",
+            title: SAMPLE_DOCUMENT_NAME,
+            uri: null,
+            language: "typescript",
+            isDirty: false,
+            canWrite: true,
+            hasDraft: true,
+          },
+        ],
+      },
+      drafts: { "doc-1": SAMPLE_CODE },
+    });
+
+    const result = await harness.session.restore();
+
+    expect(result).toEqual({
+      restoredCount: 0,
+      recoveredDirtyTitles: [],
+      skippedTitles: [],
+      lostChangesTitles: [],
+    });
+    expect(harness.store.getState().documents).toHaveLength(0);
+    expect(harness.store.getState().activeId).toBeNull();
+    expect(harness.drafts.has("doc-1")).toBe(false);
+    expect(harness.metadata.clear).toHaveBeenCalled();
+  });
+
+  test("keeps a legacy sample document that has unsaved edits", async () => {
+    const harness = createHarness({
+      session: {
+        version: 1,
+        activeId: "doc-1",
+        untitledCounter: 1,
+        documents: [
+          {
+            id: "doc-1",
+            title: SAMPLE_DOCUMENT_NAME,
+            uri: null,
+            language: "typescript",
+            isDirty: true,
+            canWrite: true,
+            hasDraft: true,
+          },
+        ],
+      },
+      drafts: { "doc-1": "my edits" },
+    });
+
+    const result = await harness.session.restore();
+
+    expect(result.restoredCount).toBe(1);
+    expect(result.recoveredDirtyTitles).toEqual([SAMPLE_DOCUMENT_NAME]);
+    expect(harness.store.getState().documents[0].stateManager.getContent()).toBe("my edits");
   });
 
   test("does not overwrite an existing workspace when restore is called again", async () => {
