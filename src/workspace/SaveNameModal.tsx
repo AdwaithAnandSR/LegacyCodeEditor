@@ -21,6 +21,8 @@ export interface SaveNameModalProps {
   placeholder?: string;
   confirmLabel?: string;
   submitting?: boolean;
+  destination?: string;
+  onChangeDestination?: () => void;
   onCancel: () => void;
   onSubmit: (name: string) => void;
 }
@@ -34,6 +36,8 @@ export function SaveNameModal({
   placeholder = "untitled",
   confirmLabel = "Save",
   submitting = false,
+  destination,
+  onChangeDestination,
   onCancel,
   onSubmit,
 }: SaveNameModalProps) {
@@ -74,6 +78,30 @@ export function SaveNameModal({
         <Pressable style={styles.backdrop} onPress={handleCancel}>
           <Pressable style={styles.dialog} onPress={(event) => event.stopPropagation()}>
             <Text style={styles.title}>{title}</Text>
+            {destination !== undefined && onChangeDestination ? (
+              <>
+                <Text style={styles.label}>Save to</Text>
+                <Pressable
+                  style={[
+                    styles.destinationButton,
+                    submitting && styles.disabledButton,
+                  ]}
+                  onPress={onChangeDestination}
+                  disabled={submitting}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Save location: ${destination}. Change location`}
+                >
+                  <Text
+                    style={styles.destinationValue}
+                    numberOfLines={1}
+                    ellipsizeMode="middle"
+                  >
+                    {destination}
+                  </Text>
+                  <Text style={styles.destinationChange}>Change</Text>
+                </Pressable>
+              </>
+            ) : null}
             <Text style={styles.label}>{label}</Text>
             <TextInput
               ref={inputRef}
@@ -147,6 +175,28 @@ const styles = StyleSheet.create({
     color: "#A0A0A0",
     fontSize: 12,
     marginBottom: 6,
+  },
+  destinationButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#1E1E1E",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "#4A4A4A",
+    borderRadius: 7,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 12,
+  },
+  destinationValue: {
+    flex: 1,
+    color: "#EEEEEE",
+    fontSize: 14,
+    marginRight: 10,
+  },
+  destinationChange: {
+    color: "#4FA3E8",
+    fontSize: 13,
+    fontWeight: "600",
   },
   input: {
     backgroundColor: "#1E1E1E",

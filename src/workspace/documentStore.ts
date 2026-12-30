@@ -241,10 +241,6 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
           activeId = next?.id ?? null;
         }
         set({ documents, activeId });
-
-        if (documents.length === 0) {
-          get().createDocument();
-        }
         return true;
       },
 

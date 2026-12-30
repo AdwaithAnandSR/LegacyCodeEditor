@@ -2,6 +2,8 @@ import * as DocumentPicker from "expo-document-picker";
 
 import {
   copyWorkspaceEntry,
+  createWorkspaceDirectory,
+  createWorkspaceFile,
   deleteWorkspaceEntry,
   insertWorkspaceFiles,
   isWorkspaceUriWithin,
@@ -310,6 +312,30 @@ describe("workspace name helpers", () => {
 });
 
 describe("workspace entry operations", () => {
+  test("creates empty files and folders and rejects duplicate names", async () => {
+    const file = await createWorkspaceFile(SRC, "notes.md");
+
+    expect(file).toEqual({
+      uri: `${SRC}/notes.md`,
+      name: "notes.md",
+      uriMap: {},
+    });
+    expect(fsMock.__helpers.hasFile(`${SRC}/notes.md`)).toBe(true);
+    expect(fsMock.__helpers.readText(`${SRC}/notes.md`)).toBe("");
+
+    const folder = await createWorkspaceDirectory(SRC, "new-folder");
+    expect(folder).toEqual({
+      uri: `${SRC}/new-folder`,
+      name: "new-folder",
+      uriMap: {},
+    });
+    expect(fsMock.__helpers.hasDirectory(`${SRC}/new-folder`)).toBe(true);
+
+    await expect(createWorkspaceFile(SRC, "notes.md")).rejects.toThrow(
+      'Could not create "notes.md": An item named "notes.md" already exists in this folder.',
+    );
+  });
+
   test("copies a file with a new name and preserves its content", async () => {
     fsMock.__helpers.addFile(`${SRC}/main.ts`, "const value = 1;", "text/typescript");
 

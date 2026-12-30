@@ -478,15 +478,13 @@ describe("document store tab switching and closing", () => {
 
     expect(store.getState().closeDocument(c)).toBe(true);
     expect(managers[2].disposed).toBe(true);
-    const remaining = store.getState().documents;
-    expect(remaining).toHaveLength(1);
-    expect(remaining[0].title).toBe("untitled.js");
-    expect(store.getState().activeId).toBe(remaining[0].id);
+    expect(store.getState().documents).toEqual([]);
+    expect(store.getState().activeId).toBeNull();
 
     expect(store.getState().closeDocument("missing")).toBe(false);
   });
 
-  test("closing an active last document creates a clean blank replacement", () => {
+  test("closing an active last document leaves the workspace empty", () => {
     const { store, managers } = makeStore();
     const id = store.getState().createDocument({
       title: "dirty.ts",
@@ -495,12 +493,10 @@ describe("document store tab switching and closing", () => {
     });
     managers[0].edit(" changed");
 
-    store.getState().closeDocument(id);
-    const docs = store.getState().documents;
-    expect(docs).toHaveLength(1);
-    expect(docs[0]).toMatchObject({ title: "untitled.js", language: "javascript", isDirty: false });
-    expect(docs[0].id).not.toBe(id);
-    expect(store.getState().activeId).toBe(docs[0].id);
+    expect(store.getState().closeDocument(id)).toBe(true);
+    expect(store.getState().documents).toEqual([]);
+    expect(store.getState().activeId).toBeNull();
+    expect(managers[0].disposed).toBe(true);
   });
 
   test("disposeAll cleans up every manager and resets store state", () => {

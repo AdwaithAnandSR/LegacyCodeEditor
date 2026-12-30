@@ -20,6 +20,10 @@ const OTHER_ROOT: WorkspaceFolder = {
   uri: "content://tree/primary%3AOther",
   name: "Other",
 };
+const APP_DOCUMENTS: WorkspaceFolder = {
+  uri: "file:///app/documents/documents",
+  name: "App Documents",
+};
 
 function dirEntry(name: string, parent = ROOT.uri): WorkspaceEntry {
   return {
@@ -47,7 +51,18 @@ function makeDeps(
     readFolders: jest.fn(() => []),
     writeFolders: jest.fn(),
     clearFolders: jest.fn(),
+    getAppDocumentsFolder: jest.fn(() => null),
     pickFiles: jest.fn(async () => []),
+    createFile: jest.fn(async (_directory, name) => ({
+      uri: `create:///${name}`,
+      name,
+      uriMap: {},
+    })),
+    createFolder: jest.fn(async (_directory, name) => ({
+      uri: `create-dir:///${name}`,
+      name,
+      uriMap: {},
+    })),
     copyEntry: jest.fn(async (_source, _destination, name) => ({
       uri: `copy:///${name}`,
       name,
@@ -1115,5 +1130,132 @@ describe("workspace explorer context actions", () => {
       notice: null,
     });
     expect(store.getState().clipboard?.uri).toBe(main.uri);
+  });
+});
+
+describe("workspace explorer app documents", () => {
+  test("loads the built-in app documents folder without persisted folders", async () => {
+    const appFile = fileEntry("notes.ts", APP_DOCUMENTS.uri);
+    const deps = makeDeps({
+      getAppDocumentsFolder: jest.fn(() => APP_DOCUMENTS),
+      listDirectory: jest.fn(async (uri) =>
+        uri === APP_DOCUMENTS.uri ? [appFile] : [],
+      ),
+    });
+    const store = createWorkspaceExplorerStore(deps);
+
+    await store.getState().initialize();
+
+    expect(store.getState()).toMatchObject({
+      folders: [],
+      appDocumentsFolder: APP_DOCUMENTS,
+      entriesByDir: { [APP_DOCUMENTS.uri]: [appFile] },
+      initialized: true,
+      initializing: false,
+    });
+    expect(deps.listDirectory).toHaveBeenCalledWith(APP_DOCUMENTS.uri);
+    expect(deps.isFolderAccessible).not.toHaveBeenCalled();
+  });
+
+  test("keeps app documents when user folders are removed or closed", async () => {
+    const appFile = fileEntry("notes.ts", APP_DOCUMENTS.uri);
+    const userFile = fileEntry("main.ts", ROOT.uri);
+    const deps = makeDeps({
+      getAppDocumentsFolder: jest.fn(() => APP_DOCUMENTS),
+      listDirectory: jest.fn(async (uri) => {
+        if (uri === APP_DOCUMENTS.uri) return [appFile];
+        if (uri === ROOT.uri) return [userFile];
+        return [];
+      }),
+    });
+    jest.mocked(deps.pickFolder).mockResolvedValue(ROOT);
+    const store = createWorkspaceExplorerStore(deps);
+
+    await store.getState().initialize();
+    await store.getState().chooseFolder();
+    store.getState().removeFolder(ROOT.uri);
+
+    expect(store.getState()).toMatchObject({
+      folders: [],
+      appDocumentsFolder: APP_DOCUMENTS,
+      entriesByDir: { [APP_DOCUMENTS.uri]: [appFile] },
+    });
+
+    store.getState().closeFolder();
+    expect(store.getState()).toMatchObject({
+      folders: [],
+      appDocumentsFolder: APP_DOCUMENTS,
+      entriesByDir: { [APP_DOCUMENTS.uri]: [appFile] },
+    });
+  });
+
+  test("refreshes app documents together with open workspace roots", async () => {
+    let appEntries = [fileEntry("first.ts", APP_DOCUMENTS.uri)];
+    const deps = makeDeps({
+      readFolders: jest.fn(() => [ROOT]),
+      getAppDocumentsFolder: jest.fn(() => APP_DOCUMENTS),
+      listDirectory: jest.fn(async (uri) => {
+        if (uri === APP_DOCUMENTS.uri) return appEntries;
+        if (uri === ROOT.uri) return [fileEntry("main.ts", ROOT.uri)];
+        return [];
+      }),
+    });
+    const store = createWorkspaceExplorerStore(deps);
+    await store.getState().initialize();
+
+    appEntries = [fileEntry("second.ts", APP_DOCUMENTS.uri)];
+    await store.getState().refresh();
+
+    expect(store.getState().entriesByDir[APP_DOCUMENTS.uri]).toEqual([
+      fileEntry("second.ts", APP_DOCUMENTS.uri),
+    ]);
+  });
+
+  test("creates files and folders in app documents", async () => {
+    const deps = makeDeps({
+      getAppDocumentsFolder: jest.fn(() => APP_DOCUMENTS),
+      listDirectory: jest.fn(async () => []),
+    });
+    const store = createWorkspaceExplorerStore(deps);
+    await store.getState().initialize();
+
+    await store.getState().createFile(APP_DOCUMENTS.uri, "notes.ts");
+    expect(deps.createFile).toHaveBeenCalledWith(APP_DOCUMENTS.uri, "notes.ts");
+    expect(store.getState()).toMatchObject({
+      busy: false,
+      busyTask: null,
+      notice: 'Created "notes.ts".',
+    });
+
+    await store.getState().createFolder(APP_DOCUMENTS.uri, "drafts");
+    expect(deps.createFolder).toHaveBeenCalledWith(APP_DOCUMENTS.uri, "drafts");
+    expect(store.getState()).toMatchObject({
+      busy: false,
+      busyTask: null,
+      notice: 'Created folder "drafts".',
+    });
+  });
+
+  test("renames and deletes entries inside app documents", async () => {
+    const appFile = fileEntry("notes.ts", APP_DOCUMENTS.uri);
+    const deps = makeDeps({
+      getAppDocumentsFolder: jest.fn(() => APP_DOCUMENTS),
+      listDirectory: jest.fn(async (uri) =>
+        uri === APP_DOCUMENTS.uri ? [appFile] : [],
+      ),
+    });
+    const store = createWorkspaceExplorerStore(deps);
+    await store.getState().initialize();
+
+    await store.getState().renameEntry(appFile, "renamed.ts");
+    expect(deps.renameEntry).toHaveBeenCalledWith(
+      appFile,
+      APP_DOCUMENTS.uri,
+      "renamed.ts",
+    );
+
+    await store.getState().deleteEntry(appFile);
+    expect(deps.deleteEntry).toHaveBeenCalledWith(appFile.uri, false, "file");
+    expect(deps.detachDocumentsUnder).toHaveBeenCalledWith(appFile.uri);
   });
 });

@@ -42,6 +42,7 @@ export type WorkspaceBusyKind =
   | "choose-folder"
   | "rename"
   | "delete"
+  | "create"
   | "insert"
   | "paste";
 
@@ -267,7 +268,7 @@ export function createWorkspaceExplorerStore(
       uri: string,
       options: { expand: boolean; fallback: string },
     ) => {
-      if (!hasFolderForUri(get().folders, uri)) return;
+      if (!hasAvailableFolder(get(), uri)) return;
 
       const request = ++directoryRequest;
       activeDirectoryRequests.set(uri, request);
@@ -283,7 +284,7 @@ export function createWorkspaceExplorerStore(
         const entries = await deps.listDirectory(uri);
         if (activeDirectoryRequests.get(uri) !== request) return;
         activeDirectoryRequests.delete(uri);
-        if (!hasFolderForUri(get().folders, uri)) return;
+        if (!hasAvailableFolder(get(), uri)) return;
         set((state) => ({
           entriesByDir: { ...state.entriesByDir, [uri]: entries },
           loadingDirs: omitKey(state.loadingDirs, uri),
@@ -292,7 +293,7 @@ export function createWorkspaceExplorerStore(
       } catch (error) {
         if (activeDirectoryRequests.get(uri) !== request) return;
         activeDirectoryRequests.delete(uri);
-        if (!hasFolderForUri(get().folders, uri)) return;
+        if (!hasAvailableFolder(get(), uri)) return;
         set((state) => ({
           loadingDirs: omitKey(state.loadingDirs, uri),
           errorByDir: {
@@ -357,6 +358,7 @@ export function createWorkspaceExplorerStore(
 
     return {
       folders: [],
+      appDocumentsFolder: null,
       entriesByDir: {},
       expandedDirs: {},
       collapsedRoots: {},
@@ -375,11 +377,40 @@ export function createWorkspaceExplorerStore(
         if (get().initialized) return;
         set({ initialized: true, error: null, notice: null });
 
-        const persisted = deps.readFolders();
-        if (persisted.length === 0) return;
-
         const request = ++initOperation;
-        set({ initializing: true });
+        let appFolder: WorkspaceFolder | null = null;
+        try {
+          appFolder = deps.getAppDocumentsFolder();
+        } catch {
+          appFolder = null;
+        }
+
+        const appEntriesByDir: Record<string, WorkspaceEntry[]> = {};
+        const appErrorByDir: Record<string, string> = {};
+        if (appFolder) {
+          try {
+            appEntriesByDir[appFolder.uri] = await deps.listDirectory(appFolder.uri);
+          } catch (error) {
+            appErrorByDir[appFolder.uri] = getErrorMessage(
+              error,
+              "Could not read App Documents.",
+            );
+          }
+          if (request !== initOperation) return;
+          set({ appDocumentsFolder: appFolder });
+        }
+
+        const persisted = deps.readFolders();
+        if (persisted.length === 0) {
+          set({ entriesByDir: appEntriesByDir, errorByDir: appErrorByDir });
+          return;
+        }
+
+        set({
+          initializing: true,
+          entriesByDir: appEntriesByDir,
+          errorByDir: appErrorByDir,
+        });
 
         const accessible = persisted.filter((folder) =>
           deps.isFolderAccessible(folder.uri),
@@ -402,7 +433,9 @@ export function createWorkspaceExplorerStore(
         if (request !== initOperation) return;
 
         const restored: WorkspaceFolder[] = [];
-        const entriesByDir: Record<string, WorkspaceEntry[]> = {};
+        const entriesByDir: Record<string, WorkspaceEntry[]> = {
+          ...appEntriesByDir,
+        };
         const failedMessages: string[] = [];
         for (const result of results) {
           if (result.entries) {
@@ -426,11 +459,11 @@ export function createWorkspaceExplorerStore(
           }
           set({
             folders: [],
-            entriesByDir: {},
+            entriesByDir: appEntriesByDir,
             expandedDirs: {},
             collapsedRoots: {},
             loadingDirs: {},
-            errorByDir: {},
+            errorByDir: appErrorByDir,
             initializing: false,
             notice,
           });
@@ -463,7 +496,7 @@ export function createWorkspaceExplorerStore(
           expandedDirs: {},
           collapsedRoots: {},
           loadingDirs: {},
-          errorByDir: {},
+          errorByDir: appErrorByDir,
           initializing: false,
           notice,
         });
@@ -578,7 +611,7 @@ export function createWorkspaceExplorerStore(
       renameEntry: async (entry, rawName) => {
         const state = get();
         if (state.busy || state.refreshing || state.initializing) return;
-        if (!hasFolderForUri(state.folders, entry.uri)) {
+        if (!hasAvailableFolder(state, entry.uri)) {
           set({ error: "That item is no longer in the workspace.", notice: null });
           return;
         }
@@ -641,7 +674,7 @@ export function createWorkspaceExplorerStore(
       deleteEntry: async (entry) => {
         const state = get();
         if (state.busy || state.refreshing || state.initializing) return;
-        if (!hasFolderForUri(state.folders, entry.uri)) {
+        if (!hasAvailableFolder(state, entry.uri)) {
           set({ error: "That item is no longer in the workspace.", notice: null });
           return;
         }
@@ -681,10 +714,90 @@ export function createWorkspaceExplorerStore(
         }
       },
 
+      createFile: async (directoryUri, rawName) => {
+        const state = get();
+        if (state.busy || state.refreshing || state.initializing) return;
+        if (!hasAvailableFolder(state, directoryUri)) {
+          set({ error: "That folder is no longer available.", notice: null });
+          return;
+        }
+        let name: string;
+        try {
+          name = validateEntryName(rawName);
+        } catch (error) {
+          set({
+            error: getErrorMessage(error, "Could not create the file."),
+            notice: null,
+          });
+          return;
+        }
+
+        set({
+          busy: true,
+          busyTask: { kind: "create", message: `Creating "${name}"…` },
+          error: null,
+          notice: null,
+        });
+        try {
+          await yieldToUi();
+          const result = await deps.createFile(directoryUri, name);
+          set({ busy: false, busyTask: null });
+          await get().refresh();
+          set({ notice: `Created "${result.name}".` });
+        } catch (error) {
+          set({
+            busy: false,
+            busyTask: null,
+            error: getErrorMessage(error, `Could not create "${name}".`),
+            notice: null,
+          });
+        }
+      },
+
+      createFolder: async (directoryUri, rawName) => {
+        const state = get();
+        if (state.busy || state.refreshing || state.initializing) return;
+        if (!hasAvailableFolder(state, directoryUri)) {
+          set({ error: "That folder is no longer available.", notice: null });
+          return;
+        }
+        let name: string;
+        try {
+          name = validateEntryName(rawName);
+        } catch (error) {
+          set({
+            error: getErrorMessage(error, "Could not create the folder."),
+            notice: null,
+          });
+          return;
+        }
+
+        set({
+          busy: true,
+          busyTask: { kind: "create", message: `Creating "${name}"…` },
+          error: null,
+          notice: null,
+        });
+        try {
+          await yieldToUi();
+          const result = await deps.createFolder(directoryUri, name);
+          set({ busy: false, busyTask: null });
+          await get().refresh();
+          set({ notice: `Created folder "${result.name}".` });
+        } catch (error) {
+          set({
+            busy: false,
+            busyTask: null,
+            error: getErrorMessage(error, `Could not create folder "${name}".`),
+            notice: null,
+          });
+        }
+      },
+
       insertFiles: async (directoryUri) => {
         const state = get();
         if (state.busy || state.refreshing || state.initializing) return;
-        if (!hasFolderForUri(state.folders, directoryUri)) {
+        if (!hasAvailableFolder(state, directoryUri)) {
           set({ error: "That folder is no longer available.", notice: null });
           return;
         }
@@ -701,7 +814,7 @@ export function createWorkspaceExplorerStore(
             set({ busy: false, busyTask: null });
             return;
           }
-          if (!hasFolderForUri(get().folders, directoryUri)) {
+          if (!hasAvailableFolder(get(), directoryUri)) {
             set({
               busy: false,
               busyTask: null,
@@ -796,7 +909,7 @@ export function createWorkspaceExplorerStore(
         if (state.busy || state.refreshing || state.initializing) return;
         const clipboard = state.clipboard;
         if (!clipboard) return;
-        if (!hasFolderForUri(state.folders, directoryUri)) {
+        if (!hasAvailableFolder(state, directoryUri)) {
           set({ error: "That folder is no longer available.", notice: null });
           return;
         }
@@ -905,7 +1018,12 @@ export function createWorkspaceExplorerStore(
 
       toggleRoot: (uri) => {
         const state = get();
-        if (!state.folders.some((folder) => folder.uri === uri)) return;
+        if (
+          !state.folders.some((folder) => folder.uri === uri) &&
+          state.appDocumentsFolder?.uri !== uri
+        ) {
+          return;
+        }
         if (state.collapsedRoots[uri]) {
           set({ collapsedRoots: omitKey(state.collapsedRoots, uri) });
           return;
@@ -915,8 +1033,8 @@ export function createWorkspaceExplorerStore(
 
       toggleDirectory: async (uri) => {
         const state = get();
-        if (state.folders.length === 0 || state.loadingDirs[uri]) return;
-        if (!hasFolderForUri(state.folders, uri)) return;
+        if (state.loadingDirs[uri]) return;
+        if (!hasAvailableFolder(state, uri)) return;
 
         if (state.expandedDirs[uri]) {
           set({ expandedDirs: omitKey(state.expandedDirs, uri) });
@@ -939,8 +1057,8 @@ export function createWorkspaceExplorerStore(
 
       reloadDirectory: async (uri) => {
         const state = get();
-        if (state.folders.length === 0 || state.loadingDirs[uri]) return;
-        if (!hasFolderForUri(state.folders, uri)) return;
+        if (state.loadingDirs[uri]) return;
+        if (!hasAvailableFolder(state, uri)) return;
         await loadDirectory(uri, {
           expand: true,
           fallback: "Could not read folder.",
@@ -949,8 +1067,12 @@ export function createWorkspaceExplorerStore(
 
       refresh: async () => {
         const state = get();
+        const appFolder = state.appDocumentsFolder;
+        const roots = appFolder
+          ? [appFolder, ...state.folders.filter((folder) => folder.uri !== appFolder.uri)]
+          : state.folders;
         if (
-          state.folders.length === 0 ||
+          roots.length === 0 ||
           state.refreshing ||
           state.busy ||
           state.initializing
@@ -959,7 +1081,6 @@ export function createWorkspaceExplorerStore(
         }
 
         const request = ++refreshOperation;
-        const roots = state.folders;
         const previouslyExpanded = state.expandedDirs;
         set({ refreshing: true, error: null });
 
@@ -1031,13 +1152,23 @@ export function createWorkspaceExplorerStore(
         refreshOperation += 1;
         activeDirectoryRequests.clear();
         deps.clearFolders();
+        const state = get();
+        const appFolder = state.appDocumentsFolder;
+        const entriesByDir =
+          appFolder && state.entriesByDir[appFolder.uri]
+            ? { [appFolder.uri]: state.entriesByDir[appFolder.uri] }
+            : {};
+        const errorByDir =
+          appFolder && state.errorByDir[appFolder.uri]
+            ? { [appFolder.uri]: state.errorByDir[appFolder.uri] }
+            : {};
         set({
           folders: [],
-          entriesByDir: {},
+          entriesByDir,
           expandedDirs: {},
           collapsedRoots: {},
           loadingDirs: {},
-          errorByDir: {},
+          errorByDir,
           clipboard: null,
           initializing: false,
           busy: false,

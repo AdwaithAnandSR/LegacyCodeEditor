@@ -29,12 +29,17 @@ import {
   getErrorMessage,
   pickTextDocument,
   saveTextDocumentAs,
+  saveTextDocumentToDirectory,
   utf8ByteLength,
   writeTextToUri,
 } from "@/workspace/fileService";
 import { detectLanguageFromFilename, languageDisplayName } from "@/workspace/languages";
-import { SAMPLE_CODE, SAMPLE_DOCUMENT_NAME } from "@/workspace/sampleDocument";
-import { workspaceExplorerStore } from "@/workspace/workspaceExplorerStore";
+import { WelcomeScreen } from "@/workspace/WelcomeScreen";
+import {
+  workspaceExplorerStore,
+  useWorkspaceExplorerStore,
+} from "@/workspace/workspaceExplorerStore";
+import { pickWorkspaceFolder } from "@/workspace/workspaceFiles";
 import { workspaceSession } from "@/workspace/workspaceSession";
 
 interface StatusMessage {
@@ -47,11 +52,18 @@ function summarizeTitles(titles: string[]): string {
   return titles.length > 2 ? `${visible} +${titles.length - 2} more` : visible;
 }
 
+type SaveDestination =
+  | { kind: "appDocuments" }
+  | { kind: "folder"; uri: string; name: string };
+
 interface SaveModalState {
   documentId: string;
   mode: "save" | "saveAs";
   initialName: string;
+  destination: SaveDestination;
 }
+
+const APP_DOCUMENTS_DESTINATION: SaveDestination = { kind: "appDocuments" };
 
 const LANGUAGES: SyntaxLanguage[] = ["javascript", "typescript", "json"];
 
@@ -65,10 +77,14 @@ export default function EditorScreen() {
   const markDocumentSaved = useDocumentStore((state) => state.markDocumentSaved);
   const setDocumentLanguage = useDocumentStore((state) => state.setDocumentLanguage);
 
+  const workspaceFolders = useWorkspaceExplorerStore((state) => state.folders);
+
   const [busy, setBusy] = useState(false);
+  const [workspaceReady, setWorkspaceReady] = useState(false);
   const [status, setStatus] = useState<StatusMessage | null>(null);
   const [actionsVisible, setActionsVisible] = useState(false);
   const [languagePickerVisible, setLanguagePickerVisible] = useState(false);
+  const [locationPickerVisible, setLocationPickerVisible] = useState(false);
   const [saveModal, setSaveModal] = useState<SaveModalState | null>(null);
 
   const activeDoc = documents.find((doc) => doc.id === activeId) ?? null;
@@ -89,14 +105,7 @@ export default function EditorScreen() {
         console.warn("Failed to initialize workspace session", error);
       }
       if (cancelled) return;
-
-      if (documentStore.getState().documents.length === 0) {
-        documentStore.getState().createDocument({
-          title: SAMPLE_DOCUMENT_NAME,
-          content: SAMPLE_CODE,
-          language: "typescript",
-        });
-      }
+      setWorkspaceReady(true);
 
       if (!result) return;
       const problems: string[] = [];
@@ -177,6 +186,18 @@ export default function EditorScreen() {
     navigation.openDrawer();
   }, [navigation]);
 
+  const handleOpenAppDocuments = useCallback(() => {
+    if (busy) return;
+    void KeyboardController.dismiss();
+    const explorer = workspaceExplorerStore.getState();
+    void explorer.initialize();
+    const appFolder = explorer.appDocumentsFolder;
+    if (appFolder && explorer.collapsedRoots[appFolder.uri]) {
+      explorer.toggleRoot(appFolder.uri);
+    }
+    navigation.openDrawer();
+  }, [busy, navigation]);
+
   const handleOpen = useCallback(async () => {
     if (busy) return;
     void KeyboardController.dismiss();
@@ -213,6 +234,7 @@ export default function EditorScreen() {
         documentId: activeDoc.id,
         mode: "save",
         initialName: activeDoc.title,
+        destination: APP_DOCUMENTS_DESTINATION,
       });
       return;
     }
@@ -225,6 +247,7 @@ export default function EditorScreen() {
         documentId: activeDoc.id,
         mode: "saveAs",
         initialName: activeDoc.title,
+        destination: APP_DOCUMENTS_DESTINATION,
       });
       return;
     }
@@ -261,6 +284,7 @@ export default function EditorScreen() {
                   documentId: activeDoc.id,
                   mode: "saveAs",
                   initialName: activeDoc.title,
+                  destination: APP_DOCUMENTS_DESTINATION,
                 });
               },
             },
@@ -280,7 +304,15 @@ export default function EditorScreen() {
       setBusy(true);
       try {
         const content = saveModalDoc.stateManager.getContent();
-        const saved = saveTextDocumentAs(name, content, saveModalDoc.language);
+        const saved =
+          saveModal.destination.kind === "appDocuments"
+            ? saveTextDocumentAs(name, content, saveModalDoc.language)
+            : saveTextDocumentToDirectory(
+                saveModal.destination.uri,
+                name,
+                content,
+                saveModalDoc.language,
+              );
         const language = detectLanguageFromFilename(saved.name);
         markDocumentSaved(saveModalDoc.id, {
           title: saved.name,
@@ -289,6 +321,8 @@ export default function EditorScreen() {
           canWrite: true,
         });
         setSaveModal(null);
+        setLocationPickerVisible(false);
+        void workspaceExplorerStore.getState().refresh();
         setStatus({
           kind: "info",
           message: `Saved ${saved.name} (${formatFileSize(saved.size)})`,
@@ -367,8 +401,79 @@ export default function EditorScreen() {
       documentId: doc.id,
       mode: "saveAs",
       initialName: doc.title,
+      destination: APP_DOCUMENTS_DESTINATION,
     });
   }, []);
+
+  const handleChooseSaveFolder = useCallback(async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const picked = await pickWorkspaceFolder();
+      if (picked) {
+        setSaveModal((current) =>
+          current
+            ? {
+                ...current,
+                destination: {
+                  kind: "folder",
+                  uri: picked.uri,
+                  name: picked.name,
+                },
+              }
+            : current,
+        );
+      }
+    } catch (error) {
+      Alert.alert(
+        "Couldn't choose folder",
+        getErrorMessage(error, "Could not open the folder picker."),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }, [busy]);
+
+  const setSaveDestination = useCallback((destination: SaveDestination) => {
+    setSaveModal((current) =>
+      current ? { ...current, destination } : current,
+    );
+  }, []);
+
+  const locationActions: ActionSheetItem[] = [
+    {
+      label: `App Documents${
+        saveModal?.destination.kind === "appDocuments" ? "  ✓" : ""
+      }`,
+      onPress: () => {
+        setLocationPickerVisible(false);
+        setSaveDestination(APP_DOCUMENTS_DESTINATION);
+      },
+    },
+    ...workspaceFolders.map((folder) => ({
+      label: `Folder: ${folder.name}${
+        saveModal?.destination.kind === "folder" &&
+        saveModal.destination.uri === folder.uri
+          ? "  ✓"
+          : ""
+      }`,
+      onPress: () => {
+        setLocationPickerVisible(false);
+        setSaveDestination({
+          kind: "folder",
+          uri: folder.uri,
+          name: folder.name,
+        });
+      },
+    })),
+    {
+      label: "Choose Folder…",
+      onPress: () => {
+        setLocationPickerVisible(false);
+        void handleChooseSaveFolder();
+      },
+    },
+  ];
 
   const actions: ActionSheetItem[] = [
     {
@@ -435,7 +540,9 @@ export default function EditorScreen() {
     ? `${languageDisplayName(activeDoc.language)} · ${
         activeDoc.canWrite ? documentState : `Read-only · ${documentState}`
       }`
-    : "";
+    : workspaceReady
+      ? "No file open"
+      : "Restoring workspace…";
 
   return (
     <SafeAreaView style={styles.safe} edges={["top"]}>
@@ -473,13 +580,15 @@ export default function EditorScreen() {
         </View>
       </View>
 
-        <DocumentTabs
-          documents={documents}
-          activeId={activeId}
-          onSelect={handleSelectDocument}
-          onClose={handleCloseDocument}
-          onNew={handleNewDocument}
-        />
+        {documents.length > 0 ? (
+          <DocumentTabs
+            documents={documents}
+            activeId={activeId}
+            onSelect={handleSelectDocument}
+            onClose={handleCloseDocument}
+            onNew={handleNewDocument}
+          />
+        ) : null}
 
         {status ? (
           <View
@@ -507,14 +616,22 @@ export default function EditorScreen() {
           </View>
         ) : null}
 
-        {activeDoc ? (
+        {!workspaceReady ? (
+          <View style={styles.loading}>
+            <ActivityIndicator color="#CCCCCC" />
+          </View>
+        ) : activeDoc ? (
           <View style={styles.editorContainer}>
             <EditorCanvas key={activeDoc.id} stateManager={activeDoc.stateManager} />
           </View>
         ) : (
-          <View style={styles.loading}>
-            <ActivityIndicator color="#CCCCCC" />
-          </View>
+          <WelcomeScreen
+            busy={busy}
+            onNewFile={handleNewDocument}
+            onOpenFile={() => void handleOpen()}
+            onOpenFolder={() => void handleOpenFolder()}
+            onOpenAppDocuments={handleOpenAppDocuments}
+          />
         )}
 
         {saveModal && saveModalDoc ? (
@@ -525,8 +642,24 @@ export default function EditorScreen() {
             initialName={saveModal.initialName}
             confirmLabel={saveModal.mode === "saveAs" ? "Save As" : "Save"}
             submitting={busy}
+            destination={
+              saveModal.destination.kind === "appDocuments"
+                ? "App Documents"
+                : saveModal.destination.name
+            }
+            onChangeDestination={() => {
+              if (!busy) setLocationPickerVisible(true);
+            }}
+            hint={
+              saveModal.destination.kind === "appDocuments"
+                ? "Saved inside the app's documents folder. Choose Change to pick another folder."
+                : `Saved inside "${saveModal.destination.name}" on this device.`
+            }
             onCancel={() => {
-              if (!busy) setSaveModal(null);
+              if (!busy) {
+                setSaveModal(null);
+                setLocationPickerVisible(false);
+              }
             }}
             onSubmit={handleSaveName}
           />
@@ -544,6 +677,13 @@ export default function EditorScreen() {
           title="Syntax Language"
           actions={languageActions}
           onClose={() => setLanguagePickerVisible(false)}
+        />
+
+        <ActionSheetModal
+          visible={locationPickerVisible && saveModal !== null}
+          title="Save Location"
+          actions={locationActions}
+          onClose={() => setLocationPickerVisible(false)}
         />
     </SafeAreaView>
   );

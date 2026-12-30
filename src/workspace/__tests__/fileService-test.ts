@@ -10,6 +10,7 @@ import {
   pickTextDocument,
   readTextDocumentContent,
   saveTextDocumentAs,
+  saveTextDocumentToDirectory,
   utf8ByteLength,
   validateTextContent,
   writeTextToUri,
@@ -23,10 +24,12 @@ jest.mock("expo-file-system", () => {
   const state: {
     files: Map<string, string>;
     dirs: Set<string>;
+    directories: Map<string, Set<string>>;
     failWriteUris: Set<string>;
   } = {
     files: new Map(),
     dirs: new Set(),
+    directories: new Map(),
     failWriteUris: new Set(),
   };
 
@@ -113,6 +116,39 @@ jest.mock("expo-file-system", () => {
 
     create() {
       state.dirs.add(this.uri);
+      if (!state.directories.has(this.uri)) {
+        state.directories.set(this.uri, new Set());
+      }
+    }
+
+    list() {
+      const names = state.directories.get(this.uri);
+      if (!names) return [];
+      return Array.from(names).map((name) => {
+        const entryUri = `${this.uri.replace(/\/+$/, "")}/${name}`;
+        if (state.files.has(entryUri)) return new MockFile(entryUri);
+        return Object.assign(new MockFile(entryUri), { isDirectory: true });
+      });
+    }
+
+    createFile(name: string) {
+      const entryUri = `${this.uri.replace(/\/+$/, "")}/${name}`;
+      if (!state.directories.has(this.uri)) {
+        state.directories.set(this.uri, new Set());
+      }
+      state.directories.get(this.uri)!.add(name);
+      state.files.set(entryUri, "");
+      return new MockFile(entryUri);
+    }
+
+    createDirectory(name: string) {
+      const entryUri = `${this.uri.replace(/\/+$/, "")}/${name}`;
+      state.dirs.add(entryUri);
+      if (!state.directories.has(this.uri)) {
+        state.directories.set(this.uri, new Set());
+      }
+      state.directories.get(this.uri)!.add(name);
+      return new MockDirectory(entryUri);
     }
   }
 
@@ -149,6 +185,7 @@ const fsState = (
     __state: {
       files: Map<string, string>;
       dirs: Set<string>;
+      directories: Map<string, Set<string>>;
       failWriteUris: Set<string>;
     };
   }
@@ -158,6 +195,7 @@ beforeEach(() => {
   jest.clearAllMocks();
   fsState.files.clear();
   fsState.dirs.clear();
+  fsState.directories.clear();
   fsState.failWriteUris.clear();
   mockSharing.isAvailableAsync.mockResolvedValue(true);
   mockSharing.shareAsync.mockResolvedValue();
@@ -372,6 +410,55 @@ describe("saving and exporting files", () => {
     const second = saveTextDocumentAs("format.json", "{}", "typescript");
     expect(second.name).toBe("format.json");
     expect(fsState.files.get(second.uri)).toBe("{}");
+  });
+
+  test("saves into a chosen directory and overwrites an existing file", () => {
+    const folderUri = "content://tree/primary%3ADownloads";
+    fsState.dirs.add(folderUri);
+    fsState.directories.set(folderUri, new Set());
+
+    const saved = saveTextDocumentToDirectory(
+      folderUri,
+      "../notes",
+      "const x = 1;",
+      "typescript",
+    );
+
+    expect(saved).toEqual({
+      uri: `${folderUri}/notes.ts`,
+      name: "notes.ts",
+      size: 12,
+    });
+    expect(fsState.files.get(saved.uri)).toBe("const x = 1;");
+
+    const overwritten = saveTextDocumentToDirectory(
+      folderUri,
+      "notes.ts",
+      "next",
+      "typescript",
+    );
+    expect(overwritten).toEqual({
+      uri: `${folderUri}/notes.ts`,
+      name: "notes.ts",
+      size: 4,
+    });
+    expect(fsState.files.get(overwritten.uri)).toBe("next");
+  });
+
+  test("reports a missing chosen save directory", () => {
+    expect(() =>
+      saveTextDocumentToDirectory(
+        "content://tree/missing",
+        "notes.ts",
+        "data",
+        "typescript",
+      ),
+    ).toThrow(
+      expect.objectContaining({
+        code: "write-failed",
+        message: expect.stringContaining("no longer available"),
+      }),
+    );
   });
 
   test("exports a cache copy and opens the share sheet", async () => {
