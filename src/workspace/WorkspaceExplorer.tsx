@@ -15,7 +15,13 @@ import {
   type DrawerContentComponentProps,
 } from "expo-router/drawer";
 import { KeyboardController } from "react-native-keyboard-controller";
+import Animated, {
+  FadeInDown,
+  FadeOutUp,
+  ReduceMotion,
+} from "react-native-reanimated";
 
+import { useEditorPreferences } from "../store/useEditorPreferences";
 import { ActionSheetModal, type ActionSheetItem } from "./ActionSheetModal";
 import { SaveNameModal } from "./SaveNameModal";
 import {
@@ -35,6 +41,9 @@ import { flattenWorkspaceTree, type WorkspaceTreeRow } from "./workspaceTree";
 const ROW_BASE_PADDING = 8;
 const TREE_INDENT = 14;
 const LONG_PRESS_DELAY = 400;
+const NOTICE_AUTO_DISMISS_MS = 5000;
+const NOTICE_ENTER_DURATION = 220;
+const NOTICE_EXIT_DURATION = 180;
 
 type ExplorerMenuTarget =
   | { kind: "root"; folder: WorkspaceFolder }
@@ -49,6 +58,46 @@ function fileBadge(name: string): { label: string; color: string } {
   return { label: "·", color: "#8A8A8A" };
 }
 
+function NoticeBanner({
+  message,
+  onDismiss,
+  animationsEnabled,
+}: {
+  message: string;
+  onDismiss: () => void;
+  animationsEnabled: boolean;
+}) {
+  return (
+    <Animated.View
+      entering={
+        animationsEnabled
+          ? FadeInDown.duration(NOTICE_ENTER_DURATION).reduceMotion(
+              ReduceMotion.System,
+            )
+          : undefined
+      }
+      exiting={
+        animationsEnabled
+          ? FadeOutUp.duration(NOTICE_EXIT_DURATION).reduceMotion(
+              ReduceMotion.System,
+            )
+          : undefined
+      }
+      style={styles.noticeBanner}
+    >
+      <Text style={styles.noticeBannerText}>{message}</Text>
+      <Pressable
+        onPress={onDismiss}
+        hitSlop={8}
+        accessibilityRole="button"
+        accessibilityLabel="Dismiss message"
+      >
+        <Text style={styles.bannerDismiss}>✕</Text>
+      </Pressable>
+    </Animated.View>
+  );
+}
+
 export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
   const drawerStatus = useDrawerStatus();
   const folders = useWorkspaceExplorerStore((state) => state.folders);
@@ -60,10 +109,18 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
   const initialized = useWorkspaceExplorerStore((state) => state.initialized);
   const initializing = useWorkspaceExplorerStore((state) => state.initializing);
   const busy = useWorkspaceExplorerStore((state) => state.busy);
+  const busyTask = useWorkspaceExplorerStore((state) => state.busyTask);
   const refreshing = useWorkspaceExplorerStore((state) => state.refreshing);
   const storeError = useWorkspaceExplorerStore((state) => state.error);
   const notice = useWorkspaceExplorerStore((state) => state.notice);
   const clipboard = useWorkspaceExplorerStore((state) => state.clipboard);
+
+  const noticeAnimationsEnabled = useEditorPreferences(
+    (state) => state.noticeAnimationsEnabled,
+  );
+  const noticeAutoDismissEnabled = useEditorPreferences(
+    (state) => state.noticeAutoDismissEnabled,
+  );
 
   const documents = useDocumentStore((state) => state.documents);
   const activeId = useDocumentStore((state) => state.activeId);
@@ -82,6 +139,14 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
       void KeyboardController.dismiss();
     }
   }, [drawerStatus]);
+
+  useEffect(() => {
+    if (!notice || !noticeAutoDismissEnabled) return;
+    const timer = setTimeout(() => {
+      workspaceExplorerStore.getState().clearNotice();
+    }, NOTICE_AUTO_DISMISS_MS);
+    return () => clearTimeout(timer);
+  }, [notice, noticeAutoDismissEnabled]);
 
   const docsByUri = useMemo(() => {
     const map = new Map<string, EditorDocument>();
@@ -249,8 +314,9 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
             onPress={() => handleToggleRoot(item.folder.uri)}
             onLongPress={() => openFolderMenu(item.folder)}
             delayLongPress={LONG_PRESS_DELAY}
+            disabled={busy}
             accessibilityRole="button"
-            accessibilityState={{ expanded }}
+            accessibilityState={{ expanded, disabled: busy }}
             accessibilityHint="Long press for folder options"
             accessibilityLabel={`Folder ${item.folder.name}, ${
               expanded ? "expanded" : "collapsed"
@@ -285,7 +351,9 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
               pressed && styles.rowPressed,
             ]}
             onPress={() => handleRetryDirectory(item.uri)}
+            disabled={busy}
             accessibilityRole="button"
+            accessibilityState={{ disabled: busy }}
             accessibilityLabel={`${item.message} Tap to retry`}
           >
             <Text style={styles.treeErrorText} numberOfLines={2}>
@@ -310,8 +378,9 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
             onPress={() => handleToggleDirectory(entry.uri)}
             onLongPress={() => openEntryMenu(entry)}
             delayLongPress={LONG_PRESS_DELAY}
+            disabled={busy}
             accessibilityRole="button"
-            accessibilityState={{ expanded }}
+            accessibilityState={{ expanded, disabled: busy }}
             accessibilityHint="Long press for folder options"
             accessibilityLabel={`Folder ${entry.name}, ${expanded ? "expanded" : "collapsed"}`}
           >
@@ -345,9 +414,9 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
           onPress={() => void handleOpenFile(entry)}
           onLongPress={() => openEntryMenu(entry)}
           delayLongPress={LONG_PRESS_DELAY}
-          disabled={openingUri !== null}
+          disabled={openingUri !== null || busy}
           accessibilityRole="button"
-          accessibilityState={{ selected: active }}
+          accessibilityState={{ selected: active, disabled: openingUri !== null || busy }}
           accessibilityHint="Long press for file options"
           accessibilityLabel={`${entry.name}${doc ? ", open" : ""}${
             doc?.isDirty ? ", unsaved changes" : ""
@@ -376,6 +445,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     },
     [
       activeId,
+      busy,
       collapsedRoots,
       docsByUri,
       expandedDirs,
@@ -391,6 +461,9 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
   );
 
   const initializingFolder = !initialized || initializing;
+  const choosingFolder = busy && busyTask?.kind === "choose-folder";
+  const busyMessage = busy ? (busyTask?.message ?? "Working…") : null;
+  const showBusyBanner = busyMessage !== null && !choosingFolder;
   const bannerMessage = openError ?? storeError;
 
   const menuActions: ActionSheetItem[] = [];
@@ -566,17 +639,11 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
                 )}
               </Pressable>
               {notice ? (
-                <View style={styles.noticeBanner}>
-                  <Text style={styles.noticeBannerText}>{notice}</Text>
-                  <Pressable
-                    onPress={dismissNotice}
-                    hitSlop={8}
-                    accessibilityRole="button"
-                    accessibilityLabel="Dismiss message"
-                  >
-                    <Text style={styles.bannerDismiss}>✕</Text>
-                  </Pressable>
-                </View>
+                <NoticeBanner
+                  message={notice}
+                  onDismiss={dismissNotice}
+                  animationsEnabled={noticeAnimationsEnabled}
+                />
               ) : null}
               {storeError ? (
                 <View style={styles.banner}>
@@ -619,7 +686,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
               accessibilityRole="button"
               accessibilityLabel="Add folder"
             >
-              {busy ? (
+              {choosingFolder ? (
                 <ActivityIndicator size="small" color="#D4D4D4" />
               ) : (
                 <Text style={styles.folderActionLabel}>Add Folder</Text>
@@ -627,18 +694,26 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
             </Pressable>
           </View>
 
-          {notice ? (
-            <View style={styles.noticeBanner}>
-              <Text style={styles.noticeBannerText}>{notice}</Text>
-              <Pressable
-                onPress={dismissNotice}
-                hitSlop={8}
-                accessibilityRole="button"
-                accessibilityLabel="Dismiss message"
-              >
-                <Text style={styles.bannerDismiss}>✕</Text>
-              </Pressable>
+          {showBusyBanner && busyMessage ? (
+            <View
+              style={styles.busyBanner}
+              accessibilityRole="progressbar"
+              accessibilityLabel={busyMessage}
+              accessibilityLiveRegion="polite"
+            >
+              <ActivityIndicator size="small" color="#4FA3E8" />
+              <Text style={styles.busyBannerText} numberOfLines={2}>
+                {busyMessage}
+              </Text>
             </View>
+          ) : null}
+
+          {notice ? (
+            <NoticeBanner
+              message={notice}
+              onDismiss={dismissNotice}
+              animationsEnabled={noticeAnimationsEnabled}
+            />
           ) : null}
 
           {bannerMessage ? (
@@ -878,6 +953,23 @@ const styles = StyleSheet.create({
     color: "#D4D4D4",
     fontSize: 11,
     fontWeight: "600",
+  },
+  busyBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#203247",
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: "#2D4A66",
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  busyBannerText: {
+    flex: 1,
+    color: "#CFE6FA",
+    fontSize: 12,
+    fontWeight: "600",
+    lineHeight: 16,
   },
   rootRow: {
     backgroundColor: "#2A2D2E",

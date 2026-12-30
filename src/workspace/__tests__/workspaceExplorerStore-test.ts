@@ -2,7 +2,11 @@ import {
   createWorkspaceExplorerStore,
   type WorkspaceExplorerDependencies,
 } from "../workspaceExplorerStore";
-import type { WorkspaceEntry, WorkspaceFolder } from "../workspaceFiles";
+import type {
+  WorkspaceEntry,
+  WorkspaceFolder,
+  WorkspaceMutationResult,
+} from "../workspaceFiles";
 
 jest.mock("../../editor/EditorStateManager", () => ({
   EditorStateManager: class MockEditorStateManager {},
@@ -1034,6 +1038,66 @@ describe("workspace explorer context actions", () => {
       },
     ]);
     expect(store.getState().clipboard).toBeNull();
+  });
+
+  test("reports progress while pasting and clears it when finished", async () => {
+    const deps = makeDeps();
+    const main = fileEntry("main.ts");
+    jest.mocked(deps.listDirectory).mockResolvedValue([main]);
+    const store = await setupChosenFolder(deps, [main]);
+    const pending = deferred<WorkspaceMutationResult>();
+    jest.mocked(deps.copyEntry).mockReturnValue(pending.promise);
+
+    store.getState().copyEntry(main);
+    const pasting = store.getState().pasteEntry(ROOT.uri);
+
+    expect(store.getState()).toMatchObject({
+      busy: true,
+      busyTask: {
+        kind: "paste",
+        message: 'Copying file "main.ts"…',
+      },
+    });
+
+    pending.resolve({
+      uri: `${ROOT.uri}/file/main (1).ts`,
+      name: "main (1).ts",
+      uriMap: { [main.uri]: `${ROOT.uri}/file/main (1).ts` },
+    });
+    await pasting;
+
+    expect(store.getState()).toMatchObject({
+      busy: false,
+      busyTask: null,
+      notice: 'Copied "main.ts" as "main (1).ts".',
+    });
+  });
+
+  test("reports progress while deleting and clears it on failure", async () => {
+    const deps = makeDeps();
+    const main = fileEntry("main.ts");
+    const store = await setupChosenFolder(deps, [main]);
+    const pending = deferred<void>();
+    jest.mocked(deps.deleteEntry).mockReturnValue(pending.promise);
+
+    const deleting = store.getState().deleteEntry(main);
+    expect(store.getState()).toMatchObject({
+      busy: true,
+      busyTask: {
+        kind: "delete",
+        message: 'Deleting "main.ts"…',
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    pending.reject(new Error("Locked"));
+    await deleting;
+
+    expect(store.getState()).toMatchObject({
+      busy: false,
+      busyTask: null,
+      error: "Locked",
+    });
   });
 
   test("keeps the clipboard and reports errors when a paste fails", async () => {

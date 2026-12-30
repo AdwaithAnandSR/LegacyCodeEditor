@@ -1,0 +1,22 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <path
+    d="M 388 394 L 268 512 L 388 630"
+    stroke="#FFFFFF"
+    stroke-width="62"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M 636 394 L 756 512 L 636 630"
+    stroke="#FFFFFF"
+    stroke-width="62"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M 548 326 L 476 698"
+    stroke="#FFFFFF"
+    stroke-width="58"
+    stroke-linecap="round"
+  />
+</svg>

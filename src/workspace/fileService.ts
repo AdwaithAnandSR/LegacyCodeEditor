@@ -4,10 +4,14 @@ import * as Sharing from "expo-sharing";
 
 import { persistDocumentUriAccess } from "./documentAccess";
 import {
+  detectLanguageFromFilename,
   mimeTypeForLanguage,
   normalizeDocumentName,
   sanitizeFileName,
 } from "./languages";
+import { displayNameFromUri } from "./pathUtils";
+
+export const APP_DOCUMENTS_FOLDER_NAME = "App Documents";
 
 export const MAX_OPEN_FILE_BYTES = 16 * 1024 * 1024;
 
@@ -223,7 +227,7 @@ export function writeTextToUri(uri: string, content: string): void {
   }
 }
 
-function ensureAppDocumentsDirectory(): Directory {
+export function ensureAppDocumentsDirectory(): Directory {
   const directory = new Directory(Paths.document, "documents");
   if (!directory.exists) {
     directory.create({ intermediates: true, idempotent: true });
@@ -231,17 +235,42 @@ function ensureAppDocumentsDirectory(): Directory {
   return directory;
 }
 
-export function saveTextDocumentAs(
+export function getAppDocumentsFolder(): { uri: string; name: string } {
+  const directory = ensureAppDocumentsDirectory();
+  return { uri: directory.uri, name: APP_DOCUMENTS_FOLDER_NAME };
+}
+
+export function saveTextDocumentToDirectory(
+  directoryUri: string,
   rawName: string,
   content: string,
   language: Parameters<typeof normalizeDocumentName>[1],
 ): SavedTextDocument {
   const name = normalizeDocumentName(rawName, language);
   try {
-    const directory = ensureAppDocumentsDirectory();
-    const file = new File(directory, name);
-    file.write(content);
-    return { uri: file.uri, name, size: utf8ByteLength(content) };
+    const directory = new Directory(directoryUri);
+    if (!directory.exists) {
+      throw new Error("The selected folder is no longer available.");
+    }
+    const lowerName = name.toLowerCase();
+    const existing = directory
+      .list()
+      .find((entry) => displayNameFromUri(entry.uri).toLowerCase() === lowerName);
+    if (existing instanceof Directory) {
+      throw new Error(`A folder named "${name}" already exists in this location.`);
+    }
+
+    const fileUri =
+      existing?.uri ??
+      directory
+        .createFile(name, mimeTypeForLanguage(detectLanguageFromFilename(name)))
+        .uri;
+    writeTextToUri(fileUri, content);
+    return {
+      uri: fileUri,
+      name: displayNameFromUri(fileUri) || name,
+      size: utf8ByteLength(content),
+    };
   } catch (error) {
     if (error instanceof FileOperationError) throw error;
     throw new FileOperationError(
@@ -249,6 +278,15 @@ export function saveTextDocumentAs(
       `Could not save "${name}": ${getErrorMessage(error, "unknown error")}`,
     );
   }
+}
+
+export function saveTextDocumentAs(
+  rawName: string,
+  content: string,
+  language: Parameters<typeof normalizeDocumentName>[1],
+): SavedTextDocument {
+  const directory = ensureAppDocumentsDirectory();
+  return saveTextDocumentToDirectory(directory.uri, rawName, content, language);
 }
 
 export async function exportTextDocument(

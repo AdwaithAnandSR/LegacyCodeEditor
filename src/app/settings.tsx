@@ -63,6 +63,12 @@ export default function SettingsScreen() {
   const keyboardAccessoryBarMode = useEditorPreferences(
     (state) => state.keyboardAccessoryBarMode,
   );
+  const noticeAnimationsEnabled = useEditorPreferences(
+    (state) => state.noticeAnimationsEnabled,
+  );
+  const noticeAutoDismissEnabled = useEditorPreferences(
+    (state) => state.noticeAutoDismissEnabled,
+  );
 
   useEffect(() => {
     void KeyboardController.dismiss();
@@ -88,6 +94,14 @@ export default function SettingsScreen() {
 
   const handleDefaultLanguage = (language: SyntaxLanguage) => {
     useEditorPreferences.getState().setDefaultLanguage(language);
+  };
+
+  const handleNoticeAnimations = (enabled: boolean) => {
+    useEditorPreferences.getState().setNoticeAnimationsEnabled(enabled);
+  };
+
+  const handleNoticeAutoDismiss = (enabled: boolean) => {
+    useEditorPreferences.getState().setNoticeAutoDismissEnabled(enabled);
   };
 
   const handleReset = () => {
@@ -151,9 +165,7 @@ export default function SettingsScreen() {
             onChange={handleKeyboardAccessoryBarMode}
             accessibilityLabel="Keyboard accessory bar visibility"
           />
-          <Text style={styles.hint}>
-            Swipe or tap to choose when the typing shortcut bar appears in the editor.
-          </Text>
+          
         </View>
 
         <Text style={styles.sectionLabel}>Line endings</Text>
@@ -183,6 +195,23 @@ export default function SettingsScreen() {
             Used for new untitled files. Opened files detect their language from the
             extension.
           </Text>
+        </View>
+
+        <Text style={styles.sectionLabel}>Workspace notices</Text>
+        <View style={styles.card}>
+          <SettingSwitch
+            title="Animate notices"
+            subtitle="Slide and fade workspace explorer notices in and out."
+            value={noticeAnimationsEnabled}
+            onValueChange={handleNoticeAnimations}
+          />
+          <View style={styles.divider} />
+          <SettingSwitch
+            title="Auto-dismiss notices"
+            subtitle="Hide workspace explorer notices automatically after 5 seconds."
+            value={noticeAutoDismissEnabled}
+            onValueChange={handleNoticeAutoDismiss}
+          />
         </View>
 
         <Pressable

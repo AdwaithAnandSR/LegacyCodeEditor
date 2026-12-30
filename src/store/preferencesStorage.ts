@@ -9,6 +9,8 @@ export interface EditorPreferenceValues {
   lineEnding: LineEnding;
   defaultLanguage: SyntaxLanguage;
   keyboardAccessoryBarMode: KeyboardAccessoryBarMode;
+  noticeAnimationsEnabled: boolean;
+  noticeAutoDismissEnabled: boolean;
 }
 
 export const DEFAULT_EDITOR_PREFERENCES: EditorPreferenceValues = {
@@ -17,6 +19,8 @@ export const DEFAULT_EDITOR_PREFERENCES: EditorPreferenceValues = {
   lineEnding: "lf",
   defaultLanguage: "javascript",
   keyboardAccessoryBarMode: "keyboard",
+  noticeAnimationsEnabled: true,
+  noticeAutoDismissEnabled: true,
 };
 
 export const PREFERENCE_STORAGE_KEYS = {
@@ -25,6 +29,8 @@ export const PREFERENCE_STORAGE_KEYS = {
   lineEnding: "editor.lineEnding",
   defaultLanguage: "editor.defaultLanguage",
   keyboardAccessoryBarMode: "editor.keyboardAccessoryBarMode",
+  noticeAnimationsEnabled: "editor.noticeAnimationsEnabled",
+  noticeAutoDismissEnabled: "editor.noticeAutoDismissEnabled",
 } as const satisfies Record<keyof EditorPreferenceValues, string>;
 
 export interface PreferenceStorage {
@@ -113,6 +119,16 @@ export function readEditorPreferences(
     keyboardAccessoryBarMode: isKeyboardAccessoryBarMode(keyboardAccessoryBarMode)
       ? keyboardAccessoryBarMode
       : DEFAULT_EDITOR_PREFERENCES.keyboardAccessoryBarMode,
+    noticeAnimationsEnabled: readBoolean(
+      storage,
+      PREFERENCE_STORAGE_KEYS.noticeAnimationsEnabled,
+      DEFAULT_EDITOR_PREFERENCES.noticeAnimationsEnabled,
+    ),
+    noticeAutoDismissEnabled: readBoolean(
+      storage,
+      PREFERENCE_STORAGE_KEYS.noticeAutoDismissEnabled,
+      DEFAULT_EDITOR_PREFERENCES.noticeAutoDismissEnabled,
+    ),
   };
 }
 

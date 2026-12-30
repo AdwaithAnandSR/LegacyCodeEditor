@@ -21,6 +21,8 @@ export interface EditorPreferencesState extends EditorPreferenceValues {
   setLineEnding: (lineEnding: LineEnding) => void;
   setDefaultLanguage: (language: SyntaxLanguage) => void;
   setKeyboardAccessoryBarMode: (mode: KeyboardAccessoryBarMode) => void;
+  setNoticeAnimationsEnabled: (enabled: boolean) => void;
+  setNoticeAutoDismissEnabled: (enabled: boolean) => void;
   resetPreferences: () => void;
 }
 
@@ -48,6 +50,14 @@ export function createEditorPreferencesStore(
     setKeyboardAccessoryBarMode: (mode: KeyboardAccessoryBarMode) => {
       saveEditorPreference(storage, "keyboardAccessoryBarMode", mode);
       set({ keyboardAccessoryBarMode: mode });
+    },
+    setNoticeAnimationsEnabled: (enabled: boolean) => {
+      saveEditorPreference(storage, "noticeAnimationsEnabled", enabled);
+      set({ noticeAnimationsEnabled: enabled });
+    },
+    setNoticeAutoDismissEnabled: (enabled: boolean) => {
+      saveEditorPreference(storage, "noticeAutoDismissEnabled", enabled);
+      set({ noticeAutoDismissEnabled: enabled });
     },
     resetPreferences: () => {
       clearEditorPreferences(storage);

@@ -1,0 +1,66 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <radialGradient id="bgVignette" cx="50%" cy="46%" r="72%">
+      <stop offset="0%" stop-color="#25282E" />
+      <stop offset="55%" stop-color="#1E1E1E" />
+      <stop offset="100%" stop-color="#131518" />
+    </radialGradient>
+    <radialGradient id="ambientGlow" cx="50%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#0E7AD4" stop-opacity="0.28" />
+      <stop offset="48%" stop-color="#0E7AD4" stop-opacity="0.09" />
+      <stop offset="100%" stop-color="#0E7AD4" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="gridFade" cx="50%" cy="50%" r="44%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="1" />
+      <stop offset="65%" stop-color="#FFFFFF" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </radialGradient>
+    <pattern id="editorGrid" width="64" height="64" patternUnits="userSpaceOnUse">
+      <path d="M 64 0 L 0 0 0 64" fill="none" stroke="#9CDCFE" stroke-width="1" stroke-opacity="0.10" />
+      <circle cx="32" cy="32" r="1.5" fill="#9CDCFE" fill-opacity="0.18" />
+    </pattern>
+    <mask id="gridMask">
+      <rect width="1024" height="1024" fill="url(#gridFade)" />
+    </mask>
+    <linearGradient id="bracketGrad" x1="256" y1="360" x2="768" y2="660" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5F8FC" />
+      <stop offset="58%" stop-color="#DCECF8" />
+      <stop offset="100%" stop-color="#9CDCFE" />
+    </linearGradient>
+    <linearGradient id="slashGrad" x1="548" y1="316" x2="476" y2="708" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#68B9FF" />
+      <stop offset="48%" stop-color="#2D96EE" />
+      <stop offset="100%" stop-color="#0E7AD4" />
+    </linearGradient>
+    <filter id="emblemShadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000000" flood-opacity="0.42" />
+    </filter>
+  </defs>
+
+  <rect width="1024" height="1024" fill="url(#bgVignette)" />
+  <rect width="1024" height="1024" fill="url(#editorGrid)" mask="url(#gridMask)" />
+  <rect width="1024" height="1024" fill="url(#ambientGlow)" />
+
+  <g filter="url(#emblemShadow)">
+    <path
+      d="M 388 394 L 268 512 L 388 630"
+      stroke="url(#bracketGrad)"
+      stroke-width="62"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <path
+      d="M 636 394 L 756 512 L 636 630"
+      stroke="url(#bracketGrad)"
+      stroke-width="62"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <path
+      d="M 548 326 L 476 698"
+      stroke="url(#slashGrad)"
+      stroke-width="58"
+      stroke-linecap="round"
+    />
+  </g>
+</svg>

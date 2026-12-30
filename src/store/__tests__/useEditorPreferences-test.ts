@@ -45,6 +45,8 @@ describe("editor preferences", () => {
     store.setLineEnding("crlf");
     store.setDefaultLanguage("json");
     store.setKeyboardAccessoryBarMode("never");
+    store.setNoticeAnimationsEnabled(false);
+    store.setNoticeAutoDismissEnabled(false);
 
     expect(useEditorPreferences.getState()).toMatchObject({
       directionalLockEnabled: false,
@@ -52,6 +54,8 @@ describe("editor preferences", () => {
       lineEnding: "crlf",
       defaultLanguage: "json",
       keyboardAccessoryBarMode: "never",
+      noticeAnimationsEnabled: false,
+      noticeAutoDismissEnabled: false,
     });
 
     useEditorPreferences.getState().resetPreferences();
@@ -66,6 +70,8 @@ describe("editor preferences", () => {
     firstSession.getState().setLineEnding("crlf");
     firstSession.getState().setDefaultLanguage("typescript");
     firstSession.getState().setKeyboardAccessoryBarMode("always");
+    firstSession.getState().setNoticeAnimationsEnabled(false);
+    firstSession.getState().setNoticeAutoDismissEnabled(false);
 
     const secondSession = createEditorPreferencesStore(storage);
     expect(secondSession.getState()).toMatchObject({
@@ -74,6 +80,8 @@ describe("editor preferences", () => {
       lineEnding: "crlf",
       defaultLanguage: "typescript",
       keyboardAccessoryBarMode: "always",
+      noticeAnimationsEnabled: false,
+      noticeAutoDismissEnabled: false,
     });
 
     secondSession.getState().resetPreferences();
@@ -84,6 +92,7 @@ describe("editor preferences", () => {
   test("default store persists changes through the MMKV-backed storage", () => {
     useEditorPreferences.getState().setInsertSpaces(false);
     useEditorPreferences.getState().setLineEnding("crlf");
+    useEditorPreferences.getState().setNoticeAutoDismissEnabled(false);
 
     const reloaded = createEditorPreferencesStore();
     expect(reloaded.getState()).toMatchObject({
@@ -92,6 +101,8 @@ describe("editor preferences", () => {
       directionalLockEnabled: true,
       defaultLanguage: "javascript",
       keyboardAccessoryBarMode: "keyboard",
+      noticeAnimationsEnabled: true,
+      noticeAutoDismissEnabled: false,
     });
 
     useEditorPreferences.getState().resetPreferences();

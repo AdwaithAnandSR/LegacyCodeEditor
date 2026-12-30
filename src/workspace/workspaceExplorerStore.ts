@@ -2,9 +2,11 @@ import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
 
 import { documentStore, type DocumentPathChange } from "./documentStore";
-import { getErrorMessage } from "./fileService";
+import { getAppDocumentsFolder, getErrorMessage } from "./fileService";
 import {
   copyWorkspaceEntry,
+  createWorkspaceDirectory,
+  createWorkspaceFile,
   deleteWorkspaceEntry,
   insertWorkspaceFiles,
   isWorkspaceFolderAccessible,
@@ -36,6 +38,18 @@ export interface WorkspaceClipboardEntry {
   rootFolderUri?: string;
 }
 
+export type WorkspaceBusyKind =
+  | "choose-folder"
+  | "rename"
+  | "delete"
+  | "insert"
+  | "paste";
+
+export interface WorkspaceBusyTask {
+  kind: WorkspaceBusyKind;
+  message: string;
+}
+
 export interface WorkspaceExplorerDependencies {
   pickFolder: () => Promise<WorkspaceFolder | null>;
   listDirectory: (uri: string) => Promise<WorkspaceEntry[]>;
@@ -43,7 +57,16 @@ export interface WorkspaceExplorerDependencies {
   readFolders: () => WorkspaceFolder[];
   writeFolders: (folders: WorkspaceFolder[]) => void;
   clearFolders: () => void;
+  getAppDocumentsFolder: () => WorkspaceFolder | null;
   pickFiles: () => Promise<PickedWorkspaceFile[]>;
+  createFile: (
+    directoryUri: string,
+    name: string,
+  ) => Promise<WorkspaceMutationResult>;
+  createFolder: (
+    directoryUri: string,
+    name: string,
+  ) => Promise<WorkspaceMutationResult>;
   copyEntry: (
     source: WorkspaceEntry,
     destinationDirectoryUri: string,
@@ -74,6 +97,7 @@ export interface WorkspaceExplorerDependencies {
 
 export interface WorkspaceExplorerState {
   folders: WorkspaceFolder[];
+  appDocumentsFolder: WorkspaceFolder | null;
   entriesByDir: Record<string, WorkspaceEntry[]>;
   expandedDirs: Record<string, boolean>;
   collapsedRoots: Record<string, boolean>;
@@ -83,6 +107,7 @@ export interface WorkspaceExplorerState {
   initialized: boolean;
   initializing: boolean;
   busy: boolean;
+  busyTask: WorkspaceBusyTask | null;
   refreshing: boolean;
   error: string | null;
   notice: string | null;
@@ -97,6 +122,8 @@ export interface WorkspaceExplorerState {
   renameFolder: (uri: string, newName: string) => void;
   renameEntry: (entry: WorkspaceEntry, newName: string) => Promise<void>;
   deleteEntry: (entry: WorkspaceEntry) => Promise<void>;
+  createFile: (directoryUri: string, name: string) => Promise<void>;
+  createFolder: (directoryUri: string, name: string) => Promise<void>;
   insertFiles: (directoryUri: string) => Promise<void>;
   copyEntry: (entry: WorkspaceEntry) => void;
   cutEntry: (entry: WorkspaceEntry) => void;
@@ -120,8 +147,26 @@ function isWithinFolder(uri: string, folderUri: string): boolean {
   return isWorkspaceUriWithin(uri, folderUri);
 }
 
+/** Let React paint the busy state before synchronous filesystem work starts. */
+function yieldToUi(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+}
+
 function hasFolderForUri(folders: WorkspaceFolder[], uri: string): boolean {
   return folders.some((folder) => isWithinFolder(uri, folder.uri));
+}
+
+function hasAvailableFolder(
+  state: Pick<WorkspaceExplorerState, "folders" | "appDocumentsFolder">,
+  uri: string,
+): boolean {
+  if (hasFolderForUri(state.folders, uri)) return true;
+  return (
+    state.appDocumentsFolder !== null &&
+    isWithinFolder(uri, state.appDocumentsFolder.uri)
+  );
 }
 
 function pruneFolderEntries<T>(
@@ -192,7 +237,10 @@ const defaultDependencies: WorkspaceExplorerDependencies = {
   readFolders: () => readWorkspaceFolders(),
   writeFolders: (folders) => writeWorkspaceFolders(folders),
   clearFolders: () => clearWorkspaceFolders(),
+  getAppDocumentsFolder,
   pickFiles: pickWorkspaceFiles,
+  createFile: createWorkspaceFile,
+  createFolder: createWorkspaceDirectory,
   copyEntry: copyWorkspaceEntry,
   moveEntry: moveWorkspaceEntry,
   renameEntry: renameWorkspaceEntry,
@@ -318,6 +366,7 @@ export function createWorkspaceExplorerStore(
       initialized: false,
       initializing: false,
       busy: false,
+      busyTask: null,
       refreshing: false,
       error: null,
       notice: null,
@@ -423,18 +472,27 @@ export function createWorkspaceExplorerStore(
       chooseFolder: async () => {
         if (get().busy || get().initializing || get().refreshing) return;
         const request = ++pickOperation;
-        set({ busy: true, error: null, notice: null });
+        set({
+          busy: true,
+          busyTask: { kind: "choose-folder", message: "Opening folder…" },
+          error: null,
+          notice: null,
+        });
 
         try {
           const picked = await deps.pickFolder();
           if (request !== pickOperation) return;
           if (!picked) {
-            set({ busy: false });
+            set({ busy: false, busyTask: null });
             return;
           }
 
           if (get().folders.some((folder) => folder.uri === picked.uri)) {
-            set({ busy: false, notice: "That folder is already open." });
+            set({
+              busy: false,
+              busyTask: null,
+              notice: "That folder is already open.",
+            });
             return;
           }
 
@@ -443,7 +501,11 @@ export function createWorkspaceExplorerStore(
 
           const state = get();
           if (state.folders.some((folder) => folder.uri === picked.uri)) {
-            set({ busy: false, notice: "That folder is already open." });
+            set({
+              busy: false,
+              busyTask: null,
+              notice: "That folder is already open.",
+            });
             return;
           }
 
@@ -458,6 +520,7 @@ export function createWorkspaceExplorerStore(
             errorByDir: omitKey(state.errorByDir, picked.uri),
             initialized: true,
             busy: false,
+            busyTask: null,
             refreshing: false,
             error: null,
             notice: null,
@@ -466,6 +529,7 @@ export function createWorkspaceExplorerStore(
           if (request !== pickOperation) return;
           set({
             busy: false,
+            busyTask: null,
             error: getErrorMessage(error, "Could not open the folder."),
           });
         }
@@ -543,8 +607,14 @@ export function createWorkspaceExplorerStore(
           return;
         }
 
-        set({ busy: true, error: null, notice: null });
+        set({
+          busy: true,
+          busyTask: { kind: "rename", message: `Renaming "${entry.name}"…` },
+          error: null,
+          notice: null,
+        });
         try {
+          await yieldToUi();
           const result = await deps.renameEntry(entry, parentUri, name);
           deps.updateDocumentPaths(
             buildDocumentChanges(
@@ -555,12 +625,13 @@ export function createWorkspaceExplorerStore(
             ),
           );
           invalidateClipboardUnder(entry.uri);
-          set({ busy: false });
+          set({ busy: false, busyTask: null });
           await get().refresh();
           set({ notice: `Renamed "${entry.name}" to "${result.name}".` });
         } catch (error) {
           set({
             busy: false,
+            busyTask: null,
             error: getErrorMessage(error, `Could not rename "${entry.name}".`),
             notice: null,
           });
@@ -575,8 +646,14 @@ export function createWorkspaceExplorerStore(
           return;
         }
 
-        set({ busy: true, error: null, notice: null });
+        set({
+          busy: true,
+          busyTask: { kind: "delete", message: `Deleting "${entry.name}"…` },
+          error: null,
+          notice: null,
+        });
         try {
+          await yieldToUi();
           await deps.deleteEntry(
             entry.uri,
             entry.isDirectory,
@@ -590,12 +667,14 @@ export function createWorkspaceExplorerStore(
             loadingDirs: pruneUriBranch(current.loadingDirs, entry.uri),
             errorByDir: pruneUriBranch(current.errorByDir, entry.uri),
             busy: false,
+            busyTask: null,
           }));
           await get().refresh();
           set({ notice: `Deleted "${entry.name}".` });
         } catch (error) {
           set({
             busy: false,
+            busyTask: null,
             error: getErrorMessage(error, `Could not delete "${entry.name}".`),
             notice: null,
           });
@@ -610,19 +689,38 @@ export function createWorkspaceExplorerStore(
           return;
         }
 
-        set({ busy: true, error: null, notice: null });
+        set({
+          busy: true,
+          busyTask: { kind: "insert", message: "Choosing files…" },
+          error: null,
+          notice: null,
+        });
         try {
           const files = await deps.pickFiles();
           if (files.length === 0) {
-            set({ busy: false });
+            set({ busy: false, busyTask: null });
             return;
           }
           if (!hasFolderForUri(get().folders, directoryUri)) {
-            set({ busy: false, notice: "That folder is no longer available." });
+            set({
+              busy: false,
+              busyTask: null,
+              notice: "That folder is no longer available.",
+            });
             return;
           }
+          set({
+            busyTask: {
+              kind: "insert",
+              message:
+                files.length === 1
+                  ? `Inserting "${files[0].name}"…`
+                  : `Inserting ${files.length} files…`,
+            },
+          });
+          await yieldToUi();
           const inserted = await deps.insertFiles(directoryUri, files);
-          set({ busy: false });
+          set({ busy: false, busyTask: null });
           await get().refresh();
           const count = inserted.length;
           set({
@@ -632,6 +730,7 @@ export function createWorkspaceExplorerStore(
         } catch (error) {
           set({
             busy: false,
+            busyTask: null,
             error: getErrorMessage(error, "Could not insert files."),
             notice: null,
           });
@@ -720,8 +819,19 @@ export function createWorkspaceExplorerStore(
           return;
         }
 
-        set({ busy: true, error: null, notice: null });
+        const actionVerb = clipboard.mode === "cut" ? "Moving" : "Copying";
+        const itemKind = clipboard.isDirectory ? "folder" : "file";
+        set({
+          busy: true,
+          busyTask: {
+            kind: "paste",
+            message: `${actionVerb} ${itemKind} "${clipboard.name}"…`,
+          },
+          error: null,
+          notice: null,
+        });
         try {
+          await yieldToUi();
           const existing = await deps.listDirectory(directoryUri);
           if (
             clipboard.mode === "cut" &&
@@ -730,6 +840,7 @@ export function createWorkspaceExplorerStore(
           ) {
             set({
               busy: false,
+              busyTask: null,
               error: null,
               notice: `"${clipboard.name}" is already in this folder.`,
             });
@@ -765,7 +876,7 @@ export function createWorkspaceExplorerStore(
             set({ clipboard: null });
           }
 
-          set({ busy: false });
+          set({ busy: false, busyTask: null });
           await get().refresh();
           const renamedSuffix =
             result.name !== clipboard.name ? ` as "${result.name}"` : "";
@@ -778,6 +889,7 @@ export function createWorkspaceExplorerStore(
         } catch (error) {
           set({
             busy: false,
+            busyTask: null,
             error: getErrorMessage(
               error,
               clipboard.mode === "cut"
@@ -929,6 +1041,7 @@ export function createWorkspaceExplorerStore(
           clipboard: null,
           initializing: false,
           busy: false,
+          busyTask: null,
           refreshing: false,
           error: null,
           notice: null,

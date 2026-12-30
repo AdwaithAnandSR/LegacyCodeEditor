@@ -43,6 +43,8 @@ describe("editor preference storage", () => {
     storage.set(PREFERENCE_STORAGE_KEYS.lineEnding, "crlf");
     storage.set(PREFERENCE_STORAGE_KEYS.defaultLanguage, "json");
     storage.set(PREFERENCE_STORAGE_KEYS.keyboardAccessoryBarMode, "never");
+    storage.set(PREFERENCE_STORAGE_KEYS.noticeAnimationsEnabled, false);
+    storage.set(PREFERENCE_STORAGE_KEYS.noticeAutoDismissEnabled, false);
 
     expect(readEditorPreferences(storage)).toEqual({
       directionalLockEnabled: false,
@@ -50,6 +52,8 @@ describe("editor preference storage", () => {
       lineEnding: "crlf",
       defaultLanguage: "json",
       keyboardAccessoryBarMode: "never",
+      noticeAnimationsEnabled: false,
+      noticeAutoDismissEnabled: false,
     });
   });
 
@@ -60,6 +64,8 @@ describe("editor preference storage", () => {
     storage.set(PREFERENCE_STORAGE_KEYS.lineEnding, "cr");
     storage.set(PREFERENCE_STORAGE_KEYS.defaultLanguage, "python");
     storage.set(PREFERENCE_STORAGE_KEYS.keyboardAccessoryBarMode, "sometimes");
+    storage.set(PREFERENCE_STORAGE_KEYS.noticeAnimationsEnabled, "not a boolean");
+    storage.set(PREFERENCE_STORAGE_KEYS.noticeAutoDismissEnabled, false);
 
     expect(readEditorPreferences(storage)).toEqual({
       directionalLockEnabled: false,
@@ -67,6 +73,8 @@ describe("editor preference storage", () => {
       lineEnding: "lf",
       defaultLanguage: "javascript",
       keyboardAccessoryBarMode: "keyboard",
+      noticeAnimationsEnabled: true,
+      noticeAutoDismissEnabled: false,
     });
   });
 
@@ -76,11 +84,15 @@ describe("editor preference storage", () => {
     saveEditorPreference(storage, "insertSpaces", false);
     saveEditorPreference(storage, "lineEnding", "crlf");
     saveEditorPreference(storage, "defaultLanguage", "typescript");
+    saveEditorPreference(storage, "noticeAnimationsEnabled", false);
+    saveEditorPreference(storage, "noticeAutoDismissEnabled", false);
     expect(storage.values).toEqual(
       new Map<string, boolean | string>([
         [PREFERENCE_STORAGE_KEYS.insertSpaces, false],
         [PREFERENCE_STORAGE_KEYS.lineEnding, "crlf"],
         [PREFERENCE_STORAGE_KEYS.defaultLanguage, "typescript"],
+        [PREFERENCE_STORAGE_KEYS.noticeAnimationsEnabled, false],
+        [PREFERENCE_STORAGE_KEYS.noticeAutoDismissEnabled, false],
       ]),
     );
 

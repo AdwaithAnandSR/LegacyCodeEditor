@@ -1,8 +1,21 @@
 import * as DocumentPicker from "expo-document-picker";
 import { Directory, File, FileMode } from "expo-file-system";
 
-import { getErrorMessage } from "./fileService";
-import { sanitizeFileName } from "./languages";
+import { getErrorMessage, writeTextToUri } from "./fileService";
+import {
+  detectLanguageFromFilename,
+  mimeTypeForLanguage,
+  sanitizeFileName,
+} from "./languages";
+import {
+  displayNameFromUri,
+  isDirectoryPickerCancellation,
+} from "./pathUtils";
+
+export {
+  displayNameFromUri,
+  isDirectoryPickerCancellation,
+} from "./pathUtils";
 
 export interface WorkspaceFolder {
   uri: string;
@@ -29,58 +42,14 @@ export interface WorkspaceMutationResult {
 }
 
 const COPY_CHUNK_SIZE = 256 * 1024;
+const COPY_CHUNKS_PER_YIELD = 8;
+const COPY_ENTRIES_PER_YIELD = 16;
 
-function safeDecode(value: string): string {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
-  }
-}
-
-/**
- * Derive a human-readable name from a file, folder, or Android SAF tree URI.
- *
- * Expo's `Directory.name` / `File.name` helpers operate on URL path segments,
- * which for SAF content URIs contain the encoded document id
- * (for example `primary%3AProject%2Fsrc`). This extracts the display segment
- * instead so tree rows show `src` rather than `primary:Project/src`.
- */
-export function displayNameFromUri(uri: string): string {
-  const withoutQuery = uri.replace(/[?#].*$/, "");
-  const trimmed = withoutQuery.replace(/\/+$/, "");
-  if (!trimmed) return "Folder";
-
-  let candidate: string;
-  if (trimmed.startsWith("content://")) {
-    const documentMarker = "/document/";
-    const treeMarker = "/tree/";
-    const documentIndex = trimmed.lastIndexOf(documentMarker);
-    const treeIndex = trimmed.lastIndexOf(treeMarker);
-
-    if (documentIndex >= 0) {
-      candidate = safeDecode(trimmed.slice(documentIndex + documentMarker.length));
-    } else if (treeIndex >= 0) {
-      candidate = safeDecode(trimmed.slice(treeIndex + treeMarker.length));
-    } else {
-      candidate = safeDecode(trimmed.slice(trimmed.lastIndexOf("/") + 1));
-    }
-
-    const lastSlash = candidate.lastIndexOf("/");
-    if (lastSlash >= 0) {
-      candidate = candidate.slice(lastSlash + 1);
-    } else {
-      const volumeSeparator = candidate.indexOf(":");
-      if (volumeSeparator >= 0) {
-        candidate = candidate.slice(volumeSeparator + 1);
-      }
-    }
-  } else {
-    candidate = safeDecode(trimmed.slice(trimmed.lastIndexOf("/") + 1));
-  }
-
-  const name = candidate.trim();
-  return name.length > 0 ? name : "Folder";
+/** Let the UI thread render progress and process input during large copies. */
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
 }
 
 export function sortWorkspaceEntries(entries: WorkspaceEntry[]): WorkspaceEntry[] {
@@ -88,16 +57,6 @@ export function sortWorkspaceEntries(entries: WorkspaceEntry[]): WorkspaceEntry[
     if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
     return a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true });
   });
-}
-
-export function isDirectoryPickerCancellation(error: unknown): boolean {
-  const message =
-    error instanceof Error
-      ? error.message
-      : typeof error === "string"
-        ? error
-        : getErrorMessage(error, "");
-  return /cancel/i.test(message);
 }
 
 export function isWorkspaceFolderAccessible(uri: string): boolean {
@@ -228,10 +187,15 @@ async function copyFileIntoDirectory(
     const sourceFile = new File(sourceUri);
     sourceHandle = sourceFile.open(FileMode.ReadOnly);
     destinationHandle = destinationFile.open(FileMode.Truncate);
+    let copiedChunks = 0;
     while (true) {
       const chunk = sourceHandle.readBytes(COPY_CHUNK_SIZE);
       if (!chunk || chunk.length === 0) break;
       destinationHandle.writeBytes(chunk);
+      copiedChunks += 1;
+      if (copiedChunks % COPY_CHUNKS_PER_YIELD === 0) {
+        await yieldToEventLoop();
+      }
     }
     return destinationFile.uri;
   } catch (error) {
@@ -274,6 +238,7 @@ async function copyNode(
   try {
     const sourceDirectory = new Directory(source.uri);
     const children = sourceDirectory.list();
+    let processedChildren = 0;
     for (const child of children) {
       const childName = displayNameFromUri(child.uri);
       const childIsDirectory = child instanceof Directory;
@@ -283,6 +248,10 @@ async function copyNode(
         childName,
         uriMap,
       );
+      processedChildren += 1;
+      if (processedChildren % COPY_ENTRIES_PER_YIELD === 0) {
+        await yieldToEventLoop();
+      }
     }
     return newDirectory.uri;
   } catch (error) {
@@ -306,6 +275,48 @@ function ensureNameAvailable(directory: Directory, name: string): void {
   );
   if (conflict) {
     throw new Error(`An item named "${name}" already exists in this folder.`);
+  }
+}
+
+export async function createWorkspaceFile(
+  directoryUri: string,
+  rawName: string,
+): Promise<WorkspaceMutationResult> {
+  const name = validateEntryName(rawName);
+  try {
+    const directory = new Directory(directoryUri);
+    ensureNameAvailable(directory, name);
+    const file = directory.createFile(
+      name,
+      mimeTypeForLanguage(detectLanguageFromFilename(name)),
+    );
+    writeTextToUri(file.uri, "");
+    return { uri: file.uri, name: displayNameFromUri(file.uri), uriMap: {} };
+  } catch (error) {
+    throw new Error(
+      `Could not create "${name}": ${getErrorMessage(error, "unknown error")}`,
+    );
+  }
+}
+
+export async function createWorkspaceDirectory(
+  directoryUri: string,
+  rawName: string,
+): Promise<WorkspaceMutationResult> {
+  const name = validateEntryName(rawName);
+  try {
+    const directory = new Directory(directoryUri);
+    ensureNameAvailable(directory, name);
+    const created = directory.createDirectory(name);
+    return {
+      uri: created.uri,
+      name: displayNameFromUri(created.uri),
+      uriMap: {},
+    };
+  } catch (error) {
+    throw new Error(
+      `Could not create folder "${name}": ${getErrorMessage(error, "unknown error")}`,
+    );
   }
 }
 
@@ -433,7 +444,8 @@ export async function insertWorkspaceFiles(
     const existingNames = new Set(
       directoryChildNames(destinationDirectory).map((name) => name.toLowerCase()),
     );
-    for (const file of files) {
+    for (let index = 0; index < files.length; index += 1) {
+      const file = files[index];
       const name = uniqueWorkspaceEntryName(existingNames, file.name, false);
       const uri = await copyFileIntoDirectory(
         file.uri,
@@ -444,6 +456,9 @@ export async function insertWorkspaceFiles(
       const actualName = displayNameFromUri(uri);
       existingNames.add(actualName.toLowerCase());
       created.push({ uri, name: actualName, uriMap: { [file.uri]: uri } });
+      if ((index + 1) % COPY_ENTRIES_PER_YIELD === 0) {
+        await yieldToEventLoop();
+      }
     }
     return created;
   } catch (error) {
