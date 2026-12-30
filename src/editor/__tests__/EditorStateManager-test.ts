@@ -524,9 +524,12 @@ describe("EditorStateManager syntax cache and polling", () => {
       maxScrollY as never,
     );
     expect(manager.scrollOffset).toEqual({ x: 4, y: 12 });
+    expect(manager.scrollOffset).toBe(manager.scrollOffset);
 
     scrollX.value = 30;
     scrollY.value = 70;
+    expect(manager.scrollOffset).toEqual({ x: 30, y: 70 });
+    expect(manager.scrollOffset).toBe(manager.scrollOffset);
     manager.detachScrollSharedValues();
     expect(manager.scrollOffset).toEqual({ x: 30, y: 70 });
 

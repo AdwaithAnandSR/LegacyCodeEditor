@@ -578,6 +578,7 @@ export class EditorStateManager {
 
   // ── Scroll & Reanimated Shared Values ───────────────────────────────────
   private _scrollOffsetInternal: ScrollOffset = { x: 0, y: 0 };
+  private _scrollOffsetView: ScrollOffset = { x: 0, y: 0 };
   /** Last scroll position we COMMANDED from scrollToCursor (valid until _scrollTargetUntil). */
   private _scrollTargetX = 0;
   private _scrollTargetY = 0;
@@ -590,7 +591,13 @@ export class EditorStateManager {
 
   get scrollOffset(): ScrollOffset {
     if (this._scrollXShared && this._scrollYShared) {
-      return { x: this._scrollXShared.value, y: this._scrollYShared.value };
+      const x = this._scrollXShared.value;
+      const y = this._scrollYShared.value;
+      if (this._scrollOffsetView.x !== x || this._scrollOffsetView.y !== y) {
+        this._scrollOffsetView.x = x;
+        this._scrollOffsetView.y = y;
+      }
+      return this._scrollOffsetView;
     }
     return this._scrollOffsetInternal;
   }
