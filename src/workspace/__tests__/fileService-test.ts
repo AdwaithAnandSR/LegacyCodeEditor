@@ -26,11 +26,15 @@ jest.mock("expo-file-system", () => {
     dirs: Set<string>;
     directories: Map<string, Set<string>>;
     failWriteUris: Set<string>;
+    sizeOverrides: Map<string, number>;
+    textCalls: number;
   } = {
     files: new Map(),
     dirs: new Set(),
     directories: new Map(),
     failWriteUris: new Set(),
+    sizeOverrides: new Map(),
+    textCalls: 0,
   };
 
   const join = (parts: unknown[]) =>
@@ -52,7 +56,15 @@ jest.mock("expo-file-system", () => {
       this.uri = join(parts);
     }
 
+    get size() {
+      const override = state.sizeOverrides.get(this.uri);
+      if (override !== undefined) return override;
+      const content = state.files.get(this.uri);
+      return content === undefined ? 0 : new TextEncoder().encode(content).length;
+    }
+
     async text() {
+      state.textCalls += 1;
       const content = state.files.get(this.uri);
       if (content === undefined) throw new Error("File does not exist");
       return content;
@@ -187,6 +199,8 @@ const fsState = (
       dirs: Set<string>;
       directories: Map<string, Set<string>>;
       failWriteUris: Set<string>;
+      sizeOverrides: Map<string, number>;
+      textCalls: number;
     };
   }
 ).__state;
@@ -197,6 +211,8 @@ beforeEach(() => {
   fsState.dirs.clear();
   fsState.directories.clear();
   fsState.failWriteUris.clear();
+  fsState.sizeOverrides.clear();
+  fsState.textCalls = 0;
   mockSharing.isAvailableAsync.mockResolvedValue(true);
   mockSharing.shareAsync.mockResolvedValue();
   mockDocumentAccess.persistDocumentUriAccess.mockReturnValue({
@@ -305,6 +321,7 @@ describe("pickTextDocument", () => {
     });
 
     await expect(pickTextDocument()).rejects.toMatchObject({ code: "too-large" });
+    expect(mockDocumentAccess.persistDocumentUriAccess).not.toHaveBeenCalled();
   });
 
   test("wraps read failures with the file name", async () => {
@@ -317,6 +334,20 @@ describe("pickTextDocument", () => {
       code: "read-failed",
       message: expect.stringContaining("missing.txt"),
     });
+  });
+
+  test("does not persist URI permissions when reading fails", async () => {
+    fsState.sizeOverrides.set("content://provider/huge", MAX_OPEN_FILE_BYTES + 1);
+    mockPicker.getDocumentAsync.mockResolvedValueOnce({
+      canceled: false,
+      assets: [
+        { name: "huge.txt", uri: "content://provider/huge", lastModified: 0 },
+      ],
+    });
+
+    await expect(pickTextDocument()).rejects.toMatchObject({ code: "too-large" });
+    expect(mockDocumentAccess.persistDocumentUriAccess).not.toHaveBeenCalled();
+    expect(fsState.textCalls).toBe(0);
   });
 
   test("rejects binary files after reading", async () => {
@@ -357,6 +388,17 @@ describe("readTextDocumentContent", () => {
     await expect(
       readTextDocumentContent("content://provider/doc/binary", "binary.bin"),
     ).rejects.toMatchObject({ code: "binary-file" });
+  });
+
+  test("rejects oversized files from metadata before decoding their text", async () => {
+    const uri = "content://provider/doc/huge";
+    fsState.files.set(uri, "small placeholder");
+    fsState.sizeOverrides.set(uri, MAX_OPEN_FILE_BYTES + 1);
+
+    await expect(readTextDocumentContent(uri, "huge.txt")).rejects.toMatchObject({
+      code: "too-large",
+    });
+    expect(fsState.textCalls).toBe(0);
   });
 });
 

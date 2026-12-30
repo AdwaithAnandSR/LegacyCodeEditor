@@ -168,8 +168,10 @@ export async function pickTextDocument(): Promise<PickedTextDocument | null> {
     throw new FileOperationError("too-large", ensureTooLargeMessage(asset.size));
   }
 
-  const access = persistDocumentUriAccess(asset.uri);
   const { content, size } = await readTextDocumentContent(asset.uri, asset.name);
+  // Only retain the grant after the document has been validated so failed
+  // opens do not leave behind persisted URI permissions.
+  const access = persistDocumentUriAccess(asset.uri);
 
   return {
     uri: asset.uri,
@@ -188,9 +190,17 @@ export async function readTextDocumentContent(
   uri: string,
   name: string,
 ): Promise<ReadTextDocument> {
+  const file = new File(uri);
+  // Check byte metadata before decoding so oversized files are not loaded into
+  // a JS string first.
+  const metadataSize = file.size;
+  if (typeof metadataSize === "number" && metadataSize > MAX_OPEN_FILE_BYTES) {
+    throw new FileOperationError("too-large", ensureTooLargeMessage(metadataSize));
+  }
+
   let content: string;
   try {
-    content = await new File(uri).text();
+    content = await file.text();
   } catch (error) {
     throw new FileOperationError(
       "read-failed",
