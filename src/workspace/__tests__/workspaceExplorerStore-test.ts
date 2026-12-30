@@ -125,6 +125,39 @@ beforeEach(() => {
 });
 
 describe("workspace explorer initialization", () => {
+  test("stays uninitialized while loading and deduplicates concurrent calls", async () => {
+    const listing = deferred<WorkspaceEntry[]>();
+    const appFile = fileEntry("notes.ts", APP_DOCUMENTS.uri);
+    const deps = makeDeps({
+      getAppDocumentsFolder: jest.fn(() => APP_DOCUMENTS),
+      listDirectory: jest.fn(() => listing.promise),
+    });
+    const store = createWorkspaceExplorerStore(deps);
+
+    const first = store.getState().initialize();
+    const second = store.getState().initialize();
+    expect(second).toBe(first);
+    expect(store.getState()).toMatchObject({
+      initialized: false,
+      initializing: true,
+      appDocumentsFolder: null,
+    });
+
+    await store.getState().chooseFolder();
+    expect(deps.pickFolder).not.toHaveBeenCalled();
+
+    listing.resolve([appFile]);
+    await first;
+
+    expect(deps.listDirectory).toHaveBeenCalledTimes(1);
+    expect(store.getState()).toMatchObject({
+      initialized: true,
+      initializing: false,
+      appDocumentsFolder: APP_DOCUMENTS,
+      entriesByDir: { [APP_DOCUMENTS.uri]: [appFile] },
+    });
+  });
+
   test("finishes empty when no folder was persisted", async () => {
     const deps = makeDeps();
     const store = createWorkspaceExplorerStore(deps);

@@ -189,13 +189,17 @@ export default function EditorScreen() {
   const handleOpenAppDocuments = useCallback(() => {
     if (busy) return;
     void KeyboardController.dismiss();
-    const explorer = workspaceExplorerStore.getState();
-    void explorer.initialize();
-    const appFolder = explorer.appDocumentsFolder;
-    if (appFolder && explorer.collapsedRoots[appFolder.uri]) {
-      explorer.toggleRoot(appFolder.uri);
-    }
     navigation.openDrawer();
+    void workspaceExplorerStore
+      .getState()
+      .initialize()
+      .then(() => {
+        const explorer = workspaceExplorerStore.getState();
+        const appFolder = explorer.appDocumentsFolder;
+        if (appFolder && explorer.collapsedRoots[appFolder.uri]) {
+          explorer.toggleRoot(appFolder.uri);
+        }
+      });
   }, [busy, navigation]);
 
   const handleOpen = useCallback(async () => {

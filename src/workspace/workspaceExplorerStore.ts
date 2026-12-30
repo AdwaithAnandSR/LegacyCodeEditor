@@ -256,6 +256,7 @@ export function createWorkspaceExplorerStore(
 ): StoreApi<WorkspaceExplorerState> {
   /** Incremented when initialization is superseded (for example by closing all folders). */
   let initOperation = 0;
+  let initPromise: Promise<void> | null = null;
   /** Incremented when folder picking is superseded (for example by closing all folders). */
   let pickOperation = 0;
   /** Incremented when a refresh is superseded (for example by closing all folders). */
@@ -324,6 +325,7 @@ export function createWorkspaceExplorerStore(
       if (folders.length === 0) {
         pickOperation += 1;
         initOperation += 1;
+        initPromise = null;
         refreshOperation += 1;
         deps.clearFolders();
       } else {
@@ -373,11 +375,14 @@ export function createWorkspaceExplorerStore(
       error: null,
       notice: null,
 
-      initialize: async () => {
-        if (get().initialized) return;
-        set({ initialized: true, error: null, notice: null });
+      initialize: () => {
+        if (get().initialized) return Promise.resolve();
+        if (initPromise) return initPromise;
+        set({ initialized: false, initializing: true, error: null, notice: null });
 
         const request = ++initOperation;
+        const promise = (async () => {
+        try {
         let appFolder: WorkspaceFolder | null = null;
         try {
           appFolder = deps.getAppDocumentsFolder();
@@ -402,12 +407,16 @@ export function createWorkspaceExplorerStore(
 
         const persisted = deps.readFolders();
         if (persisted.length === 0) {
-          set({ entriesByDir: appEntriesByDir, errorByDir: appErrorByDir });
+          set({
+            entriesByDir: appEntriesByDir,
+            errorByDir: appErrorByDir,
+            initialized: true,
+            initializing: false,
+          });
           return;
         }
 
         set({
-          initializing: true,
           entriesByDir: appEntriesByDir,
           errorByDir: appErrorByDir,
         });
@@ -464,6 +473,7 @@ export function createWorkspaceExplorerStore(
             collapsedRoots: {},
             loadingDirs: {},
             errorByDir: appErrorByDir,
+            initialized: true,
             initializing: false,
             notice,
           });
@@ -497,9 +507,25 @@ export function createWorkspaceExplorerStore(
           collapsedRoots: {},
           loadingDirs: {},
           errorByDir: appErrorByDir,
+          initialized: true,
           initializing: false,
           notice,
         });
+        } catch (error) {
+          if (request === initOperation) {
+            set({
+              initialized: false,
+              initializing: false,
+              error: getErrorMessage(error, "Could not initialize workspace."),
+            });
+          }
+        }
+        })();
+        initPromise = promise;
+        void promise.then(() => {
+          if (initPromise === promise) initPromise = null;
+        });
+        return promise;
       },
 
       chooseFolder: async () => {
@@ -1149,6 +1175,7 @@ export function createWorkspaceExplorerStore(
       closeFolder: () => {
         pickOperation += 1;
         initOperation += 1;
+        initPromise = null;
         refreshOperation += 1;
         activeDirectoryRequests.clear();
         deps.clearFolders();
