@@ -417,6 +417,39 @@ describe("workspace session restore", () => {
     expect(harness.metadata.clear).toHaveBeenCalled();
   });
 
+  test("keeps a legitimate empty untitled main.ts document", async () => {
+    const harness = createHarness({
+      session: {
+        version: 1,
+        activeId: "doc-1",
+        untitledCounter: 1,
+        documents: [
+          {
+            id: "doc-1",
+            title: SAMPLE_DOCUMENT_NAME,
+            uri: null,
+            language: "typescript",
+            isDirty: false,
+            canWrite: true,
+            hasDraft: false,
+          },
+        ],
+      },
+    });
+
+    const result = await harness.session.restore();
+
+    expect(result.restoredCount).toBe(1);
+    expect(harness.store.getState().documents).toHaveLength(1);
+    expect(harness.store.getState().documents[0]).toMatchObject({
+      id: "doc-1",
+      title: SAMPLE_DOCUMENT_NAME,
+      isDirty: false,
+    });
+    expect(harness.store.getState().documents[0].stateManager.getContent()).toBe("");
+    expect(harness.metadata.clear).not.toHaveBeenCalled();
+  });
+
   test("keeps a legacy sample document that has unsaved edits", async () => {
     const harness = createHarness({
       session: {

@@ -95,7 +95,7 @@ function isLegacySampleDocument(
     entry.title === SAMPLE_DOCUMENT_NAME &&
     entry.language === "typescript" &&
     !entry.isDirty &&
-    (content === SAMPLE_CODE || content === "")
+    content === SAMPLE_CODE
   );
 }
 
