@@ -136,28 +136,53 @@ struct Piece {
 };
 
 struct TextBuffer {
-    std::string buffer;
+    // Shared so the original document buffer can be handed to the background
+    // syntax worker without copying the whole file on the JS thread.
+    std::shared_ptr<std::string> storage;
     std::vector<uint32_t> lineStarts; // Byte offsets of each line start (always begins with 0)
 
-    TextBuffer() {
+    TextBuffer() : storage(std::make_shared<std::string>()) {
         lineStarts.push_back(0);
     }
 
-    explicit TextBuffer(std::string text) : buffer(std::move(text)) {
+    explicit TextBuffer(std::string text)
+        : storage(std::make_shared<std::string>(std::move(text))) {
         rebuildLineStarts();
     }
 
+    explicit TextBuffer(std::shared_ptr<std::string> shared)
+        : storage(std::move(shared)) {
+        rebuildLineStarts();
+    }
+
+    std::string& buffer() { return *storage; }
+    const std::string& buffer() const { return *storage; }
+
     void clear() {
-        buffer.clear();
+        buffer().clear();
         lineStarts.clear();
         lineStarts.push_back(0);
+    }
+
+    void setSharedContent(
+        std::shared_ptr<std::string> content,
+        std::vector<uint32_t> starts
+    ) {
+        storage = std::move(content);
+        lineStarts = std::move(starts);
+    }
+
+    void setSharedContent(std::shared_ptr<std::string> content) {
+        storage = std::move(content);
+        rebuildLineStarts();
     }
 
     void rebuildLineStarts() {
         lineStarts.clear();
         lineStarts.push_back(0);
-        const char* data = buffer.data();
-        size_t n = buffer.size();
+        const std::string& buf = buffer();
+        const char* data = buf.data();
+        size_t n = buf.size();
         size_t pos = 0;
         while (pos < n) {
             const void* nl = std::memchr(data + pos, '\n', n - pos);
@@ -247,7 +272,7 @@ private:
         BufferCursor s = tb.cursorAtByteOffset(startByte);
         BufferCursor e = tb.cursorAtByteOffset(endByte);
         uint32_t len = endByte - startByte;
-        uint32_t u16 = static_cast<uint32_t>(utf8_util::utf16LengthSlice(tb.buffer.data() + startByte, len));
+        uint32_t u16 = static_cast<uint32_t>(utf8_util::utf16LengthSlice(tb.buffer().data() + startByte, len));
         uint32_t lf = e.line - s.line;
         return Piece{bufType, s, e, len, u16, lf};
     }
@@ -655,7 +680,7 @@ private:
         const Piece& p = nodes_[hit.node].piece;
         const TextBuffer& tb = getBuf(p.buffer);
         uint32_t startByte = tb.byteOffset(p.start);
-        return tb.buffer[startByte + hit.remainder];
+        return tb.buffer()[startByte + hit.remainder];
     }
 
     // Compute byte offset of the start of 0-based line `lineIndex` in O(log P)
@@ -740,33 +765,37 @@ public:
     }
 
     void loadContent(const std::string& content) {
-        original_ = TextBuffer(content);
+        loadContent(std::make_shared<std::string>(content));
+    }
+
+    void loadContent(std::shared_ptr<std::string> content) {
+        if (!content) content = std::make_shared<std::string>();
+        original_.setSharedContent(std::move(content));
         add_.clear();
-        if (add_.buffer.capacity() > 262144) {
-            add_.buffer.shrink_to_fit();
+        if (add_.buffer().capacity() > 262144) {
+            std::string().swap(add_.buffer());
             add_.lineStarts.shrink_to_fit();
         }
-        if (content.empty()) {
-            if (original_.buffer.capacity() > 65536) original_.buffer.shrink_to_fit();
+        if (original_.buffer().empty()) {
             if (original_.lineStarts.capacity() > 4096) original_.lineStarts.shrink_to_fit();
         }
         nodes_.clear();
-        if (content.empty() && nodes_.capacity() > 1024) {
+        if (original_.buffer().empty() && nodes_.capacity() > 1024) {
             nodes_.shrink_to_fit();
         }
         if (nodes_.size() == nodes_.capacity()) { nodes_.reserve(std::max<size_t>(256, nodes_.capacity() * 2)); } nodes_.emplace_back(); // Sentinel index 0
         freeList_.clear();
-        if (content.empty() && freeList_.capacity() > 1024) {
+        if (original_.buffer().empty() && freeList_.capacity() > 1024) {
             freeList_.shrink_to_fit();
         }
         root_ = 0;
-        totalLength_ = content.size();
+        totalLength_ = original_.buffer().size();
         totalUtf16Length_ = 0;
         totalLfCount_ = 0;
         invalidateCachedNode();
 
-        if (!content.empty()) {
-            Piece p = makePieceFromBytes(BufferType::ORIGINAL, 0, static_cast<uint32_t>(content.size()));
+        if (!original_.buffer().empty()) {
+            Piece p = makePieceFromBytes(BufferType::ORIGINAL, 0, static_cast<uint32_t>(totalLength_));
             totalUtf16Length_ = p.utf16Length;
             totalLfCount_ = p.lfCount;
             insertRightmost(0, p);
@@ -785,7 +814,7 @@ public:
         const TextBuffer& tb = getBuf(p.buffer);
         uint32_t startByte = tb.byteOffset(p.start) + static_cast<uint32_t>(hit.remainder);
         uint32_t chunkLen = p.length - static_cast<uint32_t>(hit.remainder);
-        return {tb.buffer.data() + startByte, chunkLen};
+        return {tb.buffer().data() + startByte, chunkLen};
     }
 
     struct ChunkInfo {
@@ -802,7 +831,7 @@ public:
         const TextBuffer& tb = getBuf(p.buffer);
         uint32_t startByte = tb.byteOffset(p.start) + static_cast<uint32_t>(hit.remainder);
         uint32_t chunkLen = p.length - static_cast<uint32_t>(hit.remainder);
-        return {tb.buffer.data() + startByte, chunkLen, p.length == p.utf16Length};
+        return {tb.buffer().data() + startByte, chunkLen, p.length == p.utf16Length};
     }
 
     TSPoint byteOffsetToTSPoint(size_t offset) const {
@@ -831,12 +860,12 @@ public:
      * Append text to addBuffer_ and incrementally record only its new line starts.
      */
     Piece appendToAddBuffer(const std::string& text) {
-        uint32_t startByte = static_cast<uint32_t>(add_.buffer.size());
+        uint32_t startByte = static_cast<uint32_t>(add_.buffer().size());
         BufferCursor startCur = add_.cursorAtByteOffset(startByte);
-        if (add_.buffer.size() + text.size() > add_.buffer.capacity()) { add_.buffer.reserve(std::max<size_t>(65536, (add_.buffer.capacity() + text.size()) * 2)); } add_.buffer.append(text);
-        uint32_t endByte = static_cast<uint32_t>(add_.buffer.size());
+        if (add_.buffer().size() + text.size() > add_.buffer().capacity()) { add_.buffer().reserve(std::max<size_t>(65536, (add_.buffer().capacity() + text.size()) * 2)); } add_.buffer().append(text);
+        uint32_t endByte = static_cast<uint32_t>(add_.buffer().size());
 
-        const char* data = add_.buffer.data();
+        const char* data = add_.buffer().data();
         size_t pos = startByte;
         uint32_t lf = 0;
         while (pos < endByte) {
@@ -859,7 +888,7 @@ public:
         offset = std::min(offset, totalLength_);
         invalidateCachedNode();
 
-        uint32_t addStartByte = static_cast<uint32_t>(add_.buffer.size());
+        uint32_t addStartByte = static_cast<uint32_t>(add_.buffer().size());
         Piece newPiece = appendToAddBuffer(text);
         totalLength_ += newPiece.length;
         totalUtf16Length_ += newPiece.utf16Length;
@@ -1119,7 +1148,7 @@ public:
             uint32_t pieceStart = tb.byteOffset(p.start) + static_cast<uint32_t>(inNodeOffset);
             size_t avail = p.length - inNodeOffset;
             size_t take = std::min(remaining, avail);
-            result.append(tb.buffer, pieceStart, take);
+            result.append(tb.buffer(), pieceStart, take);
             remaining -= take;
             inNodeOffset = 0;
             if (remaining > 0) {
@@ -1155,7 +1184,7 @@ public:
             const TextBuffer& tb = getBuf(p.buffer);
             size_t pieceBufStart = tb.byteOffset(p.start);
             size_t avail = p.length - inNodeOffset;
-            const char* seg = tb.buffer.data() + pieceBufStart + inNodeOffset;
+            const char* seg = tb.buffer().data() + pieceBufStart + inNodeOffset;
 
             if (p.lfCount == 0) {
                 if (avail > 0) {
@@ -1232,7 +1261,7 @@ public:
                 } else {
                     const TextBuffer& tb = getBuf(p.buffer);
                     uint32_t bufOff = tb.byteOffset(p.start) + static_cast<uint32_t>(inNode);
-                    units += utf8_util::utf16LengthSlice(tb.buffer.data() + bufOff, take);
+                    units += utf8_util::utf16LengthSlice(tb.buffer().data() + bufOff, take);
                 }
                 cur += take;
                 if (cur == nodeDocEnd) {
@@ -1284,7 +1313,7 @@ public:
                 size_t take = std::min(p.length - inNode, bEnd - cur);
                 const TextBuffer& tb = getBuf(p.buffer);
                 uint32_t bufOff = tb.byteOffset(p.start) + static_cast<uint32_t>(inNode);
-                line.append(tb.buffer, bufOff, take);
+                line.append(tb.buffer(), bufOff, take);
                 cur += take;
                 if (cur == nodeDocEnd) {
                     curNode = nextNode(curNode);
@@ -1306,18 +1335,54 @@ public:
         return used > freeList_.size() ? (used - freeList_.size()) : 0;
     }
 
-    void compactIfNeeded() {
+    bool needsCompaction() const {
         const size_t pieceThreshold = (totalLength_ <= 8 * 1024 * 1024) ? 4096 : 16384;
-        const bool addBloated = add_.buffer.size() > 4 * 1024 * 1024 && add_.buffer.size() > totalLength_ * 2;
-        if (activeNodeCount() > pieceThreshold || addBloated) {
-            std::string flat = getText();
-            loadContent(flat);
+        const bool addBloated = add_.buffer().size() > 4 * 1024 * 1024 && add_.buffer().size() > totalLength_ * 2;
+        return activeNodeCount() > pieceThreshold || addBloated;
+    }
+
+    // Install a compacted snapshot that was flattened off the JS thread.
+    // Content byte offsets are unchanged, so undo history and pending edits stay valid.
+    void applyCompactSnapshot(CompactSnapshot&& snapshot) {
+        if (!snapshot.content) return;
+        const size_t newLength = snapshot.content->size();
+        if (newLength != totalLength_) return;
+        original_.setSharedContent(std::move(snapshot.content), std::move(snapshot.lineStarts));
+        add_.clear();
+        if (add_.buffer().capacity() > 262144) std::string().swap(add_.buffer());
+        if (add_.lineStarts.capacity() > 4096) add_.lineStarts.shrink_to_fit();
+        nodes_.clear();
+        if (nodes_.capacity() > 16384) nodes_.shrink_to_fit();
+        if (nodes_.size() == nodes_.capacity()) { nodes_.reserve(std::max<size_t>(256, nodes_.capacity() * 2)); } nodes_.emplace_back();
+        freeList_.clear();
+        if (freeList_.capacity() > 16384) freeList_.shrink_to_fit();
+        root_ = 0;
+        totalLength_ = newLength;
+        totalUtf16Length_ = snapshot.utf16Length;
+        totalLfCount_ = snapshot.lfCount;
+        invalidateCachedNode();
+        if (!original_.buffer().empty()) {
+            const auto& starts = original_.lineStarts;
+            BufferCursor start{0, 0};
+            BufferCursor end{
+                static_cast<uint32_t>(starts.size() - 1),
+                static_cast<uint32_t>(newLength - starts.back())
+            };
+            Piece p{
+                BufferType::ORIGINAL,
+                start,
+                end,
+                static_cast<uint32_t>(newLength),
+                static_cast<uint32_t>(totalUtf16Length_),
+                static_cast<uint32_t>(totalLfCount_)
+            };
+            insertRightmost(0, p);
         }
     }
 
     size_t externalMemoryBytes() const {
-        return original_.buffer.capacity() +
-               add_.buffer.capacity() +
+        return original_.buffer().capacity() +
+               add_.buffer().capacity() +
                (original_.lineStarts.capacity() + add_.lineStarts.capacity()) * sizeof(uint32_t) +
                nodes_.capacity() * sizeof(Node);
     }
@@ -1736,10 +1801,30 @@ private:
         }
     }
 
+    void adoptPendingCompaction() {
+        if (!syntaxEngine_ || !syntaxEngine_->hasCompletedCompaction()) return;
+        auto snapshot = syntaxEngine_->takeCompletedCompaction();
+        if (!snapshot) return;
+        if (snapshot->revision == syntaxEngine_->getDocumentRevision() &&
+            snapshot->content &&
+            snapshot->content->size() == pieceTable_.length()) {
+            pieceTable_.applyCompactSnapshot(std::move(*snapshot));
+        } else if (pieceTable_.needsCompaction()) {
+            syntaxEngine_->requestCompaction();
+        }
+    }
+
+    void maybeCompactAfterEdit() {
+        if (!syntaxEngine_) return;
+        adoptPendingCompaction();
+        if (pieceTable_.needsCompaction()) {
+            syntaxEngine_->requestCompaction();
+        }
+    }
+
 public:
     HybridEditorEngine() : HybridObject(TAG) {
         syntaxEngine_ = std::make_unique<SyntaxEngine>(&pieceTable_, syntaxLanguage_);
-        syntaxEngine_->parseFull();
     }
 
     void dispose() override {
@@ -1839,7 +1924,8 @@ public:
     // ─── Document Lifecycle ─────────────────────────────────────────────
 
     void loadContent(const std::string& content) override {
-        pieceTable_.loadContent(content);
+        auto sharedContent = std::make_shared<std::string>(content);
+        pieceTable_.loadContent(sharedContent);
         lineEnding_ = (content.find("\r\n") != std::string::npos) ? LineEnding::CRLF : LineEnding::LF;
         undoManager_.clear();
         documentVersion_ = 0;
@@ -1852,10 +1938,11 @@ public:
         modifiedCached_ = true;
         modifiedCachedVersion_ = 0;
         modifiedCachedSavedVersion_ = 0;
-        if (syntaxEngine_) syntaxEngine_->parseFull();
+        if (syntaxEngine_) syntaxEngine_->loadDocument(sharedContent);
     }
 
     std::string getContent() override {
+        adoptPendingCompaction();
         return pieceTable_.getText();
     }
 
@@ -1900,8 +1987,8 @@ public:
 
         size_t newOffset = offset + normalized.size();
         TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOffset);
-        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPt, startPt, newPt);
-        pieceTable_.compactIfNeeded();
+        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPt, startPt, newPt, normalized);
+        maybeCompactAfterEdit();
         return toPosition(newOffset);
     }
 
@@ -1925,8 +2012,8 @@ public:
         recordEdit(startOff, deleted, "");
         pieceTable_.remove(startOff, endOff - startOff);
 
-        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(startOff, endOff, startOff, startPt, oldEndPt, startPt);
-        pieceTable_.compactIfNeeded();
+        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(startOff, endOff, startOff, startPt, oldEndPt, startPt, "");
+        maybeCompactAfterEdit();
     }
 
     CursorPosition replaceText(const TextRange& range, const std::string& newText) override {
@@ -1956,8 +2043,8 @@ public:
 
         size_t newOffset = startOff + normalized.size();
         TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOffset);
-        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(startOff, endOff, newOffset, startPt, oldEndPt, newPt);
-        pieceTable_.compactIfNeeded();
+        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(startOff, endOff, newOffset, startPt, oldEndPt, newPt, normalized);
+        maybeCompactAfterEdit();
         return toPosition(newOffset);
     }
 
@@ -1999,12 +2086,12 @@ public:
             size_t newEndOff = startOff + normalized.size();
             TSPoint newEndPt = pieceTable_.byteOffsetToTSPoint(newEndOff);
             if (syntaxEngine_) {
-                syntaxEngine_->applyEditOnly(startOff, endOff, newEndOff, startPt, oldEndPt, newEndPt);
+                syntaxEngine_->applyEditOnly(startOff, endOff, newEndOff, startPt, oldEndPt, newEndPt, normalized);
             }
         }
 
         undoManager_.endGroup();
-        pieceTable_.compactIfNeeded();
+        maybeCompactAfterEdit();
     }
 
     // ─── Line Operations ────────────────────────────────────────────────
@@ -2081,8 +2168,8 @@ public:
 
         size_t newOffset = offset + toInsert.size();
         TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOffset);
-        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPt, startPt, newPt);
-        pieceTable_.compactIfNeeded();
+        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPt, startPt, newPt, toInsert);
+        maybeCompactAfterEdit();
     }
 
     void deleteLine(double lineNumber) override {
@@ -2111,8 +2198,8 @@ public:
             recordEdit(start, deleted, "");
             pieceTable_.remove(start, end - start);
 
-            if (syntaxEngine_) syntaxEngine_->markDirtyEdit(start, end, start, startPt, oldEndPt, startPt);
-            pieceTable_.compactIfNeeded();
+            if (syntaxEngine_) syntaxEngine_->markDirtyEdit(start, end, start, startPt, oldEndPt, startPt, "");
+            maybeCompactAfterEdit();
         }
     }
 
@@ -2371,13 +2458,13 @@ public:
             size_t newEndOff = it->start + normalized.size();
             TSPoint newEndPt = pieceTable_.byteOffsetToTSPoint(newEndOff);
             if (syntaxEngine_) {
-                syntaxEngine_->applyEditOnly(it->start, it->end, newEndOff, startPt, oldEndPt, newEndPt);
+                syntaxEngine_->applyEditOnly(it->start, it->end, newEndOff, startPt, oldEndPt, newEndPt, normalized);
             }
             count++;
         }
 
         undoManager_.endGroup();
-        pieceTable_.compactIfNeeded();
+        maybeCompactAfterEdit();
         // Tree-sitter will reparse lazily on next getSyntaxTokens()
 
         return count;
@@ -2405,7 +2492,7 @@ public:
             size_t newEndOff = startOff + newLen;
             TSPoint newEndPt = (newLen > 0) ? pieceTable_.byteOffsetToTSPoint(newEndOff) : startPt;
             if (syntaxEngine_) {
-                syntaxEngine_->applyEditOnly(startOff, startOff + oldLen, newEndOff, startPt, oldEndPt, newEndPt);
+                syntaxEngine_->applyEditOnly(startOff, startOff + oldLen, newEndOff, startPt, oldEndPt, newEndPt, edit.textBefore);
             }
         }
 
@@ -2413,7 +2500,7 @@ public:
 
         const auto& lastApplied = step.edits.front();
         CursorPosition pos = toPosition(lastApplied.byteOffset + lastApplied.textBefore.size());
-        pieceTable_.compactIfNeeded();
+        maybeCompactAfterEdit();
         return pos;
     }
 
@@ -2436,7 +2523,7 @@ public:
             size_t newEndOff = startOff + newLen;
             TSPoint newEndPt = (newLen > 0) ? pieceTable_.byteOffsetToTSPoint(newEndOff) : startPt;
             if (syntaxEngine_) {
-                syntaxEngine_->applyEditOnly(startOff, startOff + oldLen, newEndOff, startPt, oldEndPt, newEndPt);
+                syntaxEngine_->applyEditOnly(startOff, startOff + oldLen, newEndOff, startPt, oldEndPt, newEndPt, edit.textAfter);
             }
         }
 
@@ -2444,7 +2531,7 @@ public:
 
         const auto& lastApplied = step.edits.back();
         CursorPosition pos = toPosition(lastApplied.byteOffset + lastApplied.textAfter.size());
-        pieceTable_.compactIfNeeded();
+        maybeCompactAfterEdit();
         return pos;
     }
 
@@ -2478,8 +2565,8 @@ public:
         pieceTable_.insert(offset, indent);
         size_t newOffset = offset + indent.size();
         TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOffset);
-        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPt, startPt, newPt);
-        pieceTable_.compactIfNeeded();
+        if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, offset, newOffset, startPt, startPt, newPt, indent);
+        maybeCompactAfterEdit();
     }
 
     void outdentLine(double lineNumber) override {
@@ -2505,8 +2592,8 @@ public:
             std::string deleted = prefix.substr(0, toRemove);
             recordEdit(offset, deleted, "");
             pieceTable_.remove(offset, toRemove);
-            if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, endOff, offset, startPt, oldEndPt, startPt);
-            pieceTable_.compactIfNeeded();
+            if (syntaxEngine_) syntaxEngine_->markDirtyEdit(offset, endOff, offset, startPt, oldEndPt, startPt, "");
+            maybeCompactAfterEdit();
         }
     }
 
@@ -2529,11 +2616,11 @@ public:
             size_t newOff = off + indent.size();
             TSPoint newPt = pieceTable_.byteOffsetToTSPoint(newOff);
             if (syntaxEngine_) {
-                syntaxEngine_->applyEditOnly(off, off, newOff, startPt, startPt, newPt);
+                syntaxEngine_->applyEditOnly(off, off, newOff, startPt, startPt, newPt, indent);
             }
         }
         undoManager_.endGroup();
-        pieceTable_.compactIfNeeded();
+        maybeCompactAfterEdit();
         // Tree-sitter will reparse lazily on next getSyntaxTokens()
     }
 
@@ -2570,11 +2657,11 @@ public:
             recordEdit(it->off, it->deleted, "");
             pieceTable_.remove(it->off, it->len);
             if (syntaxEngine_) {
-                syntaxEngine_->applyEditOnly(it->off, it->off + it->len, it->off, startPt, oldEndPt, startPt);
+                syntaxEngine_->applyEditOnly(it->off, it->off + it->len, it->off, startPt, oldEndPt, startPt, "");
             }
         }
         undoManager_.endGroup();
-        pieceTable_.compactIfNeeded();
+        maybeCompactAfterEdit();
         // Tree-sitter will reparse lazily on next getSyntaxTokens()
     }
 
@@ -2661,6 +2748,7 @@ public:
     }
 
     std::vector<SyntaxToken> getSyntaxTokens(double startLine, double endLine) override {
+        adoptPendingCompaction();
         if (!syntaxEngine_) return {};
         return syntaxEngine_->getSyntaxTokens(static_cast<int>(startLine), static_cast<int>(endLine));
     }
@@ -2700,6 +2788,7 @@ public:
     // ─── Memory Size ────────────────────────────────────────────────────
 
     size_t getExternalMemorySize() noexcept override {
+        adoptPendingCompaction();
         return pieceTable_.externalMemoryBytes() + sizeof(PieceTable) + undoManager_.memorySize();
     }
 };

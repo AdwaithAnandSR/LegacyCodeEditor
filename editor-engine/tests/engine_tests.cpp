@@ -506,6 +506,132 @@ static void runSearchAndUnicodeTests() {
   CHECK(elapsed.count() < 2000);
 }
 
+static void runBackgroundSyntaxTests() {
+  {
+    HybridEditorEngine e;
+    e.loadContent("class A {\n  foo() {}\n}\n");
+    const double initialStatus = e.getSyntaxStatus();
+    // Parsing is background-only, including documents below the old 64 KB
+    // synchronous threshold. Never returns idle with a synchronously built tree.
+    CHECK(initialStatus == 1.0 || initialStatus == 2.0);
+    CHECK(waitForSyntaxStatus(e, 2.0));
+    auto tokens = e.getSyntaxTokens(2, 2);
+    bool sawProperty = false;
+    for (const auto& token : tokens) {
+      if (token.line == 2 && token.startColumn == 2 && token.endColumn == 5 &&
+          token.tokenType == "property") {
+        sawProperty = true;
+      }
+    }
+    // The fallback tokenizer labels `foo()` as function; property proves the
+    // background Tree-sitter tree was adopted.
+    CHECK(sawProperty);
+    CHECK(e.getSyntaxStatus() == 0.0);
+
+    e.replaceText(TextRange{2, 2, 2, 5}, "bar");
+    e.insertText(1, 0, "// head\n");
+    CHECK(waitForSyntaxStatus(e, 2.0));
+    auto updated = e.getSyntaxTokens(1, 3);
+    bool sawComment = false;
+    bool sawBarProperty = false;
+    for (const auto& token : updated) {
+      if (token.line == 1 && token.tokenType == "comment") sawComment = true;
+      if (token.line == 3 && token.startColumn == 2 && token.endColumn == 5 &&
+          token.tokenType == "property") {
+        sawBarProperty = true;
+      }
+    }
+    CHECK(sawComment);
+    CHECK(sawBarProperty);
+    CHECK(e.getSyntaxStatus() == 0.0);
+
+    CHECK(e.findAndReplace("bar", "baz", true, false, false) == 1.0);
+    CHECK(waitForSyntaxStatus(e, 2.0));
+    auto replaced = e.getSyntaxTokens(3, 3);
+    bool sawBazProperty = false;
+    for (const auto& token : replaced) {
+      if (token.line == 3 && token.startColumn == 2 && token.endColumn == 5 &&
+          token.tokenType == "property") {
+        sawBazProperty = true;
+      }
+    }
+    CHECK(sawBazProperty);
+
+    CHECK(e.undo().has_value());
+    CHECK(waitForSyntaxStatus(e, 2.0));
+    auto undone = e.getSyntaxTokens(3, 3);
+    bool sawBarAgain = false;
+    for (const auto& token : undone) {
+      if (token.line == 3 && token.startColumn == 2 && token.endColumn == 5 &&
+          token.tokenType == "property") {
+        sawBarAgain = true;
+      }
+    }
+    CHECK(sawBarAgain);
+
+    CHECK(e.redo().has_value());
+    CHECK(waitForSyntaxStatus(e, 2.0));
+    auto redone = e.getSyntaxTokens(3, 3);
+    bool sawBazAgain = false;
+    for (const auto& token : redone) {
+      if (token.line == 3 && token.startColumn == 2 && token.endColumn == 5 &&
+          token.tokenType == "property") {
+        sawBazAgain = true;
+      }
+    }
+    CHECK(sawBazAgain);
+  }
+
+  {
+    // Shrinking from above the syntax size cap must reconstruct the worker's
+    // snapshot from queued edit deltas, not a synchronous full-document getText.
+    HybridEditorEngine e;
+    const size_t hugeLen = SyntaxEngine::MAX_PARSE_BYTES + 128;
+    std::string huge(hugeLen, 'a');
+    e.loadContent(huge + "\nconst ok = 1;\n");
+    CHECK(e.getSyntaxStatus() == 0.0);
+    e.deleteText(TextRange{1, 0, 1, static_cast<double>(hugeLen)});
+    CHECK(e.getContent() == "\nconst ok = 1;\n");
+    CHECK(e.getSyntaxStatus() == 1.0 || e.getSyntaxStatus() == 2.0);
+    CHECK(waitForSyntaxStatus(e, 2.0));
+    auto tokens = e.getSyntaxTokens(2, 2);
+    bool sawConst = false;
+    bool sawNumber = false;
+    for (const auto& token : tokens) {
+      if (token.line == 2 && token.startColumn == 0 && token.endColumn == 5 &&
+          token.tokenType == "keyword") {
+        sawConst = true;
+      }
+      if (token.line == 2 && token.tokenType == "number") sawNumber = true;
+    }
+    CHECK(sawConst);
+    CHECK(sawNumber);
+  }
+
+  {
+    // Compaction is built on the worker and adopted by swapping a compacted
+    // snapshot; the large append buffer is released off the edit path.
+    HybridEditorEngine e;
+    e.loadContent("x");
+    std::string bloat(4 * 1024 * 1024 + 65536, 'a');
+    e.insertText(1, 1, bloat);
+    e.deleteText(TextRange{1, 1, 1, static_cast<double>(1 + bloat.size())});
+    CHECK(e.getContent() == "x");
+
+    const size_t memoryLimit = 10 * 1024 * 1024;
+    size_t memoryAfter = e.getExternalMemorySize();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (memoryAfter >= memoryLimit &&
+           std::chrono::steady_clock::now() < deadline) {
+      (void)e.getContent();
+      memoryAfter = e.getExternalMemorySize();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(e.getContent() == "x");
+    CHECK(memoryAfter < memoryLimit);
+  }
+}
+
 static void runFuzzTests() {
   std::mt19937 rng(1234567);
   auto rnd = [&](size_t n) -> size_t { return n == 0 ? 0 : (rng() % n); };
@@ -665,6 +791,8 @@ int main() {
   runSyntaxTests();
   std::cout << "Running search and Unicode tests...\n";
   runSearchAndUnicodeTests();
+  std::cout << "Running background syntax and compaction tests...\n";
+  runBackgroundSyntaxTests();
   std::cout << "Running randomized engine fuzz tests...\n";
   runFuzzTests();
 

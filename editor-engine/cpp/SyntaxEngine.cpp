@@ -148,10 +148,10 @@ static const std::unordered_set<std::string>& fallbackKeywordsForLanguage(Syntax
 }
 
 void SyntaxEngine::initializeLanguage() {
-    if (!parser_) return;
     const TSLanguage* grammar = grammarForLanguage(language_);
-    if (!grammar || !ts_parser_set_language(parser_, grammar)) {
-        internalErrors_.push_back("Failed to set Tree-sitter language for syntax engine.");
+    if (!grammar) {
+        internalErrors_.push_back("Failed to resolve Tree-sitter language for syntax engine.");
+        return;
     }
 
     if (query_) {
@@ -190,12 +190,7 @@ void SyntaxEngine::initializeLanguage() {
 }
 
 SyntaxEngine::SyntaxEngine(const PieceTable* pieceTable, SyntaxLanguage language)
-    : pieceTable_(pieceTable), language_(language) {
-    parser_ = ts_parser_new();
-    ts_parser_set_timeout_micros(parser_, PARSE_TIMEOUT_MICROS);
-    tree_ = nullptr;
-    query_ = nullptr;
-
+    : pieceTable_(pieceTable), language_(language), tree_(nullptr), query_(nullptr) {
     initializeLanguage();
     bgThread_ = std::thread(&SyntaxEngine::workerLoop, this);
 }
@@ -220,70 +215,154 @@ SyntaxEngine::~SyntaxEngine() {
     if (completedTree_) ts_tree_delete(completedTree_);
     if (query_) ts_query_delete(query_);
     if (tree_) ts_tree_delete(tree_);
-    if (parser_) ts_parser_delete(parser_);
 }
 
-const char* SyntaxEngine::readCallback(void* payload, uint32_t byte_index, TSPoint /* position */, uint32_t* bytes_read) {
-    const SyntaxEngine* engine = static_cast<const SyntaxEngine*>(payload);
-    if (!engine || !engine->pieceTable_) {
-        *bytes_read = 0;
-        return "";
+static std::shared_ptr<CompactSnapshot> buildCompactSnapshot(
+    const std::string& text,
+    uint64_t revision
+) {
+    auto snapshot = std::make_shared<CompactSnapshot>();
+    snapshot->content = std::make_shared<std::string>(text);
+    snapshot->revision = revision;
+    const std::string& buf = *snapshot->content;
+    snapshot->lineStarts.reserve(64);
+    snapshot->lineStarts.push_back(0);
+    size_t pos = 0;
+    while (pos < buf.size()) {
+        const void* nl = std::memchr(buf.data() + pos, '\n', buf.size() - pos);
+        if (!nl) break;
+        size_t idx = static_cast<const char*>(nl) - buf.data();
+        snapshot->lineStarts.push_back(static_cast<uint32_t>(idx + 1));
+        pos = idx + 1;
+    }
+    snapshot->lfCount = static_cast<uint32_t>(snapshot->lineStarts.size() - 1);
+    snapshot->utf16Length = static_cast<uint32_t>(utf8_util::utf16Length(buf));
+    return snapshot;
+}
+
+void SyntaxEngine::applyDocOp(const DocOp& op) {
+    if (op.type == DocOp::Type::LOAD) {
+        workerSnapshot_ = op.loadSnapshot;
+        workerSnapshotMutable_ = false;
+        if (workerEditable_.capacity() > 262144) {
+            std::string().swap(workerEditable_);
+        } else {
+            workerEditable_.clear();
+        }
+        workerSnapshotRevision_ = op.revision;
+        return;
     }
 
-    auto chunk = engine->pieceTable_->getChunkAtOffset(byte_index);
-    if (!chunk.first) {
-        *bytes_read = 0;
-        return "";
+    if (!workerSnapshotMutable_) {
+        workerEditable_ = workerSnapshot_ ? *workerSnapshot_ : std::string();
+        workerSnapshotMutable_ = true;
+        workerSnapshot_.reset();
     }
-
-    *bytes_read = chunk.second;
-    return chunk.first;
+    const size_t start = std::min(op.startByte, workerEditable_.size());
+    const size_t oldEnd = std::min(op.oldEndByte, workerEditable_.size());
+    const size_t eraseCount = oldEnd >= start ? (oldEnd - start) : 0;
+    workerEditable_.replace(start, eraseCount, op.insertedText);
+    workerSnapshotRevision_ = op.revision;
 }
 
 void SyntaxEngine::workerLoop() {
     TSParser* bgParser = ts_parser_new();
     ts_parser_set_timeout_micros(bgParser, 0); // Unlimited budget off the JS thread
+    static const std::string kEmpty;
 
     while (true) {
-        std::string snapshot;
         uint64_t gen = 0;
         SyntaxLanguage jobLanguage = SyntaxLanguage::JAVASCRIPT;
+        bool doParse = false;
+        bool doCompact = false;
+        std::deque<DocOp> ops;
         {
             std::unique_lock<std::mutex> lock(bgMutex_);
             bgCv_.wait(lock, [this]() { return stopWorker_ || hasJob_; });
             if (stopWorker_) break;
-            snapshot = std::move(jobSnapshot_);
             gen = jobGen_;
             jobLanguage = jobLanguage_;
+            doParse = jobParse_;
+            jobParse_ = false;
+            doCompact = compactQueued_;
+            if (doCompact) {
+                compactQueued_ = false;
+                compactInFlight_ = true;
+            }
             hasJob_ = false;
-            workerBusy_ = true;
+            ops.swap(pendingDocOps_);
+            if (!doParse && !doCompact) continue;
+            if (doParse) workerBusy_ = true;
+        }
+
+        for (const auto& op : ops) {
+            applyDocOp(op);
         }
 
         TSTree* parsed = nullptr;
-        const TSLanguage* grammar = grammarForLanguage(jobLanguage);
-        if (grammar && ts_parser_set_language(bgParser, grammar)) {
-            ts_parser_reset(bgParser);
-            parsed = ts_parser_parse_string(
-                bgParser,
-                nullptr,
-                snapshot.data(),
-                static_cast<uint32_t>(snapshot.size())
-            );
+        if (doParse) {
+            const std::string* snapshot = nullptr;
+            if (workerSnapshotMutable_) {
+                snapshot = &workerEditable_;
+            } else if (workerSnapshot_) {
+                snapshot = workerSnapshot_.get();
+            }
+            const std::string& source = snapshot ? *snapshot : kEmpty;
+            if (source.size() <= MAX_PARSE_BYTES) {
+                const TSLanguage* grammar = grammarForLanguage(jobLanguage);
+                if (grammar && ts_parser_set_language(bgParser, grammar)) {
+                    ts_parser_reset(bgParser);
+                    parsed = ts_parser_parse_string(
+                        bgParser,
+                        nullptr,
+                        source.data(),
+                        static_cast<uint32_t>(source.size())
+                    );
+                }
+            }
         }
 
-        std::lock_guard<std::mutex> lock(bgMutex_);
-        workerBusy_ = false;
-        if (stopWorker_ || (hasJob_ && jobGen_ > gen)) {
-            if (parsed) ts_tree_delete(parsed);
-            continue;
+        std::shared_ptr<CompactSnapshot> compactSnapshot;
+        if (doCompact) {
+            const std::string* snapshot = nullptr;
+            if (workerSnapshotMutable_) {
+                snapshot = &workerEditable_;
+            } else if (workerSnapshot_) {
+                snapshot = workerSnapshot_.get();
+            }
+            compactSnapshot = buildCompactSnapshot(
+                snapshot ? *snapshot : kEmpty,
+                workerSnapshotRevision_
+            );
+            workerSnapshot_ = compactSnapshot->content;
+            workerSnapshotMutable_ = false;
+            if (workerEditable_.capacity() > 262144) {
+                std::string().swap(workerEditable_);
+            } else {
+                workerEditable_.clear();
+            }
         }
-        if (completedTree_) {
-            ts_tree_delete(completedTree_);
-            completedTree_ = nullptr;
-        }
-        if (parsed) {
-            completedTree_ = parsed;
-            completedGen_ = gen;
+
+        {
+            std::lock_guard<std::mutex> lock(bgMutex_);
+            if (doParse) workerBusy_ = false;
+            if (doCompact) {
+                compactInFlight_ = false;
+                completedCompact_ = std::move(compactSnapshot);
+                compactResultReady_.store(true, std::memory_order_release);
+            }
+            if (doParse) {
+                const bool stale = stopWorker_ || gen < latestGen_;
+                if (stale || !parsed) {
+                    if (parsed) ts_tree_delete(parsed);
+                } else {
+                    if (completedTree_) {
+                        ts_tree_delete(completedTree_);
+                    }
+                    completedTree_ = parsed;
+                    completedGen_ = gen;
+                }
+            }
         }
     }
 
@@ -291,19 +370,58 @@ void SyntaxEngine::workerLoop() {
 }
 
 void SyntaxEngine::enqueueBackgroundParse() {
-    if (!pieceTable_ || pieceTable_->length() > MAX_PARSE_BYTES) return;
+    if (!pieceTable_ || pieceTable_->length() == 0 || pieceTable_->length() > MAX_PARSE_BYTES) return;
     if (lastEnqueuedGen_ == currentGen_) return;
     lastEnqueuedGen_ = currentGen_;
-
-    std::string snapshot = pieceTable_->getText();
     {
         std::lock_guard<std::mutex> lock(bgMutex_);
-        jobSnapshot_ = std::move(snapshot);
+        latestGen_ = currentGen_;
         jobGen_ = currentGen_;
         jobLanguage_ = language_;
+        jobParse_ = true;
         hasJob_ = true;
     }
     bgCv_.notify_one();
+}
+
+void SyntaxEngine::recordDocumentEdit(
+    size_t startByte,
+    size_t oldEndByte,
+    const std::string& insertedText
+) {
+    if (!pieceTable_) return;
+    const uint64_t revision = ++documentRevision_;
+    const size_t length = pieceTable_->length();
+    const bool parseEligible = length > 0 && length <= MAX_PARSE_BYTES;
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(bgMutex_);
+        latestGen_ = currentGen_;
+        DocOp op;
+        op.type = DocOp::Type::REPLACE;
+        op.revision = revision;
+        op.startByte = startByte;
+        op.oldEndByte = oldEndByte;
+        op.insertedText = insertedText;
+        pendingDocOps_.push_back(std::move(op));
+        if (parseEligible) {
+            jobGen_ = currentGen_;
+            jobLanguage_ = language_;
+            jobParse_ = true;
+            hasJob_ = true;
+            lastEnqueuedGen_ = currentGen_;
+            notify = true;
+        } else {
+            jobParse_ = false;
+            lastEnqueuedGen_ = 0;
+            if (compactQueued_) {
+                notify = true;
+            } else {
+                hasJob_ = false;
+            }
+        }
+    }
+    if (notify) bgCv_.notify_one();
 }
 
 void SyntaxEngine::adoptCompletedTree() {
@@ -351,6 +469,58 @@ void SyntaxEngine::adoptCompletedTree() {
     }
 }
 
+void SyntaxEngine::loadDocument(std::shared_ptr<const std::string> content) {
+    ++currentGen_;
+    const uint64_t revision = ++documentRevision_;
+    cachedTokensValid_ = false;
+    pendingEdits_.clear();
+    pendingEditsOverflow_ = false;
+    bgCatchupPending_ = false;
+    if (tree_) {
+        ts_tree_delete(tree_);
+        tree_ = nullptr;
+    }
+    const size_t length = pieceTable_ ? pieceTable_->length() : 0;
+    const bool tooLarge = !pieceTable_ || length > MAX_PARSE_BYTES;
+    const bool parseEligible = !tooLarge && length > 0;
+    syntaxDisabledForLargeDoc_ = tooLarge;
+    hasDirtyTree_ = false;
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(bgMutex_);
+        if (completedTree_) {
+            ts_tree_delete(completedTree_);
+            completedTree_ = nullptr;
+        }
+        completedGen_ = 0;
+        pendingDocOps_.clear();
+        DocOp op;
+        op.type = DocOp::Type::LOAD;
+        op.revision = revision;
+        op.loadSnapshot = std::move(content);
+        pendingDocOps_.push_back(std::move(op));
+        latestGen_ = currentGen_;
+        if (completedCompact_) {
+            completedCompact_.reset();
+            compactResultReady_.store(false, std::memory_order_release);
+        }
+        compactQueued_ = false;
+        jobParse_ = false;
+        if (parseEligible) {
+            jobGen_ = currentGen_;
+            jobLanguage_ = language_;
+            jobParse_ = true;
+            hasJob_ = true;
+            lastEnqueuedGen_ = currentGen_;
+            notify = true;
+        } else {
+            lastEnqueuedGen_ = 0;
+            hasJob_ = false;
+        }
+    }
+    if (notify) bgCv_.notify_one();
+}
+
 void SyntaxEngine::parseFull() {
     ++currentGen_;
     cachedTokensValid_ = false;
@@ -361,41 +531,59 @@ void SyntaxEngine::parseFull() {
         ts_tree_delete(tree_);
         tree_ = nullptr;
     }
+    const size_t length = pieceTable_ ? pieceTable_->length() : 0;
+    const bool tooLarge = !pieceTable_ || length > MAX_PARSE_BYTES;
+    const bool parseEligible = !tooLarge && length > 0;
+    syntaxDisabledForLargeDoc_ = tooLarge;
+    hasDirtyTree_ = false;
+    bool notify = false;
     {
         std::lock_guard<std::mutex> lock(bgMutex_);
-        hasJob_ = false;
         if (completedTree_) {
             ts_tree_delete(completedTree_);
             completedTree_ = nullptr;
         }
+        completedGen_ = 0;
+        latestGen_ = currentGen_;
+        jobParse_ = false;
+        if (parseEligible) {
+            jobGen_ = currentGen_;
+            jobLanguage_ = language_;
+            jobParse_ = true;
+            hasJob_ = true;
+            lastEnqueuedGen_ = currentGen_;
+            notify = true;
+        } else {
+            lastEnqueuedGen_ = 0;
+            if (compactQueued_) {
+                notify = true;
+            } else {
+                hasJob_ = false;
+            }
+        }
     }
-    hasDirtyTree_ = false;
+    if (notify) bgCv_.notify_one();
+}
 
-    if (!pieceTable_ || pieceTable_->length() > MAX_PARSE_BYTES) {
-        syntaxDisabledForLargeDoc_ = true;
-        return;
+std::shared_ptr<CompactSnapshot> SyntaxEngine::takeCompletedCompaction() {
+    std::lock_guard<std::mutex> lock(bgMutex_);
+    auto result = std::move(completedCompact_);
+    completedCompact_.reset();
+    compactResultReady_.store(false, std::memory_order_release);
+    return result;
+}
+
+void SyntaxEngine::requestCompaction() {
+    if (!pieceTable_) return;
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lock(bgMutex_);
+        if (compactQueued_ || compactInFlight_ || completedCompact_) return;
+        compactQueued_ = true;
+        hasJob_ = true;
+        notify = true;
     }
-    syntaxDisabledForLargeDoc_ = false;
-
-    if (pieceTable_->length() > SYNC_FULL_PARSE_BYTES) {
-        hasDirtyTree_ = true;
-        enqueueBackgroundParse();
-        return;
-    }
-
-    ts_parser_reset(parser_);
-    TSInput input;
-    input.payload = this;
-    input.read = readCallback;
-    input.encoding = TSInputEncodingUTF8;
-
-    tree_ = ts_parser_parse(parser_, nullptr, input);
-    if (!tree_) {
-        ts_parser_reset(parser_);
-        hasDirtyTree_ = true;
-        bgCatchupPending_ = true;
-        enqueueBackgroundParse();
-    }
+    if (notify) bgCv_.notify_one();
 }
 
 void SyntaxEngine::markDirtyEdit(
@@ -404,9 +592,13 @@ void SyntaxEngine::markDirtyEdit(
     size_t newEndByte,
     TSPoint startPoint,
     TSPoint oldEndPoint,
-    TSPoint newEndPoint
+    TSPoint newEndPoint,
+    const std::string& insertedText
 ) {
-    applyEditOnly(startByte, oldEndByte, newEndByte, startPoint, oldEndPoint, newEndPoint);
+    applyEditOnly(
+        startByte, oldEndByte, newEndByte,
+        startPoint, oldEndPoint, newEndPoint, insertedText
+    );
 }
 
 void SyntaxEngine::applyEditOnly(
@@ -415,12 +607,27 @@ void SyntaxEngine::applyEditOnly(
     size_t newEndByte,
     TSPoint startPoint,
     TSPoint oldEndPoint,
-    TSPoint newEndPoint
+    TSPoint newEndPoint,
+    const std::string& insertedText
 ) {
+    if (!pieceTable_) return;
     ++currentGen_;
     cachedTokensValid_ = false;
-    if (!pieceTable_) return;
-    if (pieceTable_->length() > MAX_PARSE_BYTES) {
+    const size_t length = pieceTable_->length();
+    if (length == 0) {
+        if (tree_) {
+            ts_tree_delete(tree_);
+            tree_ = nullptr;
+        }
+        pendingEdits_.clear();
+        pendingEditsOverflow_ = false;
+        bgCatchupPending_ = false;
+        syntaxDisabledForLargeDoc_ = false;
+        hasDirtyTree_ = false;
+        recordDocumentEdit(startByte, oldEndByte, insertedText);
+        return;
+    }
+    if (length > MAX_PARSE_BYTES) {
         if (tree_) {
             ts_tree_delete(tree_);
             tree_ = nullptr;
@@ -430,13 +637,7 @@ void SyntaxEngine::applyEditOnly(
         bgCatchupPending_ = false;
         syntaxDisabledForLargeDoc_ = true;
         hasDirtyTree_ = false;
-        return;
-    }
-    if (syntaxDisabledForLargeDoc_) {
-        syntaxDisabledForLargeDoc_ = false;
-        hasDirtyTree_ = true;
-        bgCatchupPending_ = false;
-        pendingEditsOverflow_ = true;
+        recordDocumentEdit(startByte, oldEndByte, insertedText);
         return;
     }
 
@@ -448,10 +649,15 @@ void SyntaxEngine::applyEditOnly(
     edit.old_end_point = oldEndPoint;
     edit.new_end_point = newEndPoint;
 
+    const bool wasDisabled = syntaxDisabledForLargeDoc_;
+    syntaxDisabledForLargeDoc_ = false;
     if (tree_) {
         ts_tree_edit(tree_, &edit);
     }
-    if (!pendingEditsOverflow_) {
+    if (wasDisabled) {
+        pendingEdits_.clear();
+        pendingEditsOverflow_ = true;
+    } else if (!pendingEditsOverflow_) {
         if (pendingEdits_.size() < 256) {
             pendingEdits_.push_back(GenEdit{currentGen_, edit});
         } else {
@@ -460,12 +666,13 @@ void SyntaxEngine::applyEditOnly(
         }
     }
     hasDirtyTree_ = true;
+    recordDocumentEdit(startByte, oldEndByte, insertedText);
 }
 
 void SyntaxEngine::reparseEditedTree() {
     if (!hasDirtyTree_) return;
-
-    if (!pieceTable_ || pieceTable_->length() > MAX_PARSE_BYTES) {
+    if (!pieceTable_ || pieceTable_->length() == 0) return;
+    if (pieceTable_->length() > MAX_PARSE_BYTES) {
         if (tree_) {
             ts_tree_delete(tree_);
             tree_ = nullptr;
@@ -479,37 +686,10 @@ void SyntaxEngine::reparseEditedTree() {
         return;
     }
     syntaxDisabledForLargeDoc_ = false;
-
-    if (!tree_) {
-        if (pieceTable_->length() > SYNC_FULL_PARSE_BYTES) {
-            bgCatchupPending_ = true;
-            enqueueBackgroundParse();
-        } else {
-            parseFull();
-        }
-        return;
-    }
-
-    hasDirtyTree_ = false;
-    TSInput input;
-    input.payload = this;
-    input.read = readCallback;
-    input.encoding = TSInputEncodingUTF8;
-
-    TSTree* new_tree = ts_parser_parse(parser_, tree_, input);
-    if (new_tree) {
-        ts_tree_delete(tree_);
-        tree_ = new_tree;
-        bgCatchupPending_ = false;
-        pendingEdits_.clear();
-        pendingEditsOverflow_ = false;
-        cachedTokensValid_ = false;
-    } else {
-        // Exceeded 8 ms frame budget: keep edited tree_ alive (zero color flash)
-        // and offload a clean full parse to background worker.
-        ts_parser_reset(parser_);
-        hasDirtyTree_ = true;
-        bgCatchupPending_ = true;
+    // Never parse on the JS thread. Coalesce into a background snapshot parse;
+    // while it runs, tokens come from the incrementally-edited prior tree or
+    // the bounded fallback tokenizer.
+    if (lastEnqueuedGen_ != currentGen_) {
         enqueueBackgroundParse();
     }
 }
@@ -520,22 +700,21 @@ void SyntaxEngine::applyEditAndParse(
     size_t newEndByte,
     TSPoint startPoint,
     TSPoint oldEndPoint,
-    TSPoint newEndPoint
+    TSPoint newEndPoint,
+    const std::string& insertedText
 ) {
-    if (syntaxDisabledForLargeDoc_) return;
-    if (!tree_) {
-        parseFull();
-        return;
-    }
-    applyEditOnly(startByte, oldEndByte, newEndByte, startPoint, oldEndPoint, newEndPoint);
+    applyEditOnly(
+        startByte, oldEndByte, newEndByte,
+        startPoint, oldEndPoint, newEndPoint, insertedText
+    );
     reparseEditedTree();
 }
 
 int SyntaxEngine::getSyntaxStatus() {
     if (!pieceTable_ || syntaxDisabledForLargeDoc_) return 0;
     std::lock_guard<std::mutex> lock(bgMutex_);
-    if (completedTree_) {
-        return 2; // Completed background parse ready to adopt/check
+    if (completedTree_ && completedGen_ == currentGen_) {
+        return 2; // Completed background parse ready to adopt
     }
     if (hasJob_ || workerBusy_ || bgCatchupPending_ || (hasDirtyTree_ && !tree_)) {
         return 1; // Background parse pending or in flight
@@ -551,7 +730,7 @@ std::vector<SyntaxToken> SyntaxEngine::getSyntaxTokens(int startLine, int endLin
     uint32_t maxRow = static_cast<uint32_t>(std::max(0, endLine - 1));
     if (maxRow < minRow) return {};
 
-    if (!syntaxDisabledForLargeDoc_ && query_ && hasDirtyTree_ && !bgCatchupPending_) {
+    if (!syntaxDisabledForLargeDoc_ && query_ && hasDirtyTree_) {
         reparseEditedTree();
     }
 
