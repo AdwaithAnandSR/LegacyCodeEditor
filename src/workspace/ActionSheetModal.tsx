@@ -27,9 +27,9 @@ export function ActionSheetModal({ visible, title, actions, onClose }: ActionShe
       <Pressable style={styles.backdrop} onPress={onClose}>
         <Pressable style={styles.sheet} onPress={(event) => event.stopPropagation()}>
           {title ? <Text style={styles.title}>{title}</Text> : null}
-          {actions.map((action) => (
+          {actions.map((action, index) => (
             <Pressable
-              key={action.label}
+              key={`${index}:${action.label}`}
               style={styles.row}
               onPress={action.onPress}
               accessibilityRole="button"
