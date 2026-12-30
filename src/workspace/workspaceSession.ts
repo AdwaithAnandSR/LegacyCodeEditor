@@ -113,6 +113,8 @@ export function createWorkspaceSession(
   let unsubscribeStore: (() => void) | null = null;
   let appStateSubscription: { remove: () => void } | null = null;
   let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let metadataTimer: ReturnType<typeof setTimeout> | null = null;
+  let metadataDirty = false;
   const pendingDraftIds = new Set<string>();
   const persistedDraftIds = new Set<string>();
 
@@ -131,7 +133,16 @@ export function createWorkspaceSession(
     }
   };
 
+  const clearMetadataTimer = () => {
+    if (metadataTimer !== null) {
+      clearTimeout(metadataTimer);
+      metadataTimer = null;
+    }
+  };
+
   const writeMetadata = (state = store.getState()) => {
+    metadataDirty = false;
+    clearMetadataTimer();
     try {
       metadata.write({
         version: 1,
@@ -179,6 +190,8 @@ export function createWorkspaceSession(
 
   const armAutosave = () => {
     clearAutosaveTimer();
+    clearMetadataTimer();
+    metadataDirty = true;
     autosaveTimer = setTimeout(() => {
       autosaveTimer = null;
       flush();
@@ -189,6 +202,25 @@ export function createWorkspaceSession(
     if (autosaveTimer === null && pendingDraftIds.size > 0) {
       armAutosave();
     }
+  };
+
+  /**
+   * Coalesce metadata writes so rapid store updates (tabs, save state, cursor
+   * and scroll snapshots) do not synchronously serialize to MMKV each time.
+   * When a draft autosave is already pending, its flush persists both together.
+   */
+  const scheduleMetadataWrite = () => {
+    metadataDirty = true;
+    if (autosaveTimer !== null) {
+      clearMetadataTimer();
+      return;
+    }
+    if (metadataTimer !== null) return;
+    metadataTimer = setTimeout(() => {
+      metadataTimer = null;
+      if (!metadataDirty || !ready || restoring) return;
+      writeMetadata();
+    }, debounceMs);
   };
 
   const handleContentChange = (id: string) => {
@@ -236,7 +268,7 @@ export function createWorkspaceSession(
     }
 
     ensureAutosave();
-    writeMetadata(state);
+    scheduleMetadataWrite();
   };
 
   const handleAppStateChange = (state: AppStateStatus) => {
@@ -421,6 +453,9 @@ export function createWorkspaceSession(
         ensureAutosave();
         if (store.getState().documents.length > 0) {
           writeMetadata();
+        } else {
+          metadataDirty = false;
+          clearMetadataTimer();
         }
       }
     }
@@ -442,6 +477,7 @@ export function createWorkspaceSession(
       flush();
     } else {
       clearAutosaveTimer();
+      clearMetadataTimer();
     }
     store.setContentChangeHandler(null);
     unsubscribeStore?.();

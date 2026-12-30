@@ -652,9 +652,47 @@ describe("workspace autosave and recovery", () => {
       isDirty: false,
       forceDirty: false,
     });
+    expect(harness.metadata.write).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        documents: [expect.objectContaining({ id, isDirty: false, hasDraft: false })],
+      }),
+    );
+    jest.advanceTimersByTime(800);
     expect(harness.getMetadata()?.documents[0]).toMatchObject({
       isDirty: false,
       hasDraft: false,
+    });
+  });
+
+  test("coalesces metadata writes across rapid store changes", async () => {
+    const harness = createHarness();
+    await harness.session.restore();
+    jest.mocked(harness.metadata.write).mockClear();
+
+    const first = harness.store.getState().openDocument({
+      name: "one.ts",
+      uri: "file:///one.ts",
+      content: "one",
+      canWrite: true,
+    });
+    const second = harness.store.getState().openDocument({
+      name: "two.ts",
+      uri: "file:///two.ts",
+      content: "two",
+      canWrite: true,
+    });
+    harness.store.getState().setActiveDocument(first);
+    harness.store.getState().setActiveDocument(second);
+
+    expect(harness.metadata.write).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(800);
+    expect(harness.metadata.write).toHaveBeenCalledTimes(1);
+    expect(harness.getMetadata()).toMatchObject({
+      activeId: second,
+      documents: [
+        { id: first, title: "one.ts" },
+        { id: second, title: "two.ts" },
+      ],
     });
   });
 
@@ -701,6 +739,7 @@ describe("workspace autosave and recovery", () => {
       forceDirty: false,
     });
     expect(second.drafts.has(id)).toBe(false);
+    jest.advanceTimersByTime(800);
     expect(second.getMetadata()?.documents[0]).toMatchObject({
       isDirty: false,
       hasDraft: false,
