@@ -2075,62 +2075,71 @@ public:
             return TextRange{canonical.line, canonical.column, canonical.line, canonical.column};
         }
 
-        constexpr size_t HALF_WIN = 256;
-        size_t winStart = (targetByte > lineStart + HALF_WIN) ? (targetByte - HALF_WIN) : lineStart;
-        size_t winEnd = std::min(lineEnd, targetByte + HALF_WIN);
-        std::string slice = pieceTable_.getRange(winStart, winEnd);
+        size_t radius = 256;
+        while (true) {
+            size_t winStart = (targetByte > lineStart + radius) ? (targetByte - radius) : lineStart;
+            size_t winEnd = std::min(lineEnd, targetByte + radius + 4);
+            std::string slice = pieceTable_.getRange(winStart, winEnd);
 
-        // Align winStart forward off UTF-8 continuation bytes
-        size_t leadSkip = 0;
-        while (leadSkip < slice.size() && (static_cast<unsigned char>(slice[leadSkip]) & 0xC0) == 0x80) {
-            leadSkip++;
-        }
-        size_t relByte = (targetByte >= winStart) ? (targetByte - winStart) : 0;
-        if (relByte < leadSkip || relByte >= slice.size()) {
-            return TextRange{canonical.line, canonical.column, canonical.line, canonical.column};
-        }
-
-        // If tapped on a non-word code point (emoji, punctuation, invalid byte),
-        // return a zero-width range at the tapped position.
-        const auto tappedChar = unicode_word::decodeAt(slice.data(), slice.size(), relByte);
-        if (!tappedChar.valid || !unicode_word::isWordCodePoint(tappedChar.codePoint)) {
-            return TextRange{canonical.line, canonical.column, canonical.line, canonical.column};
-        }
-
-        size_t wordStart = relByte;
-        size_t wordEnd = relByte + tappedChar.length;
-
-        auto previousCodePoint = [&](size_t idx, size_t& startOut) -> bool {
-            if (idx <= leadSkip) return false;
-            size_t lead = idx - 1;
-            for (int hops = 0; hops < 3 && lead > leadSkip &&
-                                (static_cast<unsigned char>(slice[lead]) & 0xC0) == 0x80;
-                 ++hops) {
-                --lead;
+            // Align winStart forward off UTF-8 continuation bytes
+            size_t leadSkip = 0;
+            while (leadSkip < slice.size() && (static_cast<unsigned char>(slice[leadSkip]) & 0xC0) == 0x80) {
+                leadSkip++;
             }
-            if (lead < leadSkip) return false;
-            auto decoded = unicode_word::decodeAt(slice.data(), slice.size(), lead);
-            if (!decoded.valid || lead + decoded.length != idx) return false;
-            startOut = lead;
-            return true;
-        };
+            size_t relByte = (targetByte >= winStart) ? (targetByte - winStart) : 0;
+            if (relByte < leadSkip || relByte >= slice.size()) {
+                return TextRange{canonical.line, canonical.column, canonical.line, canonical.column};
+            }
 
-        while (wordStart > leadSkip) {
-            size_t prevStart = 0;
-            if (!previousCodePoint(wordStart, prevStart)) break;
-            auto prevDecoded = unicode_word::decodeAt(slice.data(), slice.size(), prevStart);
-            if (!prevDecoded.valid || !unicode_word::isWordCodePoint(prevDecoded.codePoint)) break;
-            wordStart = prevStart;
-        }
-        while (wordEnd < slice.size()) {
-            auto decoded = unicode_word::decodeAt(slice.data(), slice.size(), wordEnd);
-            if (!decoded.valid || !unicode_word::isWordCodePoint(decoded.codePoint)) break;
-            wordEnd += decoded.length;
-        }
+            // If tapped on a non-word code point (emoji, punctuation, invalid byte),
+            // return a zero-width range at the tapped position.
+            const auto tappedChar = unicode_word::decodeAt(slice.data(), slice.size(), relByte);
+            if (!tappedChar.valid || !unicode_word::isWordCodePoint(tappedChar.codePoint)) {
+                return TextRange{canonical.line, canonical.column, canonical.line, canonical.column};
+            }
 
-        CursorPosition sPos = toPosition(winStart + wordStart);
-        CursorPosition ePos = toPosition(winStart + wordEnd);
-        return TextRange{sPos.line, sPos.column, ePos.line, ePos.column};
+            size_t wordStart = relByte;
+            size_t wordEnd = relByte + tappedChar.length;
+
+            auto previousCodePoint = [&](size_t idx, size_t& startOut) -> bool {
+                if (idx <= leadSkip) return false;
+                size_t lead = idx - 1;
+                for (int hops = 0; hops < 3 && lead > leadSkip &&
+                                    (static_cast<unsigned char>(slice[lead]) & 0xC0) == 0x80;
+                     ++hops) {
+                    --lead;
+                }
+                if (lead < leadSkip) return false;
+                auto decoded = unicode_word::decodeAt(slice.data(), slice.size(), lead);
+                if (!decoded.valid || lead + decoded.length != idx) return false;
+                startOut = lead;
+                return true;
+            };
+
+            while (wordStart > leadSkip) {
+                size_t prevStart = 0;
+                if (!previousCodePoint(wordStart, prevStart)) break;
+                auto prevDecoded = unicode_word::decodeAt(slice.data(), slice.size(), prevStart);
+                if (!prevDecoded.valid || !unicode_word::isWordCodePoint(prevDecoded.codePoint)) break;
+                wordStart = prevStart;
+            }
+            while (wordEnd < slice.size()) {
+                auto decoded = unicode_word::decodeAt(slice.data(), slice.size(), wordEnd);
+                if (!decoded.valid || !unicode_word::isWordCodePoint(decoded.codePoint)) break;
+                wordEnd += decoded.length;
+            }
+
+            bool needLeft = wordStart == leadSkip && winStart > lineStart;
+            bool needRight = wordEnd == slice.size() && winEnd < lineEnd;
+            if (needLeft || needRight) {
+                radius = std::min(radius * 2, lineEnd - lineStart);
+                continue;
+            }
+
+            CursorPosition sPos = toPosition(winStart + wordStart);
+            CursorPosition ePos = toPosition(winStart + wordEnd);
+            return TextRange{sPos.line, sPos.column, ePos.line, ePos.column};
+        }
     }
 
     // ─── Search ─────────────────────────────────────────────────────────

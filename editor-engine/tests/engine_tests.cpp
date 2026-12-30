@@ -403,6 +403,11 @@ static void runSearchAndUnicodeTests() {
   e.loadContent("e\u0301x");
   TextRange combining = e.getWordRangeAtPosition(1, 0);
   CHECK(combining.startColumn == 0 && combining.endColumn == 3);
+  std::string longWord(1000, 'a');
+  e.loadContent("!" + longWord + "?");
+  TextRange longRange = e.getWordRangeAtPosition(1, 500);
+  CHECK(longRange.startLine == 1 && longRange.endLine == 1 &&
+        longRange.startColumn == 1 && longRange.endColumn == 1001);
 
   // Whole-word literal search must respect Unicode word boundaries.
   e.loadContent("café caféine 😀café café");
