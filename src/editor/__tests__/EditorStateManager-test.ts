@@ -648,6 +648,9 @@ describe("EditorStateManager floating menu", () => {
     manager.setFloatingMenuSize(120, 40);
     manager.selection = { startLine: 1, startColumn: 2, endLine: 2, endColumn: 4 };
     expect(manager.getFloatingMenuBounds()).toMatchObject({ x: 22, y: 93 });
+
+    manager.selection = { startLine: 2, startColumn: 4, endLine: 1, endColumn: 2 };
+    expect(manager.getFloatingMenuBounds()).toMatchObject({ x: 22, y: 93 });
   });
 
   test("hides while dragging, scrolling, or manually dismissed", () => {

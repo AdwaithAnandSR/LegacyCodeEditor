@@ -509,8 +509,9 @@ export class EditorStateManager {
       return null;
     }
 
-    const startLine = Math.min(selection.startLine, selection.endLine);
-    const endLine = Math.max(selection.startLine, selection.endLine);
+    const normalized = this.getNormalizedSelection() ?? selection;
+    const startLine = normalized.startLine;
+    const endLine = normalized.endLine;
     const lineY = this.getLineY(startLine);
     const width = this.floatingMenuSize.width;
     const height = this.floatingMenuSize.height;
@@ -530,8 +531,8 @@ export class EditorStateManager {
     }
 
     // Center horizontally over the selection and keep the menu inside the viewport.
-    const startX = this.getCursorXFor(selection.startColumn, startLine);
-    const endX = this.getCursorXFor(selection.endColumn, endLine);
+    const startX = this.getCursorXFor(normalized.startColumn, startLine);
+    const endX = this.getCursorXFor(normalized.endColumn, endLine);
     const anchorX = startLine === endLine ? (startX + endX) / 2 : startX;
     const margin = 8;
     let x = anchorX - width / 2;
