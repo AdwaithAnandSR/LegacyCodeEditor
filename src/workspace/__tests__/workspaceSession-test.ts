@@ -478,6 +478,112 @@ describe("workspace session restore", () => {
     expect(harness.store.getState().documents[0].stateManager.getContent()).toBe("my edits");
   });
 
+  test("retries restore after a failed attempt without leaking partial state", async () => {
+    const harness = createHarness({
+      session: {
+        version: 1,
+        activeId: "doc-1",
+        untitledCounter: 1,
+        documents: [
+          {
+            id: "doc-1",
+            title: "notes.ts",
+            uri: null,
+            language: "typescript",
+            isDirty: true,
+            canWrite: true,
+            hasDraft: true,
+          },
+          {
+            id: "doc-2",
+            title: "second.ts",
+            uri: null,
+            language: "typescript",
+            isDirty: true,
+            canWrite: true,
+            hasDraft: true,
+          },
+        ],
+      },
+      drafts: { "doc-1": "recovered", "doc-2": "second draft" },
+    });
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const originalCreate = harness.store.getState().createDocument;
+    jest
+      .spyOn(harness.store.getState(), "createDocument")
+      .mockImplementationOnce((options) => originalCreate(options))
+      .mockImplementationOnce(() => {
+        throw new Error("manager failed");
+      });
+
+    await expect(harness.session.restore()).resolves.toEqual({
+      restoredCount: 0,
+      recoveredDirtyTitles: [],
+      skippedTitles: [],
+      lostChangesTitles: [],
+    });
+    expect(harness.store.getState().documents).toHaveLength(0);
+    expect(harness.drafts.has("doc-1")).toBe(true);
+    expect(harness.drafts.has("doc-2")).toBe(true);
+    expect(warn).toHaveBeenCalled();
+
+    const retry = await harness.session.restore();
+    expect(retry.restoredCount).toBe(2);
+    expect(harness.store.getState().documents.map((doc) => doc.title)).toEqual([
+      "notes.ts",
+      "second.ts",
+    ]);
+    expect(harness.store.getState().documents[0].stateManager.getContent()).toBe("recovered");
+    expect(harness.drafts.has("doc-1")).toBe(true);
+    expect(harness.drafts.has("doc-2")).toBe(true);
+  });
+
+  test("allows restore again after stop and restart", async () => {
+    const harness = createHarness({
+      session: {
+        version: 1,
+        activeId: "doc-1",
+        untitledCounter: 0,
+        documents: [
+          {
+            id: "doc-1",
+            title: "first.ts",
+            uri: null,
+            language: "typescript",
+            isDirty: false,
+            canWrite: true,
+            hasDraft: false,
+          },
+        ],
+      },
+    });
+    await harness.session.restore();
+    expect(harness.store.getState().documents[0].title).toBe("first.ts");
+
+    harness.session.stop();
+    harness.store.getState().closeDocument("doc-1");
+    harness.setMetadata({
+      version: 1,
+      activeId: "doc-2",
+      untitledCounter: 0,
+      documents: [
+        {
+          id: "doc-2",
+          title: "second.ts",
+          uri: null,
+          language: "typescript",
+          isDirty: false,
+          canWrite: true,
+          hasDraft: false,
+        },
+      ],
+    });
+
+    const result = await harness.session.restore();
+    expect(result.restoredCount).toBe(1);
+    expect(harness.store.getState().documents[0].title).toBe("second.ts");
+  });
+
   test("does not overwrite an existing workspace when restore is called again", async () => {
     const harness = createHarness({
       session: {

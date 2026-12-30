@@ -109,6 +109,7 @@ export function createWorkspaceSession(
   let ready = false;
   let restoring = false;
   let restorePromise: Promise<RestoreWorkspaceResult> | null = null;
+  let restoreFailed = false;
   let unsubscribeStore: (() => void) | null = null;
   let appStateSubscription: { remove: () => void } | null = null;
   let autosaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -248,6 +249,7 @@ export function createWorkspaceSession(
   const performRestore = async (): Promise<RestoreWorkspaceResult> => {
     const result = emptyRestoreResult();
     ensureStarted();
+    restoreFailed = false;
 
     if (store.getState().documents.length > 0) {
       ready = true;
@@ -256,6 +258,11 @@ export function createWorkspaceSession(
     }
 
     restoring = true;
+    const createdDocumentIds: string[] = [];
+    const draftsToRemove = new Set<string>();
+    const previousState = store.getState();
+    const previousActiveId = previousState.activeId;
+    const previousUntitledCounter = previousState.untitledCounter;
     let session: PersistedWorkspaceSession | null = null;
     try {
       session = metadata.read();
@@ -301,7 +308,7 @@ export function createWorkspaceSession(
         }
 
         if (isLegacySampleDocument(entry, content)) {
-          safeRemoveDraft(entry.id);
+          draftsToRemove.add(entry.id);
           skippedLegacySamples += 1;
           continue;
         }
@@ -328,6 +335,7 @@ export function createWorkspaceSession(
           canWrite,
           activate: false,
         });
+        createdDocumentIds.push(id);
 
         const doc = store.getState().documents.find((candidate) => candidate.id === id);
         if (doc) {
@@ -342,7 +350,7 @@ export function createWorkspaceSession(
         if (usedDraft) {
           persistedDraftIds.add(entry.id);
         } else {
-          safeRemoveDraft(entry.id);
+          draftsToRemove.add(entry.id);
         }
         if (forceDirty) {
           result.recoveredDirtyTitles.push(entry.title);
@@ -353,7 +361,7 @@ export function createWorkspaceSession(
 
       for (const entry of session.documents) {
         if (!restoredIds.has(entry.id)) {
-          safeRemoveDraft(entry.id);
+          draftsToRemove.add(entry.id);
         }
       }
 
@@ -365,6 +373,9 @@ export function createWorkspaceSession(
           metadata.clear();
         } catch (error) {
           console.warn("Failed to clear legacy sample session", error);
+        }
+        for (const id of draftsToRemove) {
+          safeRemoveDraft(id);
         }
         return result;
       }
@@ -386,16 +397,31 @@ export function createWorkspaceSession(
         }
       }
 
+      for (const id of draftsToRemove) {
+        safeRemoveDraft(id);
+      }
       return result;
     } catch (error) {
+      restoreFailed = true;
       console.warn("Failed to restore workspace session", error);
-      return result;
+      for (const id of [...createdDocumentIds].reverse()) {
+        persistedDraftIds.delete(id);
+        pendingDraftIds.delete(id);
+        store.getState().closeDocument(id);
+      }
+      store.setState({
+        activeId: previousActiveId,
+        untitledCounter: previousUntitledCounter,
+      });
+      return emptyRestoreResult();
     } finally {
       restoring = false;
-      ready = true;
-      ensureAutosave();
-      if (store.getState().documents.length > 0) {
-        writeMetadata();
+      ready = !restoreFailed;
+      if (!restoreFailed) {
+        ensureAutosave();
+        if (store.getState().documents.length > 0) {
+          writeMetadata();
+        }
       }
     }
   };
@@ -423,6 +449,8 @@ export function createWorkspaceSession(
     appStateSubscription?.remove();
     appStateSubscription = null;
     started = false;
+    ready = false;
+    restorePromise = null;
   };
 
   return {
@@ -434,8 +462,21 @@ export function createWorkspaceSession(
     restore() {
       if (restorePromise) return restorePromise;
       ensureStarted();
-      restorePromise = performRestore();
-      return restorePromise;
+      const request = performRestore();
+      restorePromise = request;
+      void request.then(
+        () => {
+          if (restoreFailed && restorePromise === request) {
+            restorePromise = null;
+          }
+        },
+        () => {
+          if (restorePromise === request) {
+            restorePromise = null;
+          }
+        },
+      );
+      return request;
     },
     flush,
     handleAppStateChange,
