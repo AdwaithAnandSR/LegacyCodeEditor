@@ -578,11 +578,6 @@ inline bool matchSequence(
     });
 }
 
-inline bool isSimpleConsumingNode(const Node* node) {
-    return node && (node->kind == NodeKind::Literal || node->kind == NodeKind::Dot ||
-                    node->kind == NodeKind::CharClass);
-}
-
 inline bool consumeSimpleNode(const Node& node, size_t pos, MatchContext& ctx, size_t& nextPos) {
     if (!ctx.step()) return false;
     uint32_t cp = 0;
@@ -611,6 +606,68 @@ inline bool consumeSimpleNode(const Node& node, size_t pos, MatchContext& ctx, s
     if (!ok) return false;
     nextPos = after;
     return true;
+}
+
+enum class DeterministicKind { NoMatch, Match, Ambiguous };
+
+struct DeterministicResult {
+    DeterministicKind kind = DeterministicKind::NoMatch;
+    size_t nextPos = 0;
+};
+
+/**
+ * Match nodes whose only possible outcome at a position is a single end
+ * offset (consuming atoms, concatenations and same-length alternations).
+ * This lets bounded repetitions run iteratively instead of recursing once per
+ * repetition and hitting MAX_DEPTH.
+ */
+inline DeterministicResult matchDeterministically(
+    const std::shared_ptr<Node>& node,
+    size_t pos,
+    MatchContext& ctx) {
+    if (!node || ctx.exhausted) return {DeterministicKind::NoMatch, pos};
+    switch (node->kind) {
+        case NodeKind::Literal:
+        case NodeKind::Dot:
+        case NodeKind::CharClass: {
+            size_t nextPos = pos;
+            if (!consumeSimpleNode(*node, pos, ctx, nextPos)) {
+                return {DeterministicKind::NoMatch, pos};
+            }
+            return {DeterministicKind::Match, nextPos};
+        }
+        case NodeKind::Concat: {
+            size_t current = pos;
+            for (const auto& child : node->children) {
+                DeterministicResult result = matchDeterministically(child, current, ctx);
+                if (ctx.exhausted || result.kind != DeterministicKind::Match) return result;
+                current = result.nextPos;
+            }
+            return {DeterministicKind::Match, current};
+        }
+        case NodeKind::Alternate: {
+            bool matched = false;
+            size_t matchEnd = pos;
+            for (const auto& child : node->children) {
+                DeterministicResult result = matchDeterministically(child, pos, ctx);
+                if (ctx.exhausted) return {DeterministicKind::NoMatch, pos};
+                if (result.kind == DeterministicKind::Ambiguous) {
+                    return {DeterministicKind::Ambiguous, pos};
+                }
+                if (result.kind != DeterministicKind::Match) continue;
+                if (!matched) {
+                    matched = true;
+                    matchEnd = result.nextPos;
+                } else if (matchEnd != result.nextPos) {
+                    return {DeterministicKind::Ambiguous, pos};
+                }
+            }
+            return matched ? DeterministicResult{DeterministicKind::Match, matchEnd}
+                           : DeterministicResult{DeterministicKind::NoMatch, pos};
+        }
+        default:
+            return {DeterministicKind::Ambiguous, pos};
+    }
 }
 
 inline bool matchRepeatGeneric(
@@ -663,19 +720,34 @@ inline bool matchRepeat(
     const size_t minRepeat = node.minRepeat;
     const size_t maxRepeat = node.maxRepeat;
 
-    if (isSimpleConsumingNode(child.get())) {
+    if (child &&
+        (child->kind == NodeKind::Literal || child->kind == NodeKind::Dot ||
+         child->kind == NodeKind::CharClass || child->kind == NodeKind::Concat ||
+         child->kind == NodeKind::Alternate)) {
         std::vector<size_t> positions;
         positions.push_back(pos);
         size_t current = pos;
         size_t count = 0;
+        bool ambiguous = false;
         while (count < maxRepeat) {
-            size_t nextPos = current;
-            if (!consumeSimpleNode(*child, current, ctx, nextPos)) break;
-            if (nextPos == current) break;
-            current = nextPos;
+            DeterministicResult result = matchDeterministically(child, current, ctx);
+            if (ctx.exhausted) return false;
+            if (result.kind == DeterministicKind::Ambiguous) {
+                ambiguous = true;
+                break;
+            }
+            if (result.kind == DeterministicKind::NoMatch) break;
+            if (result.nextPos == current) {
+                ambiguous = true;
+                break;
+            }
+            current = result.nextPos;
             positions.push_back(current);
             ++count;
-            if (ctx.exhausted) return false;
+        }
+        if (ambiguous) {
+            return matchRepeatGeneric(
+                child, pos, 0, minRepeat, maxRepeat, node.greedy, ctx, cont);
         }
         if (count < minRepeat) return false;
         if (node.greedy) {
@@ -739,8 +811,11 @@ inline bool matchNode(
             return atStart && cont(pos);
         }
         case NodeKind::AnchorEnd: {
-            const bool atEnd = pos >= ctx.decoder.size ||
-                (ctx.multiline && pos < ctx.decoder.size && ctx.decoder.data[pos] == '\n');
+            bool atEnd = pos >= ctx.decoder.size;
+            if (!atEnd && ctx.multiline) {
+                const char next = ctx.decoder.data[pos];
+                atEnd = next == '\n' || next == '\r';
+            }
             return atEnd && cont(pos);
         }
         case NodeKind::WordBoundary:
@@ -814,10 +889,13 @@ inline std::vector<Match> findMatches(
             matchEnd = end;
             return true;
         });
-        if (matched && matchEnd != std::numeric_limits<size_t>::max() && matchEnd > start) {
+        if (matched && matchEnd != std::numeric_limits<size_t>::max()) {
             matches.push_back(Match{start, matchEnd});
-            start = matchEnd;
-            continue;
+            if (matchEnd > start) {
+                start = matchEnd;
+                continue;
+            }
+            if (start >= content.size()) break;
         }
 
         size_t nextStart = start;

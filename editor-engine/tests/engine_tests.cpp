@@ -443,6 +443,23 @@ static void runSearchAndUnicodeTests() {
   e.loadContent("cat scatter cat");
   auto wordBoundary = e.findText("\\bcat\\b", true, false, true);
   CHECK(wordBoundary.size() == 2);
+  e.loadContent("foo\r\nbar\r\n");
+  auto crlfAnchor = e.findText("^foo$", true, false, true);
+  CHECK(crlfAnchor.size() == 1 && crlfAnchor[0].match == "foo");
+  std::string repeatedPairs;
+  for (int i = 0; i < 300; ++i) repeatedPairs += "ab";
+  e.loadContent(repeatedPairs);
+  auto groupedRepeat = e.findText("(ab){300}", true, false, true);
+  CHECK(groupedRepeat.size() == 1 && groupedRepeat[0].match.size() == 600);
+  auto repeatedChoice = e.findText("(a|b){600}", true, false, true);
+  CHECK(repeatedChoice.size() == 1 && repeatedChoice[0].match.size() == 600);
+  auto zeroWidth = safe_regex::findMatches("^", "a\nb", true, 10);
+  CHECK(zeroWidth.size() == 2 && zeroWidth[0].startByte == 0 &&
+        zeroWidth[0].endByte == 0 && zeroWidth[1].startByte == 2 &&
+        zeroWidth[1].endByte == 2);
+  e.loadContent("a\nb");
+  CHECK(e.findAndReplace("^", "// ", true, false, true) == 2.0);
+  CHECK(e.getContent() == "// a\n// b");
 
   // Unsupported constructs fail closed instead of falling back to std::regex.
   e.loadContent("foobar");

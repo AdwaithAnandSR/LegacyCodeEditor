@@ -2154,7 +2154,8 @@ public:
         bool caseSensitive,
         bool wholeWord,
         bool isRegex,
-        size_t cap
+        size_t cap,
+        bool includeEmpty = false
     ) const {
         std::vector<ByteMatch> matches;
         if (query.empty()) return matches;
@@ -2167,7 +2168,10 @@ public:
             matches.reserve(regexMatches.size());
             for (const auto& m : regexMatches) {
                 if (matches.size() >= cap) break;
-                if (m.endByte <= m.startByte) continue;
+                if (m.endByte < m.startByte ||
+                    (!includeEmpty && m.endByte == m.startByte)) {
+                    continue;
+                }
                 if (wholeWord) {
                     bool leftOk = isWordBoundaryLeft(content, m.startByte);
                     bool rightOk = isWordBoundaryRight(content, m.endByte);
@@ -2263,7 +2267,13 @@ public:
         bool isRegex
     ) override {
         const std::string normalized = normalizeNewlines(replacement);
-        auto offsets = findMatchByteRanges(query, caseSensitive, wholeWord, isRegex, std::numeric_limits<size_t>::max());
+        auto offsets = findMatchByteRanges(
+            query,
+            caseSensitive,
+            wholeWord,
+            isRegex,
+            std::numeric_limits<size_t>::max(),
+            true);
         if (offsets.empty()) return 0;
 
         undoManager_.beginGroup();
