@@ -1,5 +1,7 @@
 import { Directory, File, Paths } from "expo-file-system";
 
+import { writeTextFileAsync } from "./textFileWriter";
+
 const RECOVERY_DIRECTORY_NAME = "recovery-drafts";
 const DRAFT_EXTENSION = ".txt";
 
@@ -15,9 +17,10 @@ function draftFile(id: string, createDirectory: boolean): File {
   return new File(directory, `${id}${DRAFT_EXTENSION}`);
 }
 
-/** Synchronously persist a recovery draft so it survives a process kill right after an edit. */
-export function writeRecoveryDraft(id: string, content: string): void {
-  draftFile(id, true).write(content);
+/** Persist a recovery draft asynchronously so large documents do not block the UI thread. */
+export async function writeRecoveryDraft(id: string, content: string): Promise<void> {
+  const file = draftFile(id, true);
+  await writeTextFileAsync(file.uri, content);
 }
 
 export async function readRecoveryDraft(id: string): Promise<string | null> {

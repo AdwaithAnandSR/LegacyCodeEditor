@@ -34,7 +34,7 @@ export interface WorkspaceSessionMetadataStorage {
 }
 
 export interface WorkspaceDraftStorage {
-  write(id: string, content: string): void;
+  write(id: string, content: string): void | Promise<void>;
   read(id: string): Promise<string | null>;
   remove(id: string): void;
 }
@@ -60,7 +60,7 @@ export interface WorkspaceSession {
   start(): () => void;
   stop(): void;
   restore(): Promise<RestoreWorkspaceResult>;
-  flush(): void;
+  flush(): Promise<void>;
   handleAppStateChange(state: AppStateStatus): void;
 }
 
@@ -117,6 +117,9 @@ export function createWorkspaceSession(
   let metadataDirty = false;
   const pendingDraftIds = new Set<string>();
   const persistedDraftIds = new Set<string>();
+  const inFlightDraftIds = new Set<string>();
+  const draftGenerations = new Map<string, number>();
+  let draftFlushQueue: Promise<void> = Promise.resolve();
 
   const safeRemoveDraft = (id: string) => {
     try {
@@ -124,6 +127,10 @@ export function createWorkspaceSession(
     } catch (error) {
       console.warn(`Failed to remove recovery draft for "${id}"`, error);
     }
+  };
+
+  const bumpDraftGeneration = (id: string) => {
+    draftGenerations.set(id, (draftGenerations.get(id) ?? 0) + 1);
   };
 
   const clearAutosaveTimer = () => {
@@ -167,25 +174,65 @@ export function createWorkspaceSession(
     }
   };
 
-  const flush = () => {
-    clearAutosaveTimer();
+  const performFlush = async (shouldWriteMetadata: boolean) => {
     const ids = Array.from(pendingDraftIds);
     pendingDraftIds.clear();
+    const entries: {
+      id: string;
+      title: string;
+      content: string;
+      generation: number;
+    }[] = [];
 
     for (const id of ids) {
       const doc = store.getState().documents.find((candidate) => candidate.id === id);
       if (!doc || !needsDraft(doc)) continue;
-      try {
-        drafts.write(id, doc.stateManager.getContent());
-        persistedDraftIds.add(id);
-      } catch (error) {
-        console.warn(`Failed to autosave recovery draft for "${doc.title}"`, error);
-      }
+      entries.push({
+        id,
+        title: doc.title,
+        content: doc.stateManager.getContent(),
+        generation: draftGenerations.get(id) ?? 0,
+      });
+      inFlightDraftIds.add(id);
     }
 
-    if (ready && !restoring) {
+    await Promise.all(
+      entries.map(async (entry) => {
+        try {
+          await drafts.write(entry.id, entry.content);
+          const currentDoc = store
+            .getState()
+            .documents.find((candidate) => candidate.id === entry.id);
+          const currentGeneration = draftGenerations.get(entry.id) ?? 0;
+          if (
+            currentGeneration !== entry.generation ||
+            !currentDoc ||
+            !needsDraft(currentDoc)
+          ) {
+            persistedDraftIds.delete(entry.id);
+            safeRemoveDraft(entry.id);
+          } else {
+            persistedDraftIds.add(entry.id);
+          }
+        } catch (error) {
+          console.warn(`Failed to autosave recovery draft for "${entry.title}"`, error);
+        } finally {
+          inFlightDraftIds.delete(entry.id);
+        }
+      }),
+    );
+
+    if (shouldWriteMetadata) {
       writeMetadata();
     }
+  };
+
+  const flush = (): Promise<void> => {
+    clearAutosaveTimer();
+    const shouldWriteMetadata = ready && !restoring;
+    const task = draftFlushQueue.then(() => performFlush(shouldWriteMetadata));
+    draftFlushQueue = task.catch(() => {});
+    return task;
   };
 
   const armAutosave = () => {
@@ -248,7 +295,8 @@ export function createWorkspaceSession(
       if (!current || !needsDraft(current)) {
         const hadPersistedDraft = persistedDraftIds.delete(previous.id);
         pendingDraftIds.delete(previous.id);
-        if (hadPersistedDraft || !current) {
+        if (hadPersistedDraft || !current || inFlightDraftIds.has(previous.id)) {
+          bumpDraftGeneration(previous.id);
           safeRemoveDraft(previous.id);
         }
       }
@@ -274,7 +322,7 @@ export function createWorkspaceSession(
   const handleAppStateChange = (state: AppStateStatus) => {
     if (!ready || restoring) return;
     if (state === "background" || state === "inactive") {
-      flush();
+      void flush();
     }
   };
 
@@ -474,7 +522,7 @@ export function createWorkspaceSession(
   const stop = () => {
     if (!started) return;
     if (ready && !restoring) {
-      flush();
+      void flush();
     } else {
       clearAutosaveTimer();
       clearMetadataTimer();

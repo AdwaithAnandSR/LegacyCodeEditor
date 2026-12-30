@@ -632,7 +632,7 @@ describe("workspace autosave and recovery", () => {
 
     jest.advanceTimersByTime(799);
     expect(harness.draftStorage.write).not.toHaveBeenCalled();
-    jest.advanceTimersByTime(1);
+    await jest.advanceTimersByTimeAsync(1);
     expect(harness.draftStorage.write).toHaveBeenCalledWith(id, "saved edited");
     expect(harness.drafts.get(id)).toBe("saved edited");
     expect(harness.getMetadata()?.documents[0]).toMatchObject({
@@ -644,6 +644,7 @@ describe("workspace autosave and recovery", () => {
     manager.edit("!");
     expect(harness.drafts.get(id)).toBe("saved edited");
     harness.session.handleAppStateChange("background");
+    await harness.session.flush();
     expect(harness.drafts.get(id)).toBe("saved edited!");
     expect(harness.getMetadata()?.documents[0]).toMatchObject({
       isDirty: true,
@@ -661,7 +662,7 @@ describe("workspace autosave and recovery", () => {
         documents: [expect.objectContaining({ id, isDirty: false, hasDraft: false })],
       }),
     );
-    jest.advanceTimersByTime(800);
+    await jest.advanceTimersByTimeAsync(800);
     expect(harness.getMetadata()?.documents[0]).toMatchObject({
       isDirty: false,
       hasDraft: false,
@@ -712,7 +713,7 @@ describe("workspace autosave and recovery", () => {
       saved: true,
     });
     first.managers[0].edit(" changed");
-    jest.advanceTimersByTime(800);
+    await jest.advanceTimersByTimeAsync(800);
     expect(first.drafts.get(id)).toBe("saved changed");
 
     first.session.stop();
@@ -743,7 +744,7 @@ describe("workspace autosave and recovery", () => {
       forceDirty: false,
     });
     expect(second.drafts.has(id)).toBe(false);
-    jest.advanceTimersByTime(800);
+    await jest.advanceTimersByTimeAsync(800);
     expect(second.getMetadata()?.documents[0]).toMatchObject({
       isDirty: false,
       hasDraft: false,
@@ -760,7 +761,7 @@ describe("workspace autosave and recovery", () => {
       saved: true,
     });
     harness.managers[0].edit(" edit");
-    jest.advanceTimersByTime(800);
+    await jest.advanceTimersByTimeAsync(800);
     expect(harness.drafts.has(id)).toBe(true);
 
     harness.store.getState().markDocumentSaved(id, {
@@ -771,5 +772,78 @@ describe("workspace autosave and recovery", () => {
     expect(harness.drafts.has(id)).toBe(false);
     expect(harness.releaseUriAccess).toHaveBeenCalledWith("content://provider/doc/1");
     expect(harness.drafts.size).toBe(0);
+  });
+
+  test("writes metadata hasDraft only after asynchronous draft persistence completes", async () => {
+    const harness = createHarness();
+    await harness.session.restore();
+    const id = harness.store.getState().createDocument({
+      title: "notes.ts",
+      content: "saved",
+      uri: "file:///notes.ts",
+      saved: true,
+    });
+    const manager = harness.managers[0];
+    let finishWrite!: () => void;
+    harness.draftStorage.write.mockImplementationOnce(
+      (targetId: string, content: string) =>
+        new Promise<void>((resolve) => {
+          finishWrite = () => {
+            harness.drafts.set(targetId, content);
+            resolve();
+          };
+        }),
+    );
+
+    manager.edit(" changed");
+    await jest.advanceTimersByTimeAsync(800);
+    expect(harness.draftStorage.write).toHaveBeenCalledWith(id, "saved changed");
+    expect(harness.drafts.has(id)).toBe(false);
+    expect(harness.getMetadata()?.documents[0]?.hasDraft).not.toBe(true);
+
+    finishWrite();
+    await harness.session.flush();
+    expect(harness.drafts.get(id)).toBe("saved changed");
+    expect(harness.getMetadata()?.documents[0]).toMatchObject({
+      isDirty: true,
+      hasDraft: true,
+    });
+  });
+
+  test("removes an asynchronous draft write that finishes after the document is saved", async () => {
+    const harness = createHarness();
+    await harness.session.restore();
+    const id = harness.store.getState().createDocument({
+      title: "notes.ts",
+      content: "saved",
+      uri: "file:///notes.ts",
+      saved: true,
+    });
+    const manager = harness.managers[0];
+    let finishWrite!: () => void;
+    harness.draftStorage.write.mockImplementationOnce(
+      (targetId: string, content: string) =>
+        new Promise<void>((resolve) => {
+          finishWrite = () => {
+            harness.drafts.set(targetId, content);
+            resolve();
+          };
+        }),
+    );
+
+    manager.edit(" changed");
+    await jest.advanceTimersByTimeAsync(800);
+    expect(harness.draftStorage.write).toHaveBeenCalledWith(id, "saved changed");
+
+    harness.store.getState().markDocumentSaved(id);
+    expect(harness.drafts.has(id)).toBe(false);
+    finishWrite();
+    await harness.session.flush();
+
+    expect(harness.drafts.has(id)).toBe(false);
+    expect(harness.getMetadata()?.documents[0]).toMatchObject({
+      isDirty: false,
+      hasDraft: false,
+    });
   });
 });
