@@ -231,7 +231,7 @@ export default function EditorScreen() {
     }
   }, [busy]);
 
-  const handleSave = useCallback(() => {
+  const handleSave = useCallback(async () => {
     if (busy || !activeDoc) return;
     if (!activeDoc.uri) {
       setSaveModal({
@@ -259,7 +259,7 @@ export default function EditorScreen() {
     setBusy(true);
     try {
       const content = activeDoc.stateManager.getContent();
-      writeTextToUri(uri, content);
+      await writeTextToUri(uri, content);
       markDocumentSaved(activeDoc.id);
       setStatus({
         kind: "info",
@@ -303,22 +303,24 @@ export default function EditorScreen() {
   }, [busy, activeDoc, markDocumentSaved]);
 
   const handleSaveName = useCallback(
-    (name: string) => {
+    async (name: string) => {
       if (busy || !saveModal || !saveModalDoc) return;
+      const document = saveModalDoc;
+      const destination = saveModal.destination;
       setBusy(true);
       try {
-        const content = saveModalDoc.stateManager.getContent();
+        const content = document.stateManager.getContent();
         const saved =
-          saveModal.destination.kind === "appDocuments"
-            ? saveTextDocumentAs(name, content, saveModalDoc.language)
-            : saveTextDocumentToDirectory(
-                saveModal.destination.uri,
+          destination.kind === "appDocuments"
+            ? await saveTextDocumentAs(name, content, document.language)
+            : await saveTextDocumentToDirectory(
+                destination.uri,
                 name,
                 content,
-                saveModalDoc.language,
+                document.language,
               );
         const language = detectLanguageFromFilename(saved.name);
-        markDocumentSaved(saveModalDoc.id, {
+        markDocumentSaved(document.id, {
           title: saved.name,
           uri: saved.uri,
           language,
@@ -574,7 +576,7 @@ export default function EditorScreen() {
         <View style={styles.headerActions}>
           {busy ? <ActivityIndicator size="small" color="#CCCCCC" /> : null}
           <HeaderButton label="Open" onPress={() => void handleOpen()} disabled={busy} />
-          <HeaderButton label="Save" onPress={handleSave} disabled={busy || !activeDoc} />
+          <HeaderButton label="Save" onPress={() => void handleSave()} disabled={busy || !activeDoc} />
           <HeaderButton
             label="⋯"
             accessibilityLabel="More file actions"
@@ -665,7 +667,7 @@ export default function EditorScreen() {
                 setLocationPickerVisible(false);
               }
             }}
-            onSubmit={handleSaveName}
+            onSubmit={(name) => void handleSaveName(name)}
           />
         ) : null}
 

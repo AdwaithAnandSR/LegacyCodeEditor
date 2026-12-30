@@ -28,6 +28,7 @@ jest.mock("expo-file-system", () => {
     failWriteUris: Set<string>;
     sizeOverrides: Map<string, number>;
     textCalls: number;
+    handleWriteCalls: number;
   } = {
     files: new Map(),
     dirs: new Set(),
@@ -35,6 +36,7 @@ jest.mock("expo-file-system", () => {
     failWriteUris: new Set(),
     sizeOverrides: new Map(),
     textCalls: 0,
+    handleWriteCalls: 0,
   };
 
   const join = (parts: unknown[]) =>
@@ -99,6 +101,7 @@ jest.mock("expo-file-system", () => {
       let offset = 0;
       return {
         writeBytes(bytes: Uint8Array) {
+          state.handleWriteCalls += 1;
           if (state.failWriteUris.has(uri)) {
             throw new Error("Permission denied");
           }
@@ -178,6 +181,32 @@ jest.mock("expo-file-system", () => {
   };
 });
 
+jest.mock("expo-file-system/legacy", () => ({
+  writeAsStringAsync: jest.fn(async (uri: string, contents: string) => {
+    const state = (
+      jest.requireMock("expo-file-system") as {
+        __state: {
+          files: Map<string, string>;
+          failWriteUris: Set<string>;
+        };
+      }
+    ).__state;
+    if (state.failWriteUris.has(uri)) {
+      throw new Error("Permission denied");
+    }
+    const existing = state.files.get(uri);
+    if (
+      existing !== undefined &&
+      uri.startsWith("content://") &&
+      contents.length < existing.length
+    ) {
+      state.files.set(uri, contents + existing.slice(contents.length));
+      return;
+    }
+    state.files.set(uri, contents);
+  }),
+}));
+
 jest.mock("expo-sharing", () => ({
   isAvailableAsync: jest.fn(),
   shareAsync: jest.fn(),
@@ -201,9 +230,13 @@ const fsState = (
       failWriteUris: Set<string>;
       sizeOverrides: Map<string, number>;
       textCalls: number;
+      handleWriteCalls: number;
     };
   }
 ).__state;
+const mockLegacyFs = jest.requireMock("expo-file-system/legacy") as {
+  writeAsStringAsync: jest.Mock;
+};
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -213,6 +246,7 @@ beforeEach(() => {
   fsState.failWriteUris.clear();
   fsState.sizeOverrides.clear();
   fsState.textCalls = 0;
+  fsState.handleWriteCalls = 0;
   mockSharing.isAvailableAsync.mockResolvedValue(true);
   mockSharing.shareAsync.mockResolvedValue();
   mockDocumentAccess.persistDocumentUriAccess.mockReturnValue({
@@ -403,21 +437,27 @@ describe("readTextDocumentContent", () => {
 });
 
 describe("saving and exporting files", () => {
-  test("writes to an existing URI and maps write failures", () => {
+  test("writes to an existing URI asynchronously and maps write failures", async () => {
     fsState.files.set("content://provider/doc/1", "old");
-    writeTextToUri("content://provider/doc/1", "new content");
+    await writeTextToUri("content://provider/doc/1", "new content");
     expect(fsState.files.get("content://provider/doc/1")).toBe("new content");
+    expect(mockLegacyFs.writeAsStringAsync).toHaveBeenCalledWith(
+      "content://provider/doc/1",
+      "new content",
+      { encoding: "utf8" },
+    );
+    expect(fsState.handleWriteCalls).toBe(0);
 
     fsState.failWriteUris.add("content://provider/readonly");
-    expect(() => writeTextToUri("content://provider/readonly", "data")).toThrow(
-      expect.objectContaining({
-        code: "write-failed",
-        message: expect.stringContaining("Permission denied"),
-      }),
-    );
+    await expect(
+      writeTextToUri("content://provider/readonly", "data"),
+    ).rejects.toMatchObject({
+      code: "write-failed",
+      message: expect.stringContaining("Permission denied"),
+    });
   });
 
-  test("truncates stale trailing content when overwriting a SAF URI with shorter text", () => {
+  test("truncates stale trailing content when overwriting a SAF URI with shorter text", async () => {
     const uri = "content://provider/doc/settings.tsx";
     fsState.files.set(
       uri,
@@ -425,23 +465,26 @@ describe("saving and exporting files", () => {
     );
 
     const next = 'const title = "Settings";\n';
-    writeTextToUri(uri, next);
+    await writeTextToUri(uri, next);
 
     expect(fsState.files.get(uri)).toBe(next);
   });
 
-  test("encodes UTF-8 content when writing through the truncating file handle", () => {
+  test("sends Unicode content through the async UTF-8 writer", async () => {
     const uri = "content://provider/doc/unicode.txt";
     fsState.files.set(uri, "old content that is much longer");
     const content = 'const greeting = "hé😀";\n';
 
-    writeTextToUri(uri, content);
+    await writeTextToUri(uri, content);
 
     expect(fsState.files.get(uri)).toBe(content);
+    expect(mockLegacyFs.writeAsStringAsync).toHaveBeenCalledWith(uri, content, {
+      encoding: "utf8",
+    });
   });
 
-  test("saves a sanitized document in the app documents folder", () => {
-    const saved = saveTextDocumentAs("../notes", "const x = 1;", "typescript");
+  test("saves a sanitized document in the app documents folder", async () => {
+    const saved = await saveTextDocumentAs("../notes", "const x = 1;", "typescript");
 
     expect(saved.name).toBe("notes.ts");
     expect(saved.uri).toBe("file:///app/documents/documents/notes.ts");
@@ -449,17 +492,17 @@ describe("saving and exporting files", () => {
     expect(fsState.dirs.has("file:///app/documents/documents")).toBe(true);
     expect(fsState.files.get(saved.uri)).toBe("const x = 1;");
 
-    const second = saveTextDocumentAs("format.json", "{}", "typescript");
+    const second = await saveTextDocumentAs("format.json", "{}", "typescript");
     expect(second.name).toBe("format.json");
     expect(fsState.files.get(second.uri)).toBe("{}");
   });
 
-  test("saves into a chosen directory and overwrites an existing file", () => {
+  test("saves into a chosen directory and overwrites an existing file", async () => {
     const folderUri = "content://tree/primary%3ADownloads";
     fsState.dirs.add(folderUri);
     fsState.directories.set(folderUri, new Set());
 
-    const saved = saveTextDocumentToDirectory(
+    const saved = await saveTextDocumentToDirectory(
       folderUri,
       "../notes",
       "const x = 1;",
@@ -473,7 +516,7 @@ describe("saving and exporting files", () => {
     });
     expect(fsState.files.get(saved.uri)).toBe("const x = 1;");
 
-    const overwritten = saveTextDocumentToDirectory(
+    const overwritten = await saveTextDocumentToDirectory(
       folderUri,
       "notes.ts",
       "next",
@@ -487,20 +530,18 @@ describe("saving and exporting files", () => {
     expect(fsState.files.get(overwritten.uri)).toBe("next");
   });
 
-  test("reports a missing chosen save directory", () => {
-    expect(() =>
+  test("reports a missing chosen save directory", async () => {
+    await expect(
       saveTextDocumentToDirectory(
         "content://tree/missing",
         "notes.ts",
         "data",
         "typescript",
       ),
-    ).toThrow(
-      expect.objectContaining({
-        code: "write-failed",
-        message: expect.stringContaining("no longer available"),
-      }),
-    );
+    ).rejects.toMatchObject({
+      code: "write-failed",
+      message: expect.stringContaining("no longer available"),
+    });
   });
 
   test("exports a cache copy and opens the share sheet", async () => {

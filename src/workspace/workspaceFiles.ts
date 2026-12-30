@@ -290,7 +290,7 @@ export async function createWorkspaceFile(
       name,
       mimeTypeForLanguage(detectLanguageFromFilename(name)),
     );
-    writeTextToUri(file.uri, "");
+    await writeTextToUri(file.uri, "");
     return { uri: file.uri, name: displayNameFromUri(file.uri), uriMap: {} };
   } catch (error) {
     throw new Error(
