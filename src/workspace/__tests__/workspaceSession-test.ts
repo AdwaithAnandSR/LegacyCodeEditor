@@ -97,6 +97,10 @@ class FakeManager {
     this.disposed = true;
   }
 
+  requestDispose() {
+    this.dispose();
+  }
+
   edit(text: string) {
     this.content += text;
     this.modified = true;

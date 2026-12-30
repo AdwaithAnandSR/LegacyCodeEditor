@@ -214,6 +214,44 @@ afterEach(() => {
   setEmojiCells(2);
 });
 
+describe("EditorStateManager disposal lifecycle", () => {
+  test("keeps the engine alive until the last mounted UI releases its lease", () => {
+    const { manager, engine } = setup("content");
+    const release = manager.acquireUILifecycle();
+
+    manager.requestDispose();
+    expect(engine.disposed).toBe(false);
+
+    release();
+    expect(engine.disposed).toBe(true);
+    release();
+  });
+
+  test("defers unattached disposal past the current task", () => {
+    jest.useFakeTimers();
+    const { manager, engine } = setup("content");
+
+    manager.requestDispose();
+    expect(engine.disposed).toBe(false);
+
+    jest.advanceTimersByTime(0);
+    expect(engine.disposed).toBe(true);
+  });
+
+  test("cancels a pending timer if UI attaches before deferred disposal", () => {
+    jest.useFakeTimers();
+    const { manager, engine } = setup("content");
+
+    manager.requestDispose();
+    const release = manager.acquireUILifecycle();
+    jest.advanceTimersByTime(0);
+    expect(engine.disposed).toBe(false);
+
+    release();
+    expect(engine.disposed).toBe(true);
+  });
+});
+
 describe("cursor movement batching", () => {
   test("moves across multiple graphemes without per-grapheme engine reads", () => {
     const { manager, engine } = setup("a👨‍👩‍👧‍👦b\nsecond");

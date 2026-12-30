@@ -679,6 +679,48 @@ export class EditorStateManager {
   private _onContentChange: (() => void) | null = null;
   private _lastModified = false;
   private _disposed = false;
+  private _uiLifecycleLeases = 0;
+  private _disposeRequested = false;
+  private _disposeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /**
+   * Hold the underlying engine alive while a React editor view can still call
+   * into this manager. Call the returned release function from effect cleanup,
+   * after all event/scroll/input callbacks have been detached.
+   */
+  acquireUILifecycle(): () => void {
+    if (this._disposed) return () => {};
+    if (this._disposeTimer !== null) {
+      clearTimeout(this._disposeTimer);
+      this._disposeTimer = null;
+    }
+    this._uiLifecycleLeases += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this._uiLifecycleLeases = Math.max(0, this._uiLifecycleLeases - 1);
+      if (this._uiLifecycleLeases === 0 && this._disposeRequested) {
+        this.dispose();
+      }
+    };
+  }
+
+  /**
+   * Schedule disposal after the document leaves the store. Mounted React views
+   * keep the engine alive until their cleanup releases the UI lifecycle lease.
+   */
+  requestDispose() {
+    if (this._disposed || this._disposeRequested) return;
+    this._disposeRequested = true;
+    if (this._uiLifecycleLeases > 0) return;
+    this._disposeTimer = setTimeout(() => {
+      this._disposeTimer = null;
+      if (this._uiLifecycleLeases === 0) {
+        this.dispose();
+      }
+    }, 0);
+  }
 
   setOnCursorActivity(cb: (() => void) | null) {
     this._onCursorActivity = cb;
@@ -2272,6 +2314,11 @@ export class EditorStateManager {
   dispose() {
     if (this._disposed) return;
     this._disposed = true;
+    this._disposeRequested = false;
+    if (this._disposeTimer !== null) {
+      clearTimeout(this._disposeTimer);
+      this._disposeTimer = null;
+    }
     this.stopMomentumScroll();
     this.resetSyntaxRefreshPolling();
     this._invalidate = null;

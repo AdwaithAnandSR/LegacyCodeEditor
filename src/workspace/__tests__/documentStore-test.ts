@@ -20,6 +20,7 @@ class FakeManager {
   lineEnding: "lf" | "crlf" = "lf";
   modified = false;
   disposed = false;
+  disposeRequested = false;
   onChange: (() => void) | null = null;
   onContentChange: (() => void) | null = null;
   markSavedCalls = 0;
@@ -66,6 +67,10 @@ class FakeManager {
 
   dispose() {
     this.disposed = true;
+  }
+
+  requestDispose() {
+    this.disposeRequested = true;
   }
 
   edit(text: string) {
@@ -461,7 +466,7 @@ describe("document store tab switching and closing", () => {
     expect(managers[1].getContent()).toBe("b2");
   });
 
-  test("closing inactive, active, and last documents updates activation and disposes managers", () => {
+  test("closing inactive, active, and last documents updates activation and requests manager disposal", () => {
     const { store, managers } = makeStore();
     const a = store.getState().createDocument({ title: "a.js" });
     const b = store.getState().createDocument({ title: "b.js" });
@@ -470,14 +475,17 @@ describe("document store tab switching and closing", () => {
 
     expect(store.getState().closeDocument(a)).toBe(true);
     expect(store.getState().activeId).toBe(b);
-    expect(managers[0].disposed).toBe(true);
+    expect(managers[0].disposeRequested).toBe(true);
+    expect(managers[0].disposed).toBe(false);
 
     expect(store.getState().closeDocument(b)).toBe(true);
     expect(store.getState().activeId).toBe(c);
-    expect(managers[1].disposed).toBe(true);
+    expect(managers[1].disposeRequested).toBe(true);
+    expect(managers[1].disposed).toBe(false);
 
     expect(store.getState().closeDocument(c)).toBe(true);
-    expect(managers[2].disposed).toBe(true);
+    expect(managers[2].disposeRequested).toBe(true);
+    expect(managers[2].disposed).toBe(false);
     expect(store.getState().documents).toEqual([]);
     expect(store.getState().activeId).toBeNull();
 
@@ -496,16 +504,18 @@ describe("document store tab switching and closing", () => {
     expect(store.getState().closeDocument(id)).toBe(true);
     expect(store.getState().documents).toEqual([]);
     expect(store.getState().activeId).toBeNull();
-    expect(managers[0].disposed).toBe(true);
+    expect(managers[0].disposeRequested).toBe(true);
+    expect(managers[0].disposed).toBe(false);
   });
 
-  test("disposeAll cleans up every manager and resets store state", () => {
+  test("disposeAll requests cleanup for every manager and resets store state", () => {
     const { store, managers } = makeStore();
     store.getState().createDocument({ title: "a.js" });
     store.getState().createDocument({ title: "b.js" });
 
     store.getState().disposeAll();
-    expect(managers.every((manager) => manager.disposed)).toBe(true);
+    expect(managers.every((manager) => manager.disposeRequested)).toBe(true);
+    expect(managers.every((manager) => !manager.disposed)).toBe(true);
     expect(store.getState().documents).toEqual([]);
     expect(store.getState().activeId).toBeNull();
     expect(store.getState().untitledCounter).toBe(0);

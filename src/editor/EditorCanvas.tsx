@@ -69,7 +69,7 @@ function StandaloneEditorCanvas({ initialContent }: { initialContent: string }) 
     }, 0);
     return () => {
       clearTimeout(timer);
-      created?.dispose();
+      created?.requestDispose();
     };
   }, []);
 
@@ -445,6 +445,10 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
     endHandleY,
     onTap: focus,
   });
+
+  // Register this last so its cleanup (which may dispose a pending-closed
+  // document) runs after the editor's input/canvas/reaction cleanups.
+  useEffect(() => stateManager.acquireUILifecycle(), [stateManager]);
 
   if (!fontProvider || !resources) {
     return <View style={styles.container} />;

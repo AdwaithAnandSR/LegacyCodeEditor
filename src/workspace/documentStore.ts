@@ -232,7 +232,6 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
         const closing = state.documents[index];
         closing.stateManager.setOnDocumentChange(null);
         closing.stateManager.setOnContentChange(null);
-        closing.stateManager.dispose();
 
         const documents = state.documents.filter((doc) => doc.id !== id);
         let activeId = state.activeId;
@@ -241,6 +240,9 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
           activeId = next?.id ?? null;
         }
         set({ documents, activeId });
+        // Dispose only after React has committed the document removal and the
+        // mounted editor's cleanup has detached its callbacks.
+        closing.stateManager.requestDispose();
         return true;
       },
 
@@ -337,12 +339,13 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
       },
 
       disposeAll: () => {
-        for (const doc of get().documents) {
+        const documents = get().documents;
+        set({ documents: [], activeId: null, untitledCounter: 0 });
+        for (const doc of documents) {
           doc.stateManager.setOnDocumentChange(null);
           doc.stateManager.setOnContentChange(null);
-          doc.stateManager.dispose();
+          doc.stateManager.requestDispose();
         }
-        set({ documents: [], activeId: null, untitledCounter: 0 });
       },
     };
   });
