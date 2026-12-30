@@ -206,16 +206,39 @@ function pruneUriBranch<T>(
   return changed ? next : record;
 }
 
-function findParentUri(
-  state: Pick<WorkspaceExplorerState, "entriesByDir">,
-  entryUri: string,
-): string | null {
-  for (const [parentUri, entries] of Object.entries(state.entriesByDir)) {
-    if (entries.some((entry) => entry.uri === entryUri)) {
-      return parentUri;
+const MAX_DIRECTORY_CONCURRENCY = 4;
+
+function createConcurrencyLimiter(limit: number) {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+
+  const acquire = async (): Promise<void> => {
+    if (active < limit) {
+      active += 1;
+      return;
     }
-  }
-  return null;
+    await new Promise<void>((resolve) => {
+      waiting.push(resolve);
+    });
+  };
+
+  const release = () => {
+    const next = waiting.shift();
+    if (next) {
+      next();
+    } else {
+      active -= 1;
+    }
+  };
+
+  return async function run<T>(task: () => Promise<T>): Promise<T> {
+    await acquire();
+    try {
+      return await task();
+    } finally {
+      release();
+    }
+  };
 }
 
 function buildDocumentChanges(
@@ -263,6 +286,24 @@ export function createWorkspaceExplorerStore(
   let refreshOperation = 0;
   let directoryRequest = 0;
   const activeDirectoryRequests = new Map<string, number>();
+  let parentIndexSource: Record<string, WorkspaceEntry[]> | null = null;
+  let parentIndex = new Map<string, string>();
+
+  const findParentUri = (
+    state: Pick<WorkspaceExplorerState, "entriesByDir">,
+    entryUri: string,
+  ): string | null => {
+    if (parentIndexSource !== state.entriesByDir) {
+      parentIndex = new Map<string, string>();
+      for (const [parentUri, entries] of Object.entries(state.entriesByDir)) {
+        for (const entry of entries) {
+          parentIndex.set(entry.uri, parentUri);
+        }
+      }
+      parentIndexSource = state.entriesByDir;
+    }
+    return parentIndex.get(entryUri) ?? null;
+  };
 
   return createStore<WorkspaceExplorerState>((set, get) => {
     const loadDirectory = async (
@@ -425,19 +466,22 @@ export function createWorkspaceExplorerStore(
           deps.isFolderAccessible(folder.uri),
         );
         const inaccessibleCount = persisted.length - accessible.length;
+        const listLimited = createConcurrencyLimiter(MAX_DIRECTORY_CONCURRENCY);
         const results = await Promise.all(
-          accessible.map(async (folder) => {
-            try {
-              const entries = await deps.listDirectory(folder.uri);
-              return { folder, entries, error: null as string | null };
-            } catch (error) {
-              return {
-                folder,
-                entries: null,
-                error: getErrorMessage(error, "unknown error"),
-              };
-            }
-          }),
+          accessible.map((folder) =>
+            listLimited(async () => {
+              try {
+                const entries = await deps.listDirectory(folder.uri);
+                return { folder, entries, error: null as string | null };
+              } catch (error) {
+                return {
+                  folder,
+                  entries: null,
+                  error: getErrorMessage(error, "unknown error"),
+                };
+              }
+            }),
+          ),
         );
         if (request !== initOperation) return;
 
@@ -1108,45 +1152,63 @@ export function createWorkspaceExplorerStore(
 
         const request = ++refreshOperation;
         const previouslyExpanded = state.expandedDirs;
+        const listLimited = createConcurrencyLimiter(MAX_DIRECTORY_CONCURRENCY);
         set({ refreshing: true, error: null });
 
         try {
           const rootListings = await Promise.all(
-            roots.map(async (folder) => {
-              const entries = await deps.listDirectory(folder.uri);
-              return { folder, entries };
-            }),
+            roots.map((folder) =>
+              listLimited(async () => {
+                const entries = await deps.listDirectory(folder.uri);
+                return { folder, entries };
+              }),
+            ),
           );
           if (request !== refreshOperation) return;
 
+          const rootUris = new Set(roots.map((folder) => folder.uri));
+          // Keep previously loaded collapsed caches. Reachability pruning below
+          // removes entries that no longer exist under their refreshed parent.
           const entriesByDir: Record<string, WorkspaceEntry[]> = {};
+          for (const [uri, entries] of Object.entries(state.entriesByDir)) {
+            if (!rootUris.has(uri)) entriesByDir[uri] = entries;
+          }
           const expandedDirs: Record<string, boolean> = {};
           const errorByDir: Record<string, string> = {};
           for (const { folder, entries } of rootListings) {
             entriesByDir[folder.uri] = entries;
           }
 
+          const requestedDirs = new Set<string>();
           const loadExpanded = async (entries: WorkspaceEntry[]): Promise<void> => {
             const directories = entries.filter(
               (entry) =>
-                entry.isDirectory && previouslyExpanded[entry.uri] === true,
+                entry.isDirectory &&
+                previouslyExpanded[entry.uri] === true &&
+                !requestedDirs.has(entry.uri),
             );
+            for (const directory of directories) requestedDirs.add(directory.uri);
             await Promise.all(
               directories.map(async (directory) => {
+                let children: WorkspaceEntry[];
                 try {
-                  const children = await deps.listDirectory(directory.uri);
-                  if (request !== refreshOperation) return;
-                  entriesByDir[directory.uri] = children;
-                  expandedDirs[directory.uri] = true;
-                  await loadExpanded(children);
+                  children = await listLimited(() =>
+                    deps.listDirectory(directory.uri),
+                  );
                 } catch (error) {
                   if (request !== refreshOperation) return;
+                  delete entriesByDir[directory.uri];
                   expandedDirs[directory.uri] = true;
                   errorByDir[directory.uri] = getErrorMessage(
                     error,
                     "Could not read folder.",
                   );
+                  return;
                 }
+                if (request !== refreshOperation) return;
+                entriesByDir[directory.uri] = children;
+                expandedDirs[directory.uri] = true;
+                await loadExpanded(children);
               }),
             );
           };
@@ -1155,6 +1217,23 @@ export function createWorkspaceExplorerStore(
             rootListings.map(({ entries }) => loadExpanded(entries)),
           );
           if (request !== refreshOperation) return;
+
+          const reachable = new Set<string>();
+          const keepReachable = (entries: WorkspaceEntry[]) => {
+            for (const entry of entries) {
+              if (!entry.isDirectory) continue;
+              const children = entriesByDir[entry.uri];
+              if (!children) continue;
+              reachable.add(entry.uri);
+              keepReachable(children);
+            }
+          };
+          for (const { entries } of rootListings) keepReachable(entries);
+          for (const uri of Object.keys(entriesByDir)) {
+            if (!rootUris.has(uri) && !reachable.has(uri)) {
+              delete entriesByDir[uri];
+            }
+          }
 
           set({
             entriesByDir,

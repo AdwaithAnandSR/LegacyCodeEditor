@@ -512,7 +512,7 @@ describe("workspace explorer refresh", () => {
     return { src, utils, assets, readme, index, math, listings };
   }
 
-  test("reloads expanded branches and drops collapsed ones", async () => {
+  test("reloads expanded branches while keeping collapsed caches", async () => {
     const deps = makeDeps();
     const { src, utils, assets, readme, index, math, listings } = buildListings();
     const listDirectory = jest.mocked(deps.listDirectory);
@@ -547,15 +547,69 @@ describe("workspace explorer refresh", () => {
     expect(state.error).toBeNull();
     expect(state.expandedDirs).toEqual({ [src.uri]: true, [utils.uri]: true });
     expect(Object.keys(state.entriesByDir).sort()).toEqual(
-      [ROOT.uri, src.uri, utils.uri].sort(),
+      [ROOT.uri, src.uri, utils.uri, assets.uri].sort(),
     );
     expect(state.entriesByDir[ROOT.uri]).toContain(newRootFile);
     expect(state.entriesByDir[src.uri]).toContain(newSrcFile);
     expect(state.entriesByDir[utils.uri]).toContain(newMathFile);
+    expect(state.entriesByDir[assets.uri]).toEqual(listings.get(assets.uri));
     expect(listDirectory).toHaveBeenCalledWith(ROOT.uri);
     expect(listDirectory).toHaveBeenCalledWith(src.uri);
     expect(listDirectory).toHaveBeenCalledWith(utils.uri);
     expect(listDirectory).not.toHaveBeenCalledWith(assets.uri);
+  });
+
+  test("prunes cached collapsed branches removed from refreshed parents", async () => {
+    const deps = makeDeps();
+    const { src, assets, listings } = buildListings();
+    const listDirectory = jest.mocked(deps.listDirectory);
+    listDirectory.mockImplementation(async (uri) => listings.get(uri) ?? []);
+    const store = createWorkspaceExplorerStore(deps);
+    jest.mocked(deps.pickFolder).mockResolvedValue(ROOT);
+
+    await store.getState().chooseFolder();
+    await store.getState().toggleDirectory(src.uri);
+    await store.getState().toggleDirectory(assets.uri);
+    await store.getState().toggleDirectory(assets.uri);
+    expect(store.getState().entriesByDir[assets.uri]).toBeDefined();
+
+    listDirectory.mockImplementation(async (uri) => {
+      if (uri === ROOT.uri) return [src];
+      return listings.get(uri) ?? [];
+    });
+    await store.getState().refresh();
+
+    expect(store.getState().entriesByDir[assets.uri]).toBeUndefined();
+    expect(store.getState().entriesByDir[src.uri]).toBeDefined();
+  });
+
+  test("bounds concurrent directory listings during refresh", async () => {
+    const deps = makeDeps();
+    const folders = Array.from({ length: 10 }, (_, index) => dirEntry(`dir-${index}`));
+    let active = 0;
+    let maxActive = 0;
+    const listDirectory = jest.mocked(deps.listDirectory);
+    listDirectory.mockImplementation(async (uri) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      active -= 1;
+      if (uri === ROOT.uri) return folders;
+      return [];
+    });
+    const store = createWorkspaceExplorerStore(deps);
+    jest.mocked(deps.pickFolder).mockResolvedValue(ROOT);
+    await store.getState().chooseFolder();
+    for (const folder of folders) {
+      maxActive = 0;
+      await store.getState().toggleDirectory(folder.uri);
+    }
+
+    maxActive = 0;
+    await store.getState().refresh();
+
+    expect(maxActive).toBeLessThanOrEqual(4);
+    expect(maxActive).toBeGreaterThan(1);
   });
 
   test("refreshes every open root and preserves expanded branches in each", async () => {
