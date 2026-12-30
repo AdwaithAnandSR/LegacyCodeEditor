@@ -361,6 +361,73 @@ export async function deleteWorkspaceEntry(
   }
 }
 
+interface WorkspaceTreeEntry {
+  uri: string;
+  segments: string[];
+  isDirectory: boolean;
+}
+
+function snapshotWorkspaceDirectory(
+  directoryUri: string,
+  parentSegments: string[] = [],
+): WorkspaceTreeEntry[] {
+  const entries: WorkspaceTreeEntry[] = [];
+  const directory = new Directory(directoryUri);
+  for (const child of directory.list()) {
+    const childName = displayNameFromUri(child.uri);
+    const segments = [...parentSegments, childName];
+    const isDirectory = child instanceof Directory;
+    entries.push({ uri: child.uri, segments, isDirectory });
+    if (isDirectory) {
+      entries.push(...snapshotWorkspaceDirectory(child.uri, segments));
+    }
+  }
+  return entries;
+}
+
+/**
+ * Use Expo's native move implementation for local files. It performs an atomic
+ * rename on the same filesystem and handles cross-filesystem fallback without
+ * copying through JS memory.
+ */
+async function tryNativeWorkspaceMove(
+  source: { uri: string; name: string; isDirectory: boolean },
+  destinationDirectory: Directory,
+  destinationName: string,
+): Promise<WorkspaceMutationResult | null> {
+  if (
+    !source.uri.startsWith("file://") ||
+    !destinationDirectory.uri.startsWith("file://")
+  ) {
+    return null;
+  }
+
+  const sourcePath = source.isDirectory
+    ? new Directory(source.uri)
+    : new File(source.uri);
+  if (typeof sourcePath.move !== "function") return null;
+  const destinationPath = source.isDirectory
+    ? new Directory(destinationDirectory, destinationName)
+    : new File(destinationDirectory, destinationName);
+  const children = source.isDirectory
+    ? snapshotWorkspaceDirectory(source.uri)
+    : [];
+
+  await sourcePath.move(destinationPath);
+
+  const newUri =
+    sourcePath.uri && sourcePath.uri !== source.uri
+      ? sourcePath.uri
+      : destinationPath.uri;
+  const uriMap: Record<string, string> = { [source.uri]: newUri };
+  for (const child of children) {
+    uriMap[child.uri] = child.isDirectory
+      ? new Directory(newUri, ...child.segments).uri
+      : new File(newUri, ...child.segments).uri;
+  }
+  return { uri: newUri, name: displayNameFromUri(newUri), uriMap };
+}
+
 async function moveWorkspaceNode(
   source: { uri: string; name: string; isDirectory: boolean },
   destinationDirectoryUri: string,
@@ -368,23 +435,26 @@ async function moveWorkspaceNode(
   failureVerb: string,
 ): Promise<WorkspaceMutationResult> {
   const name = validateEntryName(destinationName);
-  let copied: WorkspaceMutationResult | null = null;
   try {
     const destinationDirectory = new Directory(destinationDirectoryUri);
     ensureNameAvailable(destinationDirectory, name);
+
+    const nativeMove = await tryNativeWorkspaceMove(
+      source,
+      destinationDirectory,
+      name,
+    );
+    if (nativeMove) return nativeMove;
+
     const uriMap: Record<string, string> = {};
     const uri = await copyNode(source, destinationDirectory, name, uriMap);
-    copied = { uri, name: displayNameFromUri(uri), uriMap };
+    const copied = { uri, name: displayNameFromUri(uri), uriMap };
+    // copyNode cleans up its own partial output on failure. Once the copy is
+    // complete, keep it even if deleting the source fails midway: the copy may
+    // be the only intact version of the data left.
     await deleteWorkspacePath(source.uri, source.isDirectory);
     return copied;
   } catch (error) {
-    if (copied) {
-      try {
-        await deleteWorkspacePath(copied.uri, source.isDirectory);
-      } catch {
-        // Best-effort rollback if removing the original failed.
-      }
-    }
     throw new Error(
       `Could not ${failureVerb} "${source.name}": ${getErrorMessage(error, "unknown error")}`,
     );

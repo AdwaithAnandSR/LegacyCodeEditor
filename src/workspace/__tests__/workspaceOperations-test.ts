@@ -24,6 +24,10 @@ jest.mock("expo-file-system", () => {
     dirs: new Map<string, Set<string>>(),
     files: new Map<string, { bytes: Uint8Array; type: string }>(),
     parents: new Map<string, string>(),
+    moveCalls: 0,
+    openCalls: 0,
+    failDeleteAfterPartial: new Set<string>(),
+    failMoveUris: new Set<string>(),
   };
 
   const normalize = (uri: string) => uri.replace(/\/+$/, "");
@@ -34,6 +38,91 @@ jest.mock("expo-file-system", () => {
         .filter((part) => part.length > 0)
         .join("/"),
     );
+
+  const childName = (uri: string) => normalize(uri).slice(normalize(uri).lastIndexOf("/") + 1);
+
+  const resolveMoveTarget = (sourceUri: string, destinationUri: string) => {
+    const destination = normalize(destinationUri);
+    return state.dirs.has(destination)
+      ? `${destination}/${childName(sourceUri)}`
+      : destination;
+  };
+
+  const detachFromParent = (uri: string) => {
+    const normalized = normalize(uri);
+    const parent = state.parents.get(normalized);
+    if (!parent) return;
+    state.dirs.get(parent)?.delete(childName(normalized));
+    state.parents.delete(normalized);
+  };
+
+  const attachToParent = (uri: string, parent: string) => {
+    const normalized = normalize(uri);
+    const normalizedParent = normalize(parent);
+    state.parents.set(normalized, normalizedParent);
+    state.dirs.get(normalizedParent)?.add(childName(normalized));
+  };
+
+  const moveFile = (sourceUri: string, targetUri: string) => {
+    const source = normalize(sourceUri);
+    const target = normalize(targetUri);
+    if (!state.files.has(source)) throw new Error(`File not found: ${sourceUri}`);
+    if (state.files.has(target) || state.dirs.has(target)) {
+      throw new Error(`Already exists: ${target}`);
+    }
+    const parent = target.slice(0, target.lastIndexOf("/"));
+    if (!state.dirs.has(parent)) throw new Error(`Directory not found: ${parent}`);
+    detachFromParent(source);
+    const file = state.files.get(source)!;
+    state.files.delete(source);
+    state.files.set(target, file);
+    attachToParent(target, parent);
+  };
+
+  const moveDirectory = (sourceUri: string, targetUri: string) => {
+    const source = normalize(sourceUri);
+    const target = normalize(targetUri);
+    if (!state.dirs.has(source)) throw new Error(`Directory not found: ${sourceUri}`);
+    if (state.files.has(target) || state.dirs.has(target)) {
+      throw new Error(`Already exists: ${target}`);
+    }
+    if (target === source || target.startsWith(`${source}/`)) {
+      throw new Error("Cannot move a directory into itself");
+    }
+    const parent = target.slice(0, target.lastIndexOf("/"));
+    if (!state.dirs.has(parent)) throw new Error(`Directory not found: ${parent}`);
+    const isWithinSource = (uri: string) => uri === source || uri.startsWith(`${source}/`);
+    const rekey = (uri: string) => `${target}${uri.slice(source.length)}`;
+
+    detachFromParent(source);
+    const oldDirs = Array.from(state.dirs.entries());
+    const oldFiles = Array.from(state.files.entries());
+    const oldParents = Array.from(state.parents.entries());
+    for (const [uri] of oldDirs) {
+      if (isWithinSource(uri)) state.dirs.delete(uri);
+    }
+    for (const [uri] of oldFiles) {
+      if (isWithinSource(uri)) state.files.delete(uri);
+    }
+    for (const [uri] of oldParents) {
+      if (isWithinSource(uri)) state.parents.delete(uri);
+    }
+    for (const [uri, children] of oldDirs) {
+      if (isWithinSource(uri)) state.dirs.set(rekey(uri), new Set(children));
+    }
+    for (const [uri, file] of oldFiles) {
+      if (isWithinSource(uri)) state.files.set(rekey(uri), file);
+    }
+    for (const [uri, uriParent] of oldParents) {
+      if (isWithinSource(uri)) {
+        state.parents.set(
+          rekey(uri),
+          isWithinSource(uriParent) ? rekey(uriParent) : uriParent,
+        );
+      }
+    }
+    attachToParent(target, parent);
+  };
 
   const removePath = (uri: string) => {
     const normalized = normalize(uri);
@@ -105,6 +194,7 @@ jest.mock("expo-file-system", () => {
     }
 
     open(mode: (typeof FileMode)[keyof typeof FileMode]): MockFileHandle {
+      state.openCalls += 1;
       const file = state.files.get(this.uri);
       if (!file) throw new Error(`File not found: ${this.uri}`);
       if (mode === FileMode.Truncate) {
@@ -114,9 +204,22 @@ jest.mock("expo-file-system", () => {
       return new MockFileHandle(this.uri, "read");
     }
 
+    async move(destination: MockFile | MockDirectory): Promise<void> {
+      state.moveCalls += 1;
+      if (state.failMoveUris.has(normalize(this.uri))) {
+        throw new Error("Simulated move failure");
+      }
+      const target = resolveMoveTarget(this.uri, destination.uri);
+      moveFile(this.uri, target);
+      this.uri = target;
+    }
+
     delete(): void {
       if (!state.files.has(this.uri)) {
         throw new Error(`File not found: ${this.uri}`);
+      }
+      if (state.failDeleteAfterPartial.has(normalize(this.uri))) {
+        throw new Error("Simulated delete failure");
       }
       removePath(this.uri);
     }
@@ -178,9 +281,26 @@ jest.mock("expo-file-system", () => {
       return new MockDirectory(child);
     }
 
+    async move(destination: MockFile | MockDirectory): Promise<void> {
+      state.moveCalls += 1;
+      if (state.failMoveUris.has(normalize(this.uri))) {
+        throw new Error("Simulated move failure");
+      }
+      const target = resolveMoveTarget(this.uri, destination.uri);
+      moveDirectory(this.uri, target);
+      this.uri = target;
+    }
+
     delete(): void {
       if (!state.dirs.has(this.uri)) {
         throw new Error(`Directory not found: ${this.uri}`);
+      }
+      if (state.failDeleteAfterPartial.has(normalize(this.uri))) {
+        const children = Array.from(state.dirs.get(this.uri) ?? []);
+        if (children.length > 0) {
+          removePath(`${this.uri}/${children[0]}`);
+        }
+        throw new Error("Simulated partial delete failure");
       }
       removePath(this.uri);
     }
@@ -227,10 +347,26 @@ jest.mock("expo-file-system", () => {
       hasFile(uri: string): boolean {
         return state.files.has(normalize(uri));
       },
+      getMoveCalls(): number {
+        return state.moveCalls;
+      },
+      getOpenCalls(): number {
+        return state.openCalls;
+      },
+      failDeleteAfterPartial(uri: string) {
+        state.failDeleteAfterPartial.add(normalize(uri));
+      },
+      failMove(uri: string) {
+        state.failMoveUris.add(normalize(uri));
+      },
       reset() {
         state.dirs.clear();
         state.files.clear();
         state.parents.clear();
+        state.moveCalls = 0;
+        state.openCalls = 0;
+        state.failDeleteAfterPartial.clear();
+        state.failMoveUris.clear();
       },
     },
   };
@@ -248,6 +384,10 @@ const fsMock = jest.requireMock("expo-file-system") as {
     readText(uri: string): string;
     hasDirectory(uri: string): boolean;
     hasFile(uri: string): boolean;
+    getMoveCalls(): number;
+    getOpenCalls(): number;
+    failDeleteAfterPartial(uri: string): void;
+    failMove(uri: string): void;
     reset(): void;
   };
 };
@@ -392,7 +532,7 @@ describe("workspace entry operations", () => {
     expect(fsMock.__helpers.readText(`${DEST}/main.ts`)).toBe("existing");
   });
 
-  test("moves a file by copying it and deleting the source", async () => {
+  test("moves a file with the native move API without copying", async () => {
     fsMock.__helpers.addFile(`${SRC}/main.ts`, "source");
 
     const result = await moveWorkspaceEntry(
@@ -402,11 +542,14 @@ describe("workspace entry operations", () => {
     );
 
     expect(result.uri).toBe(`${DEST}/main.ts`);
+    expect(result.uriMap).toEqual({ [`${SRC}/main.ts`]: `${DEST}/main.ts` });
     expect(fsMock.__helpers.hasFile(`${SRC}/main.ts`)).toBe(false);
     expect(fsMock.__helpers.readText(`${DEST}/main.ts`)).toBe("source");
+    expect(fsMock.__helpers.getMoveCalls()).toBe(1);
+    expect(fsMock.__helpers.getOpenCalls()).toBe(0);
   });
 
-  test("renames a file in place and deletes the old path", async () => {
+  test("renames a file in place with the native move API", async () => {
     fsMock.__helpers.addFile(`${SRC}/main.ts`, "source");
 
     const result = await renameWorkspaceEntry(
@@ -419,6 +562,88 @@ describe("workspace entry operations", () => {
     expect(result.uri).toBe(`${SRC}/renamed.ts`);
     expect(fsMock.__helpers.hasFile(`${SRC}/main.ts`)).toBe(false);
     expect(fsMock.__helpers.readText(`${SRC}/renamed.ts`)).toBe("source");
+    expect(fsMock.__helpers.getMoveCalls()).toBe(1);
+    expect(fsMock.__helpers.getOpenCalls()).toBe(0);
+  });
+
+  test("moves a folder with the native move API and maps every child URI", async () => {
+    fsMock.__helpers.addFile(`${SRC}/index.ts`, "index");
+    fsMock.__helpers.addChildDirectory(SRC, "nested");
+    fsMock.__helpers.addFile(`${SRC}/nested/util.ts`, "util");
+
+    const result = await renameWorkspaceEntry(
+      { uri: SRC, name: "src", isDirectory: true },
+      ROOT,
+      "src-renamed",
+    );
+
+    expect(result).toEqual({
+      uri: `${ROOT}/src-renamed`,
+      name: "src-renamed",
+      uriMap: {
+        [SRC]: `${ROOT}/src-renamed`,
+        [`${SRC}/index.ts`]: `${ROOT}/src-renamed/index.ts`,
+        [`${SRC}/nested`]: `${ROOT}/src-renamed/nested`,
+        [`${SRC}/nested/util.ts`]: `${ROOT}/src-renamed/nested/util.ts`,
+      },
+    });
+    expect(fsMock.__helpers.hasDirectory(SRC)).toBe(false);
+    expect(fsMock.__helpers.readText(`${ROOT}/src-renamed/index.ts`)).toBe("index");
+    expect(fsMock.__helpers.readText(`${ROOT}/src-renamed/nested/util.ts`)).toBe(
+      "util",
+    );
+    expect(fsMock.__helpers.getMoveCalls()).toBe(1);
+    expect(fsMock.__helpers.getOpenCalls()).toBe(0);
+  });
+
+  test("keeps the copied destination if deleting the fallback source fails partially", async () => {
+    const contentRoot = "content://provider/workspace";
+    const contentSource = `${contentRoot}/src`;
+    const contentDestination = `${contentRoot}/dest`;
+    fsMock.__helpers.addDirectory(contentRoot);
+    fsMock.__helpers.addDirectory(contentSource);
+    fsMock.__helpers.addDirectory(contentDestination);
+    fsMock.__helpers.addChildDirectory(contentSource, "nested");
+    fsMock.__helpers.addFile(`${contentSource}/index.ts`, "index");
+    fsMock.__helpers.addFile(`${contentSource}/nested/util.ts`, "util");
+    fsMock.__helpers.failDeleteAfterPartial(contentSource);
+
+    await expect(
+      moveWorkspaceEntry(
+        { uri: contentSource, name: "src", isDirectory: true },
+        contentDestination,
+        "src-moved",
+      ),
+    ).rejects.toThrow(
+      'Could not move "src": Simulated partial delete failure',
+    );
+
+    expect(fsMock.__helpers.getOpenCalls()).toBeGreaterThan(0);
+    expect(fsMock.__helpers.hasDirectory(`${contentDestination}/src-moved`)).toBe(true);
+    expect(
+      fsMock.__helpers.readText(`${contentDestination}/src-moved/index.ts`),
+    ).toBe("index");
+    expect(
+      fsMock.__helpers.readText(`${contentDestination}/src-moved/nested/util.ts`),
+    ).toBe("util");
+  });
+
+  test("does not copy or delete files when a native move fails", async () => {
+    fsMock.__helpers.addFile(`${SRC}/main.ts`, "source");
+    fsMock.__helpers.failMove(`${SRC}/main.ts`);
+
+    await expect(
+      moveWorkspaceEntry(
+        { uri: `${SRC}/main.ts`, name: "main.ts", isDirectory: false },
+        DEST,
+        "main.ts",
+      ),
+    ).rejects.toThrow('Could not move "main.ts": Simulated move failure');
+
+    expect(fsMock.__helpers.hasFile(`${SRC}/main.ts`)).toBe(true);
+    expect(fsMock.__helpers.hasFile(`${DEST}/main.ts`)).toBe(false);
+    expect(fsMock.__helpers.getMoveCalls()).toBe(1);
+    expect(fsMock.__helpers.getOpenCalls()).toBe(0);
   });
 
   test("deletes files and folders recursively", async () => {
