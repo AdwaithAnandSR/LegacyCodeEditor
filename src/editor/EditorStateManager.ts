@@ -699,6 +699,10 @@ export class EditorStateManager {
 
   constructor() {
     this.engine = createEditorEngine();
+    // Keep the Nitro object out of Object.keys()/for...in traversal. React
+    // Native's dev render logger diffs props by walking enumerable fields, and
+    // reading getters on a disposed HybridEditorEngine throws.
+    Object.defineProperty(this, "engine", { enumerable: false });
     this.engine.tabSize = INDENT_WIDTH;
     this.engine.loadContent("");
     this.invalidateLineCache();

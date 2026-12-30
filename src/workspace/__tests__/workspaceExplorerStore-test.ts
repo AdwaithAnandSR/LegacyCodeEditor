@@ -4,6 +4,10 @@ import {
 } from "../workspaceExplorerStore";
 import type { WorkspaceEntry, WorkspaceFolder } from "../workspaceFiles";
 
+jest.mock("../../editor/EditorStateManager", () => ({
+  EditorStateManager: class MockEditorStateManager {},
+}));
+
 const ROOT: WorkspaceFolder = {
   uri: "content://tree/primary%3AProject",
   name: "Project",
@@ -39,6 +43,32 @@ function makeDeps(
     readFolders: jest.fn(() => []),
     writeFolders: jest.fn(),
     clearFolders: jest.fn(),
+    pickFiles: jest.fn(async () => []),
+    copyEntry: jest.fn(async (_source, _destination, name) => ({
+      uri: `copy:///${name}`,
+      name,
+      uriMap: {},
+    })),
+    moveEntry: jest.fn(async (_source, _destination, name) => ({
+      uri: `move:///${name}`,
+      name,
+      uriMap: {},
+    })),
+    renameEntry: jest.fn(async (source, _parent, name) => ({
+      uri: `${source.uri}-renamed`,
+      name,
+      uriMap: { [source.uri]: `${source.uri}-renamed` },
+    })),
+    deleteEntry: jest.fn(async () => undefined),
+    insertFiles: jest.fn(async (_destination, files) =>
+      files.map((file) => ({
+        uri: `${file.uri}-inserted`,
+        name: file.name,
+        uriMap: { [file.uri]: `${file.uri}-inserted` },
+      })),
+    ),
+    updateDocumentPaths: jest.fn(),
+    detachDocumentsUnder: jest.fn(),
     ...overrides,
   };
 }
@@ -744,5 +774,282 @@ describe("workspace explorer cleanup and stale requests", () => {
 
     store.getState().clearError();
     expect(store.getState().error).toBeNull();
+  });
+});
+
+describe("workspace explorer context actions", () => {
+  test("renames the display name of a workspace root folder", async () => {
+    const deps = makeDeps();
+    const store = await setupChosenFolder(deps, [fileEntry("main.ts")]);
+
+    store.getState().renameFolder(ROOT.uri, "  New Name  ");
+
+    expect(store.getState().folders).toEqual([{ ...ROOT, name: "New Name" }]);
+    expect(deps.writeFolders).toHaveBeenLastCalledWith([
+      { ...ROOT, name: "New Name" },
+    ]);
+    expect(store.getState().notice).toBe('Renamed folder to "New Name".');
+
+    store.getState().renameFolder(ROOT.uri, "bad/name");
+    expect(store.getState().error).toContain("slashes");
+    expect(store.getState().folders[0].name).toBe("New Name");
+  });
+
+  test("renames an entry, updates open document paths, and refreshes", async () => {
+    const deps = makeDeps();
+    const main = fileEntry("main.ts");
+    jest.mocked(deps.listDirectory).mockImplementation(async (uri) =>
+      uri === ROOT.uri ? [main] : [],
+    );
+    const store = await setupChosenFolder(deps, [main]);
+    const renamedUri = `${ROOT.uri}/file/renamed.ts`;
+    jest.mocked(deps.renameEntry).mockResolvedValue({
+      uri: renamedUri,
+      name: "renamed.ts",
+      uriMap: { [main.uri]: renamedUri },
+    });
+
+    await store.getState().renameEntry(main, "renamed.ts");
+
+    expect(deps.renameEntry).toHaveBeenCalledWith(main, ROOT.uri, "renamed.ts");
+    expect(deps.updateDocumentPaths).toHaveBeenCalledWith([
+      { from: main.uri, to: renamedUri, title: "renamed.ts" },
+    ]);
+    expect(store.getState().busy).toBe(false);
+    expect(store.getState().notice).toBe('Renamed "main.ts" to "renamed.ts".');
+    expect(deps.listDirectory).toHaveBeenCalledWith(ROOT.uri);
+  });
+
+  test("reports rename failures and rejects invalid names without touching files", async () => {
+    const deps = makeDeps();
+    const main = fileEntry("main.ts");
+    const store = await setupChosenFolder(deps, [main]);
+
+    await store.getState().renameEntry(main, "  ");
+    expect(store.getState().error).toBe("Name cannot be empty.");
+    expect(deps.renameEntry).not.toHaveBeenCalled();
+
+    jest.mocked(deps.renameEntry).mockRejectedValue(new Error("Permission denied"));
+    await store.getState().renameEntry(main, "other.ts");
+    expect(store.getState()).toMatchObject({
+      busy: false,
+      error: "Permission denied",
+      notice: null,
+    });
+  });
+
+  test("deletes an entry, detaches its open documents, and clears stale clipboard", async () => {
+    const deps = makeDeps();
+    const main = fileEntry("main.ts");
+    const src = dirEntry("src");
+    const store = await setupChosenFolder(deps, [main, src]);
+    store.getState().copyEntry(main);
+
+    await store.getState().deleteEntry(main);
+
+    expect(deps.deleteEntry).toHaveBeenCalledWith(main.uri, false, "file");
+    expect(deps.detachDocumentsUnder).toHaveBeenCalledWith(main.uri);
+    expect(store.getState().clipboard).toBeNull();
+    expect(store.getState()).toMatchObject({
+      busy: false,
+      notice: 'Deleted "main.ts".',
+      error: null,
+    });
+  });
+
+  test("inserts picked files into a folder", async () => {
+    const deps = makeDeps();
+    const store = await setupChosenFolder(deps, []);
+    const picked = {
+      uri: "content://picked/notes.md",
+      name: "notes.md",
+      mimeType: "text/markdown",
+    };
+    jest.mocked(deps.pickFiles).mockResolvedValue([picked]);
+    const inserted = {
+      uri: `${ROOT.uri}/document/notes.md`,
+      name: "notes.md",
+      uriMap: { [picked.uri]: `${ROOT.uri}/document/notes.md` },
+    };
+    jest.mocked(deps.insertFiles).mockResolvedValue([inserted]);
+
+    await store.getState().insertFiles(ROOT.uri);
+
+    expect(deps.pickFiles).toHaveBeenCalledTimes(1);
+    expect(deps.insertFiles).toHaveBeenCalledWith(ROOT.uri, [picked]);
+    expect(store.getState()).toMatchObject({
+      busy: false,
+      error: null,
+      notice: "Inserted 1 file.",
+    });
+  });
+
+  test("canceling the insert file picker leaves the explorer quiet", async () => {
+    const deps = makeDeps();
+    const store = await setupChosenFolder(deps, []);
+    jest.mocked(deps.pickFiles).mockResolvedValue([]);
+
+    await store.getState().insertFiles(ROOT.uri);
+
+    expect(deps.insertFiles).not.toHaveBeenCalled();
+    expect(store.getState()).toMatchObject({
+      busy: false,
+      error: null,
+      notice: null,
+    });
+  });
+
+  test("copies a file into the same folder with a unique name", async () => {
+    const deps = makeDeps();
+    const main = fileEntry("main.ts");
+    jest.mocked(deps.listDirectory).mockImplementation(async (uri) =>
+      uri === ROOT.uri ? [main] : [],
+    );
+    const store = await setupChosenFolder(deps, [main]);
+    const copiedUri = `${ROOT.uri}/file/main (1).ts`;
+    jest.mocked(deps.copyEntry).mockResolvedValue({
+      uri: copiedUri,
+      name: "main (1).ts",
+      uriMap: { [main.uri]: copiedUri },
+    });
+
+    store.getState().copyEntry(main);
+    expect(store.getState().clipboard).toEqual({
+      mode: "copy",
+      uri: main.uri,
+      name: "main.ts",
+      isDirectory: false,
+    });
+
+    await store.getState().pasteEntry(ROOT.uri);
+
+    expect(deps.copyEntry).toHaveBeenCalledWith(main, ROOT.uri, "main (1).ts");
+    expect(deps.updateDocumentPaths).not.toHaveBeenCalled();
+    expect(store.getState().clipboard?.mode).toBe("copy");
+    expect(store.getState()).toMatchObject({
+      busy: false,
+      notice: 'Copied "main.ts" as "main (1).ts".',
+      error: null,
+    });
+  });
+
+  test("cuts a file into another folder, updates document paths, and clears clipboard", async () => {
+    const deps = makeDeps();
+    const main = fileEntry("main.ts", ROOT.uri);
+    const store = await setupChosenFolder(deps, [main]);
+    jest.mocked(deps.listDirectory).mockImplementation(async (uri) => {
+      if (uri === ROOT.uri) return [main];
+      if (uri === OTHER_ROOT.uri) return [];
+      return [];
+    });
+    jest.mocked(deps.pickFolder).mockResolvedValue(OTHER_ROOT);
+    await store.getState().chooseFolder();
+    const movedUri = `${OTHER_ROOT.uri}/file/main.ts`;
+    jest.mocked(deps.moveEntry).mockResolvedValue({
+      uri: movedUri,
+      name: "main.ts",
+      uriMap: { [main.uri]: movedUri },
+    });
+
+    store.getState().cutEntry(main);
+    await store.getState().pasteEntry(OTHER_ROOT.uri);
+
+    expect(deps.moveEntry).toHaveBeenCalledWith(main, OTHER_ROOT.uri, "main.ts");
+    expect(deps.updateDocumentPaths).toHaveBeenCalledWith([
+      { from: main.uri, to: movedUri, title: "main.ts" },
+    ]);
+    expect(store.getState().clipboard).toBeNull();
+    expect(store.getState().notice).toBe('Moved "main.ts".');
+  });
+
+  test("does not move an item into the folder it is already in", async () => {
+    const deps = makeDeps();
+    const main = fileEntry("main.ts");
+    const store = await setupChosenFolder(deps, [main]);
+
+    store.getState().cutEntry(main);
+    await store.getState().pasteEntry(ROOT.uri);
+
+    expect(deps.moveEntry).not.toHaveBeenCalled();
+    expect(store.getState().notice).toBe('"main.ts" is already in this folder.');
+    expect(store.getState().clipboard?.mode).toBe("cut");
+  });
+
+  test("refuses to paste a folder into itself or a descendant", async () => {
+    const deps = makeDeps();
+    const src = dirEntry("src");
+    const store = await setupChosenFolder(deps, [src]);
+
+    store.getState().copyFolder(ROOT);
+    await store.getState().pasteEntry(ROOT.uri);
+    expect(store.getState().error).toContain("into itself");
+    expect(deps.copyEntry).not.toHaveBeenCalled();
+
+    await store.getState().pasteEntry(src.uri);
+    expect(store.getState().error).toContain("into itself");
+    expect(deps.copyEntry).not.toHaveBeenCalled();
+  });
+
+  test("cutting a workspace root into another root removes the old root from the workspace", async () => {
+    const deps = makeDeps();
+    jest.mocked(deps.listDirectory).mockImplementation(async (uri) => {
+      if (uri === ROOT.uri) return [fileEntry("main.ts")];
+      if (uri === OTHER_ROOT.uri) return [];
+      return [];
+    });
+    jest.mocked(deps.pickFolder)
+      .mockResolvedValueOnce(ROOT)
+      .mockResolvedValueOnce(OTHER_ROOT);
+    const store = createWorkspaceExplorerStore(deps);
+    await store.getState().chooseFolder();
+    await store.getState().chooseFolder();
+    const movedUri = `${OTHER_ROOT.uri}/dir/Project`;
+    jest.mocked(deps.moveEntry).mockResolvedValue({
+      uri: movedUri,
+      name: "Project",
+      uriMap: {
+        [ROOT.uri]: movedUri,
+        [`${ROOT.uri}/file/main.ts`]: `${movedUri}/document/main.ts`,
+      },
+    });
+
+    store.getState().cutFolder(ROOT);
+    expect(store.getState().clipboard?.rootFolderUri).toBe(ROOT.uri);
+
+    await store.getState().pasteEntry(OTHER_ROOT.uri);
+
+    expect(deps.moveEntry).toHaveBeenCalledWith(
+      { uri: ROOT.uri, name: ROOT.name, isDirectory: true },
+      OTHER_ROOT.uri,
+      "Project",
+    );
+    expect(deps.writeFolders).toHaveBeenLastCalledWith([OTHER_ROOT]);
+    expect(store.getState().folders).toEqual([OTHER_ROOT]);
+    expect(deps.updateDocumentPaths).toHaveBeenCalledWith([
+      { from: ROOT.uri, to: movedUri, title: undefined },
+      {
+        from: `${ROOT.uri}/file/main.ts`,
+        to: `${movedUri}/document/main.ts`,
+        title: undefined,
+      },
+    ]);
+    expect(store.getState().clipboard).toBeNull();
+  });
+
+  test("keeps the clipboard and reports errors when a paste fails", async () => {
+    const deps = makeDeps();
+    const main = fileEntry("main.ts");
+    const store = await setupChosenFolder(deps, [main]);
+    store.getState().copyEntry(main);
+    jest.mocked(deps.copyEntry).mockRejectedValue(new Error("Disk full"));
+
+    await store.getState().pasteEntry(ROOT.uri);
+
+    expect(store.getState()).toMatchObject({
+      busy: false,
+      error: "Disk full",
+      notice: null,
+    });
+    expect(store.getState().clipboard?.uri).toBe(main.uri);
   });
 });

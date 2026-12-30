@@ -16,6 +16,9 @@ export interface SaveNameModalProps {
   visible: boolean;
   title: string;
   initialName: string;
+  label?: string;
+  hint?: string;
+  placeholder?: string;
   confirmLabel?: string;
   submitting?: boolean;
   onCancel: () => void;
@@ -26,6 +29,9 @@ export function SaveNameModal({
   visible,
   title,
   initialName,
+  label = "File name",
+  hint = "Files are saved in the app's documents folder. Use Export / Share to send a copy to another app or location.",
+  placeholder = "untitled",
   confirmLabel = "Save",
   submitting = false,
   onCancel,
@@ -68,7 +74,7 @@ export function SaveNameModal({
         <Pressable style={styles.backdrop} onPress={handleCancel}>
           <Pressable style={styles.dialog} onPress={(event) => event.stopPropagation()}>
             <Text style={styles.title}>{title}</Text>
-            <Text style={styles.label}>File name</Text>
+            <Text style={styles.label}>{label}</Text>
             <TextInput
               ref={inputRef}
               style={styles.input}
@@ -80,14 +86,11 @@ export function SaveNameModal({
               selectTextOnFocus
               returnKeyType="done"
               onSubmitEditing={handleSubmit}
-              placeholder="untitled"
+              placeholder={placeholder}
               placeholderTextColor="#6B6B6B"
-              accessibilityLabel="File name"
+              accessibilityLabel={label}
             />
-            <Text style={styles.hint}>
-              Files are saved in the app&apos;s documents folder. Use Export / Share to send a
-              copy to another app or location.
-            </Text>
+            <Text style={styles.hint}>{hint}</Text>
             <View style={styles.actions}>
               <Pressable
                 style={[styles.button, styles.secondaryButton]}

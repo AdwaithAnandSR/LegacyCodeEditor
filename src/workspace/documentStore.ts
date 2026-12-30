@@ -60,6 +60,12 @@ export interface DocumentMetadataUpdate {
   canWrite?: boolean;
 }
 
+export interface DocumentPathChange {
+  from: string;
+  to: string;
+  title?: string;
+}
+
 export interface DocumentEnginePreferences {
   insertSpaces?: boolean;
   lineEnding?: LineEnding;
@@ -80,9 +86,21 @@ export interface DocumentStoreState {
   setActiveDocument: (id: string) => void;
   closeDocument: (id: string) => boolean;
   markDocumentSaved: (id: string, updates?: DocumentMetadataUpdate) => void;
+  updateDocumentPaths: (changes: DocumentPathChange[]) => void;
+  detachDocumentsUnder: (uri: string) => void;
   setDocumentLanguage: (id: string, language: SyntaxLanguage) => void;
   applyPreferences: (preferences: DocumentEnginePreferences) => void;
   disposeAll: () => void;
+}
+
+function isDocumentUriWithin(uri: string, parent: string): boolean {
+  if (uri === parent) return true;
+  const base = parent.replace(/\/+$/, "");
+  return (
+    uri.startsWith(`${base}/`) ||
+    uri.startsWith(`${base}%2F`) ||
+    uri.startsWith(`${base}%2f`)
+  );
 }
 
 export interface DocumentStore extends StoreApi<DocumentStoreState> {
@@ -256,6 +274,53 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
               : candidate,
           ),
         }));
+      },
+
+      updateDocumentPaths: (changes) => {
+        if (changes.length === 0) return;
+        const byFrom = new Map<string, DocumentPathChange>();
+        for (const change of changes) {
+          byFrom.set(change.from, change);
+        }
+
+        let changed = false;
+        const documents = get().documents.map((doc) => {
+          if (!doc.uri) return doc;
+          const change = byFrom.get(doc.uri);
+          if (!change) return doc;
+          changed = true;
+          const nextTitle = change.title ?? doc.title;
+          const nextLanguage =
+            change.title !== undefined
+              ? detectLanguageFromFilename(change.title)
+              : doc.language;
+          if (nextLanguage !== doc.language) {
+            doc.stateManager.setLanguage(nextLanguage);
+          }
+          return {
+            ...doc,
+            title: nextTitle,
+            uri: change.to,
+            language: nextLanguage,
+          };
+        });
+        if (changed) set({ documents });
+      },
+
+      detachDocumentsUnder: (uri) => {
+        let changed = false;
+        const documents = get().documents.map((doc) => {
+          if (!doc.uri || !isDocumentUriWithin(doc.uri, uri)) return doc;
+          changed = true;
+          return {
+            ...doc,
+            uri: null,
+            canWrite: true,
+            isDirty: true,
+            forceDirty: true,
+          };
+        });
+        if (changed) set({ documents });
       },
 
       setDocumentLanguage: (id, language) => {

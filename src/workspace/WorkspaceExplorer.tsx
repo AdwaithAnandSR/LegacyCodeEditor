@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
   Pressable,
   StyleSheet,
@@ -15,6 +16,8 @@ import {
 } from "expo-router/drawer";
 import { KeyboardController } from "react-native-keyboard-controller";
 
+import { ActionSheetModal, type ActionSheetItem } from "./ActionSheetModal";
+import { SaveNameModal } from "./SaveNameModal";
 import {
   documentStore,
   useDocumentStore,
@@ -22,11 +25,20 @@ import {
 } from "./documentStore";
 import { getErrorMessage, readTextDocumentContent } from "./fileService";
 import { workspaceExplorerStore, useWorkspaceExplorerStore } from "./workspaceExplorerStore";
-import type { WorkspaceEntry } from "./workspaceFiles";
+import {
+  isWorkspaceUriWithin,
+  type WorkspaceEntry,
+  type WorkspaceFolder,
+} from "./workspaceFiles";
 import { flattenWorkspaceTree, type WorkspaceTreeRow } from "./workspaceTree";
 
 const ROW_BASE_PADDING = 8;
 const TREE_INDENT = 14;
+const LONG_PRESS_DELAY = 400;
+
+type ExplorerMenuTarget =
+  | { kind: "root"; folder: WorkspaceFolder }
+  | { kind: "entry"; entry: WorkspaceEntry };
 
 function fileBadge(name: string): { label: string; color: string } {
   const lower = name.toLowerCase();
@@ -51,12 +63,15 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
   const refreshing = useWorkspaceExplorerStore((state) => state.refreshing);
   const storeError = useWorkspaceExplorerStore((state) => state.error);
   const notice = useWorkspaceExplorerStore((state) => state.notice);
+  const clipboard = useWorkspaceExplorerStore((state) => state.clipboard);
 
   const documents = useDocumentStore((state) => state.documents);
   const activeId = useDocumentStore((state) => state.activeId);
 
   const [openingUri, setOpeningUri] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
+  const [menuTarget, setMenuTarget] = useState<ExplorerMenuTarget | null>(null);
+  const [renameTarget, setRenameTarget] = useState<ExplorerMenuTarget | null>(null);
 
   useEffect(() => {
     void workspaceExplorerStore.getState().initialize();
@@ -157,6 +172,66 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     workspaceExplorerStore.getState().clearNotice();
   }, []);
 
+  const closeMenu = useCallback(() => {
+    setMenuTarget(null);
+  }, []);
+
+  const openFolderMenu = useCallback((folder: WorkspaceFolder) => {
+    setMenuTarget({ kind: "root", folder });
+  }, []);
+
+  const openEntryMenu = useCallback((entry: WorkspaceEntry) => {
+    setMenuTarget({ kind: "entry", entry });
+  }, []);
+
+  const canPasteInto = useCallback(
+    (targetUri: string) => {
+      if (!clipboard) return false;
+      if (!clipboard.isDirectory) return true;
+      return !isWorkspaceUriWithin(targetUri, clipboard.uri);
+    },
+    [clipboard],
+  );
+
+  const handleRenameRequest = useCallback((target: ExplorerMenuTarget) => {
+    setMenuTarget(null);
+    setRenameTarget(target);
+  }, []);
+
+  const handleRenameSubmit = useCallback(
+    (name: string) => {
+      const target = renameTarget;
+      setRenameTarget(null);
+      if (!target) return;
+      if (target.kind === "root") {
+        workspaceExplorerStore.getState().renameFolder(target.folder.uri, name);
+      } else {
+        void workspaceExplorerStore.getState().renameEntry(target.entry, name);
+      }
+    },
+    [renameTarget],
+  );
+
+  const handleDeleteRequest = useCallback((entry: WorkspaceEntry) => {
+    setMenuTarget(null);
+    Alert.alert(
+      entry.isDirectory ? "Delete folder?" : "Delete file?",
+      entry.isDirectory
+        ? `Delete "${entry.name}" and everything inside it? This cannot be undone.`
+        : `Delete "${entry.name}"? This cannot be undone.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete",
+          style: "destructive",
+          onPress: () => {
+            void workspaceExplorerStore.getState().deleteEntry(entry);
+          },
+        },
+      ],
+    );
+  }, []);
+
   const renderTreeRow = useCallback(
     ({ item }: ListRenderItemInfo<WorkspaceTreeRow>) => {
       const paddingLeft = ROW_BASE_PADDING + item.depth * TREE_INDENT;
@@ -164,42 +239,32 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
       if (item.kind === "root") {
         const expanded = collapsedRoots[item.folder.uri] !== true;
         return (
-          <View style={[styles.row, styles.rootRow, { paddingLeft }]}>
-            <Pressable
-              style={({ pressed }) => [
-                styles.rootToggle,
-                pressed && styles.rootTogglePressed,
-              ]}
-              onPress={() => handleToggleRoot(item.folder.uri)}
-              accessibilityRole="button"
-              accessibilityState={{ expanded }}
-              accessibilityLabel={`Folder ${item.folder.name}, ${
-                expanded ? "expanded" : "collapsed"
-              }`}
+          <Pressable
+            style={({ pressed }) => [
+              styles.row,
+              styles.rootRow,
+              { paddingLeft },
+              pressed && styles.rowPressed,
+            ]}
+            onPress={() => handleToggleRoot(item.folder.uri)}
+            onLongPress={() => openFolderMenu(item.folder)}
+            delayLongPress={LONG_PRESS_DELAY}
+            accessibilityRole="button"
+            accessibilityState={{ expanded }}
+            accessibilityHint="Long press for folder options"
+            accessibilityLabel={`Folder ${item.folder.name}, ${
+              expanded ? "expanded" : "collapsed"
+            }`}
+          >
+            <Text style={styles.rootChevron}>{expanded ? "▾" : "▸"}</Text>
+            <Text
+              style={styles.rootName}
+              numberOfLines={1}
+              ellipsizeMode="middle"
             >
-              <Text style={styles.rootChevron}>{expanded ? "▾" : "▸"}</Text>
-              <Text
-                style={styles.rootName}
-                numberOfLines={1}
-                ellipsizeMode="middle"
-              >
-                {item.folder.name}
-              </Text>
-            </Pressable>
-            <Pressable
-              style={[
-                styles.rootRemoveButton,
-                (busy || refreshing) && styles.disabled,
-              ]}
-              onPress={() => handleRemoveFolder(item.folder.uri)}
-              disabled={busy || refreshing}
-              hitSlop={8}
-              accessibilityRole="button"
-              accessibilityLabel={`Close folder ${item.folder.name}`}
-            >
-              <Text style={styles.rootRemoveLabel}>✕</Text>
-            </Pressable>
-          </View>
+              {item.folder.name}
+            </Text>
+          </Pressable>
         );
       }
 
@@ -243,8 +308,11 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
               pressed && styles.rowPressed,
             ]}
             onPress={() => handleToggleDirectory(entry.uri)}
+            onLongPress={() => openEntryMenu(entry)}
+            delayLongPress={LONG_PRESS_DELAY}
             accessibilityRole="button"
             accessibilityState={{ expanded }}
+            accessibilityHint="Long press for folder options"
             accessibilityLabel={`Folder ${entry.name}, ${expanded ? "expanded" : "collapsed"}`}
           >
             <View style={styles.chevronSlot}>
@@ -275,9 +343,12 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
             pressed && styles.rowPressed,
           ]}
           onPress={() => void handleOpenFile(entry)}
+          onLongPress={() => openEntryMenu(entry)}
+          delayLongPress={LONG_PRESS_DELAY}
           disabled={openingUri !== null}
           accessibilityRole="button"
           accessibilityState={{ selected: active }}
+          accessibilityHint="Long press for file options"
           accessibilityLabel={`${entry.name}${doc ? ", open" : ""}${
             doc?.isDirty ? ", unsaved changes" : ""
           }`}
@@ -305,23 +376,131 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     },
     [
       activeId,
-      busy,
       collapsedRoots,
       docsByUri,
       expandedDirs,
       handleOpenFile,
-      handleRemoveFolder,
       handleRetryDirectory,
       handleToggleDirectory,
       handleToggleRoot,
       loadingDirs,
+      openEntryMenu,
+      openFolderMenu,
       openingUri,
-      refreshing,
     ],
   );
 
   const initializingFolder = !initialized || initializing;
   const bannerMessage = openError ?? storeError;
+
+  const menuActions: ActionSheetItem[] = [];
+  if (menuTarget?.kind === "root") {
+    const folder = menuTarget.folder;
+    menuActions.push(
+      {
+        label: "Close Folder",
+        destructive: true,
+        onPress: () => {
+          closeMenu();
+          handleRemoveFolder(folder.uri);
+        },
+      },
+      {
+        label: "Rename",
+        onPress: () => handleRenameRequest({ kind: "root", folder }),
+      },
+      {
+        label: "Insert from Files…",
+        onPress: () => {
+          closeMenu();
+          void workspaceExplorerStore.getState().insertFiles(folder.uri);
+        },
+      },
+      {
+        label: "Copy Folder",
+        onPress: () => {
+          closeMenu();
+          workspaceExplorerStore.getState().copyFolder(folder);
+        },
+      },
+      {
+        label: "Cut Folder",
+        onPress: () => {
+          closeMenu();
+          workspaceExplorerStore.getState().cutFolder(folder);
+        },
+      },
+    );
+    if (canPasteInto(folder.uri)) {
+      menuActions.push({
+        label: "Paste Here",
+        onPress: () => {
+          closeMenu();
+          void workspaceExplorerStore.getState().pasteEntry(folder.uri);
+        },
+      });
+    }
+  } else if (menuTarget?.kind === "entry") {
+    const entry = menuTarget.entry;
+    if (!entry.isDirectory) {
+      menuActions.push({
+        label: "Open",
+        onPress: () => {
+          closeMenu();
+          void handleOpenFile(entry);
+        },
+      });
+    }
+    menuActions.push({
+      label: "Rename",
+      onPress: () => handleRenameRequest({ kind: "entry", entry }),
+    });
+    if (entry.isDirectory) {
+      menuActions.push({
+        label: "Insert from Files…",
+        onPress: () => {
+          closeMenu();
+          void workspaceExplorerStore.getState().insertFiles(entry.uri);
+        },
+      });
+    }
+    menuActions.push(
+      {
+        label: entry.isDirectory ? "Copy Folder" : "Copy File",
+        onPress: () => {
+          closeMenu();
+          workspaceExplorerStore.getState().copyEntry(entry);
+        },
+      },
+      {
+        label: entry.isDirectory ? "Cut Folder" : "Cut File",
+        onPress: () => {
+          closeMenu();
+          workspaceExplorerStore.getState().cutEntry(entry);
+        },
+      },
+    );
+    if (entry.isDirectory && canPasteInto(entry.uri)) {
+      menuActions.push({
+        label: "Paste Here",
+        onPress: () => {
+          closeMenu();
+          void workspaceExplorerStore.getState().pasteEntry(entry.uri);
+        },
+      });
+    }
+    menuActions.push({
+      label: entry.isDirectory ? "Delete Folder" : "Delete File",
+      destructive: true,
+      onPress: () => handleDeleteRequest(entry),
+    });
+  }
+
+  const menuTitle = menuTarget
+    ? menuTarget.kind === "root"
+      ? menuTarget.folder.name
+      : menuTarget.entry.name
+    : undefined;
 
   return (
     <SafeAreaView style={styles.container} edges={["top", "bottom"]}>
@@ -493,6 +672,46 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
           />
         </>
       )}
+
+      <ActionSheetModal
+        visible={menuTarget !== null}
+        title={menuTitle}
+        actions={menuActions}
+        onClose={closeMenu}
+      />
+
+      {renameTarget ? (
+        <SaveNameModal
+          key={
+            renameTarget.kind === "root"
+              ? `root:${renameTarget.folder.uri}`
+              : `entry:${renameTarget.entry.uri}`
+          }
+          visible
+          title={
+            renameTarget.kind === "root"
+              ? "Rename Workspace Folder"
+              : renameTarget.entry.isDirectory
+                ? "Rename Folder"
+                : "Rename File"
+          }
+          initialName={
+            renameTarget.kind === "root"
+              ? renameTarget.folder.name
+              : renameTarget.entry.name
+          }
+          confirmLabel="Rename"
+          label="New name"
+          hint={
+            renameTarget.kind === "root"
+              ? "This changes the name shown in the workspace."
+              : "Enter a new name for this item in the folder."
+          }
+          submitting={busy}
+          onCancel={() => setRenameTarget(null)}
+          onSubmit={handleRenameSubmit}
+        />
+      ) : null}
     </SafeAreaView>
   );
 }
@@ -663,16 +882,7 @@ const styles = StyleSheet.create({
   rootRow: {
     backgroundColor: "#2A2D2E",
     minHeight: 32,
-    paddingRight: 6,
-  },
-  rootToggle: {
-    flex: 1,
-    flexDirection: "row",
-    alignItems: "center",
-    alignSelf: "stretch",
-  },
-  rootTogglePressed: {
-    opacity: 0.7,
+    paddingRight: 10,
   },
   rootChevron: {
     width: 16,
@@ -686,17 +896,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "700",
     letterSpacing: 0.2,
-  },
-  rootRemoveButton: {
-    width: 24,
-    height: 24,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: 5,
-  },
-  rootRemoveLabel: {
-    color: "#9A9A9A",
-    fontSize: 11,
   },
   banner: {
     flexDirection: "row",

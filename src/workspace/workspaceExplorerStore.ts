@@ -1,19 +1,40 @@
 import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
 
+import { documentStore, type DocumentPathChange } from "./documentStore";
 import { getErrorMessage } from "./fileService";
 import {
+  copyWorkspaceEntry,
+  deleteWorkspaceEntry,
+  insertWorkspaceFiles,
   isWorkspaceFolderAccessible,
+  isWorkspaceUriWithin,
   listWorkspaceDirectory,
+  moveWorkspaceEntry,
+  pickWorkspaceFiles,
   pickWorkspaceFolder,
+  renameWorkspaceEntry,
+  uniqueWorkspaceEntryName,
+  validateEntryName,
+  type PickedWorkspaceFile,
   type WorkspaceEntry,
   type WorkspaceFolder,
+  type WorkspaceMutationResult,
 } from "./workspaceFiles";
 import {
   clearWorkspaceFolders,
   readWorkspaceFolders,
   writeWorkspaceFolders,
 } from "./workspaceFolderStorage";
+
+export interface WorkspaceClipboardEntry {
+  mode: "copy" | "cut";
+  uri: string;
+  name: string;
+  isDirectory: boolean;
+  /** Set when the clipped item is an open workspace root folder. */
+  rootFolderUri?: string;
+}
 
 export interface WorkspaceExplorerDependencies {
   pickFolder: () => Promise<WorkspaceFolder | null>;
@@ -22,6 +43,33 @@ export interface WorkspaceExplorerDependencies {
   readFolders: () => WorkspaceFolder[];
   writeFolders: (folders: WorkspaceFolder[]) => void;
   clearFolders: () => void;
+  pickFiles: () => Promise<PickedWorkspaceFile[]>;
+  copyEntry: (
+    source: WorkspaceEntry,
+    destinationDirectoryUri: string,
+    destinationName: string,
+  ) => Promise<WorkspaceMutationResult>;
+  moveEntry: (
+    source: WorkspaceEntry,
+    destinationDirectoryUri: string,
+    destinationName: string,
+  ) => Promise<WorkspaceMutationResult>;
+  renameEntry: (
+    source: WorkspaceEntry,
+    parentDirectoryUri: string,
+    newName: string,
+  ) => Promise<WorkspaceMutationResult>;
+  deleteEntry: (
+    uri: string,
+    isDirectory: boolean,
+    label?: string,
+  ) => Promise<void>;
+  insertFiles: (
+    destinationDirectoryUri: string,
+    files: PickedWorkspaceFile[],
+  ) => Promise<WorkspaceMutationResult[]>;
+  updateDocumentPaths: (changes: DocumentPathChange[]) => void;
+  detachDocumentsUnder: (uri: string) => void;
 }
 
 export interface WorkspaceExplorerState {
@@ -31,6 +79,7 @@ export interface WorkspaceExplorerState {
   collapsedRoots: Record<string, boolean>;
   loadingDirs: Record<string, boolean>;
   errorByDir: Record<string, string>;
+  clipboard: WorkspaceClipboardEntry | null;
   initialized: boolean;
   initializing: boolean;
   busy: boolean;
@@ -45,6 +94,16 @@ export interface WorkspaceExplorerState {
   toggleDirectory: (uri: string) => Promise<void>;
   reloadDirectory: (uri: string) => Promise<void>;
   refresh: () => Promise<void>;
+  renameFolder: (uri: string, newName: string) => void;
+  renameEntry: (entry: WorkspaceEntry, newName: string) => Promise<void>;
+  deleteEntry: (entry: WorkspaceEntry) => Promise<void>;
+  insertFiles: (directoryUri: string) => Promise<void>;
+  copyEntry: (entry: WorkspaceEntry) => void;
+  cutEntry: (entry: WorkspaceEntry) => void;
+  copyFolder: (folder: WorkspaceFolder) => void;
+  cutFolder: (folder: WorkspaceFolder) => void;
+  pasteEntry: (directoryUri: string) => Promise<void>;
+  clearClipboard: () => void;
   closeFolder: () => void;
   clearError: () => void;
   clearNotice: () => void;
@@ -58,9 +117,7 @@ function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
 }
 
 function isWithinFolder(uri: string, folderUri: string): boolean {
-  if (uri === folderUri) return true;
-  const prefix = folderUri.endsWith("/") ? folderUri : `${folderUri}/`;
-  return uri.startsWith(prefix);
+  return isWorkspaceUriWithin(uri, folderUri);
 }
 
 function hasFolderForUri(folders: WorkspaceFolder[], uri: string): boolean {
@@ -87,6 +144,47 @@ function pruneFolderEntries<T>(
   return changed ? next : record;
 }
 
+function pruneUriBranch<T>(
+  record: Record<string, T>,
+  removedUri: string,
+): Record<string, T> {
+  let changed = false;
+  const next: Record<string, T> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (isWithinFolder(key, removedUri)) {
+      changed = true;
+      continue;
+    }
+    next[key] = value;
+  }
+  return changed ? next : record;
+}
+
+function findParentUri(
+  state: Pick<WorkspaceExplorerState, "entriesByDir">,
+  entryUri: string,
+): string | null {
+  for (const [parentUri, entries] of Object.entries(state.entriesByDir)) {
+    if (entries.some((entry) => entry.uri === entryUri)) {
+      return parentUri;
+    }
+  }
+  return null;
+}
+
+function buildDocumentChanges(
+  uriMap: Record<string, string>,
+  sourceUri: string,
+  sourceIsDirectory: boolean,
+  newName: string,
+): DocumentPathChange[] {
+  return Object.entries(uriMap).map(([from, to]) => ({
+    from,
+    to,
+    title: from === sourceUri && !sourceIsDirectory ? newName : undefined,
+  }));
+}
+
 const defaultDependencies: WorkspaceExplorerDependencies = {
   pickFolder: pickWorkspaceFolder,
   listDirectory: listWorkspaceDirectory,
@@ -94,6 +192,14 @@ const defaultDependencies: WorkspaceExplorerDependencies = {
   readFolders: () => readWorkspaceFolders(),
   writeFolders: (folders) => writeWorkspaceFolders(folders),
   clearFolders: () => clearWorkspaceFolders(),
+  pickFiles: pickWorkspaceFiles,
+  copyEntry: copyWorkspaceEntry,
+  moveEntry: moveWorkspaceEntry,
+  renameEntry: renameWorkspaceEntry,
+  deleteEntry: deleteWorkspaceEntry,
+  insertFiles: insertWorkspaceFiles,
+  updateDocumentPaths: (changes) => documentStore.getState().updateDocumentPaths(changes),
+  detachDocumentsUnder: (uri) => documentStore.getState().detachDocumentsUnder(uri),
 };
 
 export function createWorkspaceExplorerStore(
@@ -149,6 +255,58 @@ export function createWorkspaceExplorerStore(
       }
     };
 
+    const dropFolderState = (uri: string) => {
+      const state = get();
+      if (!state.folders.some((folder) => folder.uri === uri)) return;
+
+      const folders = state.folders.filter((folder) => folder.uri !== uri);
+      for (const key of Array.from(activeDirectoryRequests.keys())) {
+        if (isWithinFolder(key, uri) && !hasFolderForUri(folders, key)) {
+          activeDirectoryRequests.delete(key);
+        }
+      }
+
+      const entriesByDir = pruneFolderEntries(state.entriesByDir, uri, folders);
+      const expandedDirs = pruneFolderEntries(state.expandedDirs, uri, folders);
+      const loadingDirs = pruneFolderEntries(state.loadingDirs, uri, folders);
+      const errorByDir = pruneFolderEntries(state.errorByDir, uri, folders);
+      const collapsedRoots = omitKey(state.collapsedRoots, uri);
+
+      if (folders.length === 0) {
+        pickOperation += 1;
+        initOperation += 1;
+        refreshOperation += 1;
+        deps.clearFolders();
+      } else {
+        deps.writeFolders(folders);
+      }
+
+      const clipboard =
+        state.clipboard &&
+        isWithinFolder(state.clipboard.uri, uri) &&
+        !hasFolderForUri(folders, state.clipboard.uri)
+          ? null
+          : state.clipboard;
+
+      set({
+        folders,
+        entriesByDir,
+        expandedDirs,
+        collapsedRoots,
+        loadingDirs,
+        errorByDir,
+        clipboard,
+      });
+    };
+
+    const invalidateClipboardUnder = (uri: string) => {
+      const clipboard = get().clipboard;
+      if (!clipboard) return;
+      if (isWithinFolder(clipboard.uri, uri)) {
+        set({ clipboard: null });
+      }
+    };
+
     return {
       folders: [],
       entriesByDir: {},
@@ -156,6 +314,7 @@ export function createWorkspaceExplorerStore(
       collapsedRoots: {},
       loadingDirs: {},
       errorByDir: {},
+      clipboard: null,
       initialized: false,
       initializing: false,
       busy: false,
@@ -316,52 +475,321 @@ export function createWorkspaceExplorerStore(
         const state = get();
         if (state.busy || state.refreshing || state.initializing) return;
         if (!state.folders.some((folder) => folder.uri === uri)) return;
+        dropFolderState(uri);
+        set({ error: null, notice: null });
+      },
 
-        const folders = state.folders.filter((folder) => folder.uri !== uri);
-        for (const key of Array.from(activeDirectoryRequests.keys())) {
-          if (isWithinFolder(key, uri) && !hasFolderForUri(folders, key)) {
-            activeDirectoryRequests.delete(key);
-          }
+      renameFolder: (uri, rawName) => {
+        const state = get();
+        if (state.busy || state.refreshing || state.initializing) return;
+        const folder = state.folders.find((candidate) => candidate.uri === uri);
+        if (!folder) return;
+
+        let name: string;
+        try {
+          name = validateEntryName(rawName);
+        } catch (error) {
+          set({
+            error: getErrorMessage(error, "Could not rename the folder."),
+            notice: null,
+          });
+          return;
+        }
+        if (name === folder.name) {
+          set({ error: null });
+          return;
         }
 
-        const entriesByDir = pruneFolderEntries(
-          state.entriesByDir,
-          uri,
-          folders,
+        const folders = state.folders.map((candidate) =>
+          candidate.uri === uri ? { ...candidate, name } : candidate,
         );
-        const expandedDirs = pruneFolderEntries(
-          state.expandedDirs,
-          uri,
-          folders,
-        );
-        const loadingDirs = pruneFolderEntries(
-          state.loadingDirs,
-          uri,
-          folders,
-        );
-        const errorByDir = pruneFolderEntries(state.errorByDir, uri, folders);
-        const collapsedRoots = omitKey(state.collapsedRoots, uri);
-
-        if (folders.length === 0) {
-          pickOperation += 1;
-          initOperation += 1;
-          refreshOperation += 1;
-          deps.clearFolders();
-        } else {
-          deps.writeFolders(folders);
-        }
-
+        deps.writeFolders(folders);
         set({
           folders,
-          entriesByDir,
-          expandedDirs,
-          collapsedRoots,
-          loadingDirs,
-          errorByDir,
           error: null,
-          notice: null,
+          notice: `Renamed folder to "${name}".`,
         });
       },
+
+      renameEntry: async (entry, rawName) => {
+        const state = get();
+        if (state.busy || state.refreshing || state.initializing) return;
+        if (!hasFolderForUri(state.folders, entry.uri)) {
+          set({ error: "That item is no longer in the workspace.", notice: null });
+          return;
+        }
+
+        let name: string;
+        try {
+          name = validateEntryName(rawName);
+        } catch (error) {
+          set({
+            error: getErrorMessage(error, "Could not rename the item."),
+            notice: null,
+          });
+          return;
+        }
+        if (name === entry.name) {
+          set({ error: null });
+          return;
+        }
+
+        const parentUri = findParentUri(state, entry.uri);
+        if (!parentUri) {
+          set({
+            error: "Could not find the parent folder for this item.",
+            notice: null,
+          });
+          return;
+        }
+
+        set({ busy: true, error: null, notice: null });
+        try {
+          const result = await deps.renameEntry(entry, parentUri, name);
+          deps.updateDocumentPaths(
+            buildDocumentChanges(
+              result.uriMap,
+              entry.uri,
+              entry.isDirectory,
+              result.name,
+            ),
+          );
+          invalidateClipboardUnder(entry.uri);
+          set({ busy: false });
+          await get().refresh();
+          set({ notice: `Renamed "${entry.name}" to "${result.name}".` });
+        } catch (error) {
+          set({
+            busy: false,
+            error: getErrorMessage(error, `Could not rename "${entry.name}".`),
+            notice: null,
+          });
+        }
+      },
+
+      deleteEntry: async (entry) => {
+        const state = get();
+        if (state.busy || state.refreshing || state.initializing) return;
+        if (!hasFolderForUri(state.folders, entry.uri)) {
+          set({ error: "That item is no longer in the workspace.", notice: null });
+          return;
+        }
+
+        set({ busy: true, error: null, notice: null });
+        try {
+          await deps.deleteEntry(
+            entry.uri,
+            entry.isDirectory,
+            entry.isDirectory ? "folder" : "file",
+          );
+          deps.detachDocumentsUnder(entry.uri);
+          invalidateClipboardUnder(entry.uri);
+          set((current) => ({
+            entriesByDir: pruneUriBranch(current.entriesByDir, entry.uri),
+            expandedDirs: pruneUriBranch(current.expandedDirs, entry.uri),
+            loadingDirs: pruneUriBranch(current.loadingDirs, entry.uri),
+            errorByDir: pruneUriBranch(current.errorByDir, entry.uri),
+            busy: false,
+          }));
+          await get().refresh();
+          set({ notice: `Deleted "${entry.name}".` });
+        } catch (error) {
+          set({
+            busy: false,
+            error: getErrorMessage(error, `Could not delete "${entry.name}".`),
+            notice: null,
+          });
+        }
+      },
+
+      insertFiles: async (directoryUri) => {
+        const state = get();
+        if (state.busy || state.refreshing || state.initializing) return;
+        if (!hasFolderForUri(state.folders, directoryUri)) {
+          set({ error: "That folder is no longer available.", notice: null });
+          return;
+        }
+
+        set({ busy: true, error: null, notice: null });
+        try {
+          const files = await deps.pickFiles();
+          if (files.length === 0) {
+            set({ busy: false });
+            return;
+          }
+          if (!hasFolderForUri(get().folders, directoryUri)) {
+            set({ busy: false, notice: "That folder is no longer available." });
+            return;
+          }
+          const inserted = await deps.insertFiles(directoryUri, files);
+          set({ busy: false });
+          await get().refresh();
+          const count = inserted.length;
+          set({
+            notice:
+              count === 1 ? "Inserted 1 file." : `Inserted ${count} files.`,
+          });
+        } catch (error) {
+          set({
+            busy: false,
+            error: getErrorMessage(error, "Could not insert files."),
+            notice: null,
+          });
+        }
+      },
+
+      copyEntry: (entry) => {
+        set({
+          clipboard: {
+            mode: "copy",
+            uri: entry.uri,
+            name: entry.name,
+            isDirectory: entry.isDirectory,
+          },
+          error: null,
+          notice: `Copied "${entry.name}".`,
+        });
+      },
+
+      cutEntry: (entry) => {
+        set({
+          clipboard: {
+            mode: "cut",
+            uri: entry.uri,
+            name: entry.name,
+            isDirectory: entry.isDirectory,
+          },
+          error: null,
+          notice: `Cut "${entry.name}".`,
+        });
+      },
+
+      copyFolder: (folder) => {
+        set({
+          clipboard: {
+            mode: "copy",
+            uri: folder.uri,
+            name: folder.name,
+            isDirectory: true,
+            rootFolderUri: folder.uri,
+          },
+          error: null,
+          notice: `Copied "${folder.name}".`,
+        });
+      },
+
+      cutFolder: (folder) => {
+        set({
+          clipboard: {
+            mode: "cut",
+            uri: folder.uri,
+            name: folder.name,
+            isDirectory: true,
+            rootFolderUri: folder.uri,
+          },
+          error: null,
+          notice: `Cut "${folder.name}".`,
+        });
+      },
+
+      pasteEntry: async (directoryUri) => {
+        const state = get();
+        if (state.busy || state.refreshing || state.initializing) return;
+        const clipboard = state.clipboard;
+        if (!clipboard) return;
+        if (!hasFolderForUri(state.folders, directoryUri)) {
+          set({ error: "That folder is no longer available.", notice: null });
+          return;
+        }
+        if (clipboard.isDirectory && isWithinFolder(directoryUri, clipboard.uri)) {
+          set({
+            error: `Cannot ${clipboard.mode === "cut" ? "move" : "copy"} "${
+              clipboard.name
+            }" into itself.`,
+            notice: null,
+          });
+          return;
+        }
+
+        const parentUri = findParentUri(state, clipboard.uri);
+        if (clipboard.mode === "cut" && !clipboard.rootFolderUri && parentUri === directoryUri) {
+          set({
+            error: null,
+            notice: `"${clipboard.name}" is already in this folder.`,
+          });
+          return;
+        }
+
+        set({ busy: true, error: null, notice: null });
+        try {
+          const existing = await deps.listDirectory(directoryUri);
+          if (
+            clipboard.mode === "cut" &&
+            !clipboard.rootFolderUri &&
+            existing.some((entry) => entry.uri === clipboard.uri)
+          ) {
+            set({
+              busy: false,
+              error: null,
+              notice: `"${clipboard.name}" is already in this folder.`,
+            });
+            return;
+          }
+          const destinationName = uniqueWorkspaceEntryName(
+            existing.map((entry) => entry.name),
+            clipboard.name,
+            clipboard.isDirectory,
+          );
+          const source: WorkspaceEntry = {
+            uri: clipboard.uri,
+            name: clipboard.name,
+            isDirectory: clipboard.isDirectory,
+          };
+          const result =
+            clipboard.mode === "cut"
+              ? await deps.moveEntry(source, directoryUri, destinationName)
+              : await deps.copyEntry(source, directoryUri, destinationName);
+
+          if (clipboard.mode === "cut") {
+            deps.updateDocumentPaths(
+              buildDocumentChanges(
+                result.uriMap,
+                clipboard.uri,
+                clipboard.isDirectory,
+                result.name,
+              ),
+            );
+            if (clipboard.rootFolderUri) {
+              dropFolderState(clipboard.rootFolderUri);
+            }
+            set({ clipboard: null });
+          }
+
+          set({ busy: false });
+          await get().refresh();
+          const renamedSuffix =
+            result.name !== clipboard.name ? ` as "${result.name}"` : "";
+          set({
+            notice:
+              clipboard.mode === "cut"
+                ? `Moved "${clipboard.name}"${renamedSuffix}.`
+                : `Copied "${clipboard.name}"${renamedSuffix}.`,
+          });
+        } catch (error) {
+          set({
+            busy: false,
+            error: getErrorMessage(
+              error,
+              clipboard.mode === "cut"
+                ? `Could not move "${clipboard.name}".`
+                : `Could not copy "${clipboard.name}".`,
+            ),
+            notice: null,
+          });
+        }
+      },
+
+      clearClipboard: () => set({ clipboard: null }),
 
       toggleRoot: (uri) => {
         const state = get();
@@ -498,6 +926,7 @@ export function createWorkspaceExplorerStore(
           collapsedRoots: {},
           loadingDirs: {},
           errorByDir: {},
+          clipboard: null,
           initializing: false,
           busy: false,
           refreshing: false,

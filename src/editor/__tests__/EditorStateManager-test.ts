@@ -537,6 +537,16 @@ describe("EditorStateManager syntax cache and polling", () => {
   });
 });
 
+describe("EditorStateManager engine visibility", () => {
+  test("keeps the native engine out of enumerable prop traversal", () => {
+    const { manager, engine } = setup("abc");
+
+    expect(manager.engine).toBe(engine);
+    expect(Object.prototype.propertyIsEnumerable.call(manager, "engine")).toBe(false);
+    expect(Object.keys(manager)).not.toContain("engine");
+  });
+});
+
 describe("EditorStateManager scrollToCursor", () => {
   function setupScroll(content: string) {
     const { manager } = setup(content);

@@ -344,6 +344,101 @@ describe("document store dirty state, saving and language", () => {
   });
 });
 
+describe("document store path migrations", () => {
+  test("updates document URIs, titles, and languages after a rename or move", () => {
+    const { store, managers } = makeStore();
+    const renamedId = store.getState().openDocument({
+      name: "main.ts",
+      uri: "content://authority/document/primary%3AProject%2Fmain.ts",
+      content: "const x = 1;",
+    });
+    const movedId = store.getState().openDocument({
+      name: "util.ts",
+      uri: "content://authority/document/primary%3AProject%2Fsrc%2Futil.ts",
+      content: "export {};",
+    });
+    const untouchedId = store.getState().openDocument({
+      name: "other.ts",
+      uri: "content://authority/document/primary%3AOther%2Fother.ts",
+      content: "other",
+    });
+
+    store.getState().updateDocumentPaths([
+      {
+        from: "content://authority/document/primary%3AProject%2Fmain.ts",
+        to: "content://authority/document/primary%3AProject%2Fmain.json",
+        title: "main.json",
+      },
+      {
+        from: "content://authority/document/primary%3AProject%2Fsrc%2Futil.ts",
+        to: "content://authority/document/primary%3AOther%2Futil.ts",
+      },
+    ]);
+
+    const documents = store.getState().documents;
+    const renamed = documents.find((doc) => doc.id === renamedId)!;
+    const moved = documents.find((doc) => doc.id === movedId)!;
+    const untouched = documents.find((doc) => doc.id === untouchedId)!;
+
+    expect(renamed).toMatchObject({
+      title: "main.json",
+      language: "json",
+      uri: "content://authority/document/primary%3AProject%2Fmain.json",
+      isDirty: false,
+    });
+    expect(managers[0].language).toBe("json");
+
+    expect(moved).toMatchObject({
+      title: "util.ts",
+      language: "typescript",
+      uri: "content://authority/document/primary%3AOther%2Futil.ts",
+      isDirty: false,
+    });
+    expect(untouched).toMatchObject({
+      title: "other.ts",
+      uri: "content://authority/document/primary%3AOther%2Fother.ts",
+    });
+  });
+
+  test("detaches open documents under a deleted folder and marks them dirty", () => {
+    const { store } = makeStore();
+    const deletedId = store.getState().openDocument({
+      name: "main.ts",
+      uri: "content://authority/tree/primary%3AProject/document/primary%3AProject%2Fsrc%2Fmain.ts",
+      content: "const x = 1;",
+    });
+    const cleanupId = store.getState().openDocument({
+      name: "cleanup.ts",
+      uri: "content://authority/tree/primary%3AProject/document/primary%3AProject%2Fsrc%2Fcleanup.ts",
+      content: "export {};",
+    });
+    const outsideId = store.getState().openDocument({
+      name: "outside.ts",
+      uri: "content://authority/tree/primary%3AProject/document/primary%3AProject%2Fsrc2%2Foutside.ts",
+      content: "outside",
+    });
+
+    store.getState().detachDocumentsUnder(
+      "content://authority/tree/primary%3AProject/document/primary%3AProject%2Fsrc",
+    );
+
+    const documents = store.getState().documents;
+    for (const id of [deletedId, cleanupId]) {
+      expect(documents.find((doc) => doc.id === id)).toMatchObject({
+        uri: null,
+        canWrite: true,
+        isDirty: true,
+        forceDirty: true,
+      });
+    }
+    expect(documents.find((doc) => doc.id === outsideId)).toMatchObject({
+      uri: "content://authority/tree/primary%3AProject/document/primary%3AProject%2Fsrc2%2Foutside.ts",
+      isDirty: false,
+      forceDirty: false,
+    });
+  });
+});
+
 describe("document store tab switching and closing", () => {
   test("keeps separate manager instances per document when switching", () => {
     const { store, managers } = makeStore();
