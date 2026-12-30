@@ -3,6 +3,8 @@ import type { LineEnding, SyntaxLanguage } from "editor-engine";
 
 import {
   DEFAULT_EDITOR_PREFERENCES,
+  NOTICE_AUTO_DISMISS_MAX_SECONDS,
+  NOTICE_AUTO_DISMISS_MIN_SECONDS,
   clearEditorPreferences,
   defaultPreferenceStorage,
   readEditorPreferences,
@@ -12,7 +14,11 @@ import {
   type PreferenceStorage,
 } from "./preferencesStorage";
 
-export { DEFAULT_EDITOR_PREFERENCES };
+export {
+  DEFAULT_EDITOR_PREFERENCES,
+  NOTICE_AUTO_DISMISS_MAX_SECONDS,
+  NOTICE_AUTO_DISMISS_MIN_SECONDS,
+};
 export type { EditorPreferenceValues, KeyboardAccessoryBarMode };
 
 export interface EditorPreferencesState extends EditorPreferenceValues {
@@ -23,6 +29,7 @@ export interface EditorPreferencesState extends EditorPreferenceValues {
   setKeyboardAccessoryBarMode: (mode: KeyboardAccessoryBarMode) => void;
   setNoticeAnimationsEnabled: (enabled: boolean) => void;
   setNoticeAutoDismissEnabled: (enabled: boolean) => void;
+  setNoticeAutoDismissSeconds: (seconds: number) => void;
   resetPreferences: () => void;
 }
 
@@ -58,6 +65,21 @@ export function createEditorPreferencesStore(
     setNoticeAutoDismissEnabled: (enabled: boolean) => {
       saveEditorPreference(storage, "noticeAutoDismissEnabled", enabled);
       set({ noticeAutoDismissEnabled: enabled });
+    },
+    setNoticeAutoDismissSeconds: (seconds: number) => {
+      const rounded = Number.isFinite(seconds)
+        ? Math.round(seconds)
+        : DEFAULT_EDITOR_PREFERENCES.noticeAutoDismissSeconds;
+      const noticeAutoDismissSeconds = Math.min(
+        NOTICE_AUTO_DISMISS_MAX_SECONDS,
+        Math.max(NOTICE_AUTO_DISMISS_MIN_SECONDS, rounded),
+      );
+      saveEditorPreference(
+        storage,
+        "noticeAutoDismissSeconds",
+        noticeAutoDismissSeconds,
+      );
+      set({ noticeAutoDismissSeconds });
     },
     resetPreferences: () => {
       clearEditorPreferences(storage);

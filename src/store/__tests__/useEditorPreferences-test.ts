@@ -47,6 +47,7 @@ describe("editor preferences", () => {
     store.setKeyboardAccessoryBarMode("never");
     store.setNoticeAnimationsEnabled(false);
     store.setNoticeAutoDismissEnabled(false);
+    store.setNoticeAutoDismissSeconds(9);
 
     expect(useEditorPreferences.getState()).toMatchObject({
       directionalLockEnabled: false,
@@ -56,10 +57,21 @@ describe("editor preferences", () => {
       keyboardAccessoryBarMode: "never",
       noticeAnimationsEnabled: false,
       noticeAutoDismissEnabled: false,
+      noticeAutoDismissSeconds: 9,
     });
 
     useEditorPreferences.getState().resetPreferences();
     expect(useEditorPreferences.getState()).toMatchObject(DEFAULT_EDITOR_PREFERENCES);
+  });
+
+  test("clamps the notice auto-dismiss delay to the supported range", () => {
+    const store = useEditorPreferences.getState();
+    store.setNoticeAutoDismissSeconds(1);
+    expect(useEditorPreferences.getState().noticeAutoDismissSeconds).toBe(2);
+    store.setNoticeAutoDismissSeconds(40);
+    expect(useEditorPreferences.getState().noticeAutoDismissSeconds).toBe(12);
+    store.setNoticeAutoDismissSeconds(7.4);
+    expect(useEditorPreferences.getState().noticeAutoDismissSeconds).toBe(7);
   });
 
   test("restores persisted preferences into a new store instance", () => {
@@ -72,6 +84,7 @@ describe("editor preferences", () => {
     firstSession.getState().setKeyboardAccessoryBarMode("always");
     firstSession.getState().setNoticeAnimationsEnabled(false);
     firstSession.getState().setNoticeAutoDismissEnabled(false);
+    firstSession.getState().setNoticeAutoDismissSeconds(11);
 
     const secondSession = createEditorPreferencesStore(storage);
     expect(secondSession.getState()).toMatchObject({
@@ -82,6 +95,7 @@ describe("editor preferences", () => {
       keyboardAccessoryBarMode: "always",
       noticeAnimationsEnabled: false,
       noticeAutoDismissEnabled: false,
+      noticeAutoDismissSeconds: 11,
     });
 
     secondSession.getState().resetPreferences();
@@ -93,6 +107,7 @@ describe("editor preferences", () => {
     useEditorPreferences.getState().setInsertSpaces(false);
     useEditorPreferences.getState().setLineEnding("crlf");
     useEditorPreferences.getState().setNoticeAutoDismissEnabled(false);
+    useEditorPreferences.getState().setNoticeAutoDismissSeconds(8);
 
     const reloaded = createEditorPreferencesStore();
     expect(reloaded.getState()).toMatchObject({
@@ -103,6 +118,7 @@ describe("editor preferences", () => {
       keyboardAccessoryBarMode: "keyboard",
       noticeAnimationsEnabled: true,
       noticeAutoDismissEnabled: false,
+      noticeAutoDismissSeconds: 8,
     });
 
     useEditorPreferences.getState().resetPreferences();

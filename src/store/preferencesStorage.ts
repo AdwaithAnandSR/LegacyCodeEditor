@@ -3,6 +3,9 @@ import type { LineEnding, SyntaxLanguage } from "editor-engine";
 
 export type KeyboardAccessoryBarMode = "always" | "keyboard" | "never";
 
+export const NOTICE_AUTO_DISMISS_MIN_SECONDS = 2;
+export const NOTICE_AUTO_DISMISS_MAX_SECONDS = 12;
+
 export interface EditorPreferenceValues {
   directionalLockEnabled: boolean;
   insertSpaces: boolean;
@@ -11,6 +14,7 @@ export interface EditorPreferenceValues {
   keyboardAccessoryBarMode: KeyboardAccessoryBarMode;
   noticeAnimationsEnabled: boolean;
   noticeAutoDismissEnabled: boolean;
+  noticeAutoDismissSeconds: number;
 }
 
 export const DEFAULT_EDITOR_PREFERENCES: EditorPreferenceValues = {
@@ -21,6 +25,7 @@ export const DEFAULT_EDITOR_PREFERENCES: EditorPreferenceValues = {
   keyboardAccessoryBarMode: "keyboard",
   noticeAnimationsEnabled: true,
   noticeAutoDismissEnabled: true,
+  noticeAutoDismissSeconds: 5,
 };
 
 export const PREFERENCE_STORAGE_KEYS = {
@@ -31,6 +36,7 @@ export const PREFERENCE_STORAGE_KEYS = {
   keyboardAccessoryBarMode: "editor.keyboardAccessoryBarMode",
   noticeAnimationsEnabled: "editor.noticeAnimationsEnabled",
   noticeAutoDismissEnabled: "editor.noticeAutoDismissEnabled",
+  noticeAutoDismissSeconds: "editor.noticeAutoDismissSeconds",
 } as const satisfies Record<keyof EditorPreferenceValues, string>;
 
 export interface PreferenceStorage {
@@ -86,6 +92,25 @@ function readString(storage: PreferenceStorage, key: string): string | undefined
   }
 }
 
+function readNumber(
+  storage: PreferenceStorage,
+  key: string,
+  fallback: number,
+): number {
+  const raw = readString(storage, key);
+  if (raw === undefined) return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : fallback;
+}
+
+function isValidNoticeAutoDismissSeconds(value: number): boolean {
+  return (
+    Number.isInteger(value) &&
+    value >= NOTICE_AUTO_DISMISS_MIN_SECONDS &&
+    value <= NOTICE_AUTO_DISMISS_MAX_SECONDS
+  );
+}
+
 export function readEditorPreferences(
   storage: PreferenceStorage = defaultPreferenceStorage,
 ): EditorPreferenceValues {
@@ -97,6 +122,11 @@ export function readEditorPreferences(
   const keyboardAccessoryBarMode = readString(
     storage,
     PREFERENCE_STORAGE_KEYS.keyboardAccessoryBarMode,
+  );
+  const noticeAutoDismissSeconds = readNumber(
+    storage,
+    PREFERENCE_STORAGE_KEYS.noticeAutoDismissSeconds,
+    DEFAULT_EDITOR_PREFERENCES.noticeAutoDismissSeconds,
   );
 
   return {
@@ -129,6 +159,11 @@ export function readEditorPreferences(
       PREFERENCE_STORAGE_KEYS.noticeAutoDismissEnabled,
       DEFAULT_EDITOR_PREFERENCES.noticeAutoDismissEnabled,
     ),
+    noticeAutoDismissSeconds: isValidNoticeAutoDismissSeconds(
+      noticeAutoDismissSeconds,
+    )
+      ? noticeAutoDismissSeconds
+      : DEFAULT_EDITOR_PREFERENCES.noticeAutoDismissSeconds,
   };
 }
 
@@ -138,7 +173,9 @@ export function saveEditorPreference<K extends keyof EditorPreferenceValues>(
   value: EditorPreferenceValues[K],
 ): void {
   try {
-    storage.set(PREFERENCE_STORAGE_KEYS[key], value as boolean | string);
+    const storedValue =
+      typeof value === "number" ? String(value) : (value as boolean | string);
+    storage.set(PREFERENCE_STORAGE_KEYS[key], storedValue);
   } catch (error) {
     console.warn(`Failed to save editor preference "${key}"`, error);
   }

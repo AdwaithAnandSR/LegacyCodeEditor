@@ -45,6 +45,7 @@ describe("editor preference storage", () => {
     storage.set(PREFERENCE_STORAGE_KEYS.keyboardAccessoryBarMode, "never");
     storage.set(PREFERENCE_STORAGE_KEYS.noticeAnimationsEnabled, false);
     storage.set(PREFERENCE_STORAGE_KEYS.noticeAutoDismissEnabled, false);
+    storage.set(PREFERENCE_STORAGE_KEYS.noticeAutoDismissSeconds, "9");
 
     expect(readEditorPreferences(storage)).toEqual({
       directionalLockEnabled: false,
@@ -54,6 +55,7 @@ describe("editor preference storage", () => {
       keyboardAccessoryBarMode: "never",
       noticeAnimationsEnabled: false,
       noticeAutoDismissEnabled: false,
+      noticeAutoDismissSeconds: 9,
     });
   });
 
@@ -66,6 +68,7 @@ describe("editor preference storage", () => {
     storage.set(PREFERENCE_STORAGE_KEYS.keyboardAccessoryBarMode, "sometimes");
     storage.set(PREFERENCE_STORAGE_KEYS.noticeAnimationsEnabled, "not a boolean");
     storage.set(PREFERENCE_STORAGE_KEYS.noticeAutoDismissEnabled, false);
+    storage.set(PREFERENCE_STORAGE_KEYS.noticeAutoDismissSeconds, "99");
 
     expect(readEditorPreferences(storage)).toEqual({
       directionalLockEnabled: false,
@@ -75,6 +78,7 @@ describe("editor preference storage", () => {
       keyboardAccessoryBarMode: "keyboard",
       noticeAnimationsEnabled: true,
       noticeAutoDismissEnabled: false,
+      noticeAutoDismissSeconds: 5,
     });
   });
 
@@ -86,6 +90,7 @@ describe("editor preference storage", () => {
     saveEditorPreference(storage, "defaultLanguage", "typescript");
     saveEditorPreference(storage, "noticeAnimationsEnabled", false);
     saveEditorPreference(storage, "noticeAutoDismissEnabled", false);
+    saveEditorPreference(storage, "noticeAutoDismissSeconds", 8);
     expect(storage.values).toEqual(
       new Map<string, boolean | string>([
         [PREFERENCE_STORAGE_KEYS.insertSpaces, false],
@@ -93,6 +98,7 @@ describe("editor preference storage", () => {
         [PREFERENCE_STORAGE_KEYS.defaultLanguage, "typescript"],
         [PREFERENCE_STORAGE_KEYS.noticeAnimationsEnabled, false],
         [PREFERENCE_STORAGE_KEYS.noticeAutoDismissEnabled, false],
+        [PREFERENCE_STORAGE_KEYS.noticeAutoDismissSeconds, "8"],
       ]),
     );
 
