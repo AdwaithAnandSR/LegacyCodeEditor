@@ -215,7 +215,12 @@ function CollapsibleRegion({
     <Animated.View
       style={[styles.collapsibleRegion, animating && animatedHeightStyle]}
     >
-      <View onLayout={handleContentLayout}>{children()}</View>
+      <View
+        style={animating ? styles.collapsibleMeasure : undefined}
+        onLayout={handleContentLayout}
+      >
+        {children()}
+      </View>
     </Animated.View>
   );
 }
@@ -1312,6 +1317,12 @@ const styles = StyleSheet.create({
   },
   collapsibleRegion: {
     overflow: "hidden",
+  },
+  collapsibleMeasure: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
   },
   row: {
     minHeight: 34,
