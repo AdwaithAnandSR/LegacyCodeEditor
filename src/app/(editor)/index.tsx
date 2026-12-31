@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -143,24 +143,21 @@ export default function EditorScreen() {
     return () => clearTimeout(timer);
   }, [status]);
 
-  const handleNewDocument = useCallback(() => {
+  const handleNewDocument = () => {
     if (busy) return;
     void KeyboardController.dismiss();
     setStatus(null);
     createDocument();
-  }, [busy, createDocument]);
+  };
 
-  const handleSelectDocument = useCallback(
-    (id: string) => {
-      if (busy || id === activeId) return;
-      void KeyboardController.dismiss();
-      setStatus(null);
-      setActiveDocument(id);
-    },
-    [busy, activeId, setActiveDocument],
-  );
+  const handleSelectDocument = (id: string) => {
+    if (busy || id === activeId) return;
+    void KeyboardController.dismiss();
+    setStatus(null);
+    setActiveDocument(id);
+  };
 
-  const handleOpenFolder = useCallback(async () => {
+  const handleOpenFolder = async () => {
     if (busy) return;
     void KeyboardController.dismiss();
     setStatus(null);
@@ -176,17 +173,19 @@ export default function EditorScreen() {
       } else if (explorer.notice) {
         setStatus({ kind: "info", message: explorer.notice });
       }
-    } finally {
+    } catch (error) {
       setBusy(false);
+      throw error;
     }
-  }, [busy, navigation]);
+    setBusy(false);
+  };
 
-  const handleOpenDrawer = useCallback(() => {
+  const handleOpenDrawer = () => {
     void KeyboardController.dismiss();
     navigation.openDrawer();
-  }, [navigation]);
+  };
 
-  const handleOpenAppDocuments = useCallback(() => {
+  const handleOpenAppDocuments = () => {
     if (busy) return;
     void KeyboardController.dismiss();
     navigation.openDrawer();
@@ -200,38 +199,39 @@ export default function EditorScreen() {
           explorer.toggleRoot(appFolder.uri);
         }
       });
-  }, [busy, navigation]);
+  };
 
-  const handleOpen = useCallback(async () => {
+  const handleOpen = async () => {
     if (busy) return;
     void KeyboardController.dismiss();
     setBusy(true);
     try {
       const picked = await pickTextDocument();
-      if (!picked) return;
-      documentStore.getState().openDocument({
-        name: picked.name,
-        uri: picked.uri,
-        content: picked.content,
-        canWrite: picked.canWrite,
-      });
-      setStatus({
-        kind: "info",
-        message: picked.canWrite
-          ? `Opened ${picked.name} (${formatFileSize(picked.size)})`
-          : `Opened ${picked.name} (read-only; Save creates a copy)`,
-      });
+      if (picked) {
+        documentStore.getState().openDocument({
+          name: picked.name,
+          uri: picked.uri,
+          content: picked.content,
+          canWrite: picked.canWrite,
+        });
+        let message: string;
+        if (picked.canWrite) {
+          message = `Opened ${picked.name} (${formatFileSize(picked.size)})`;
+        } else {
+          message = `Opened ${picked.name} (read-only; Save creates a copy)`;
+        }
+        setStatus({ kind: "info", message });
+      }
     } catch (error) {
       setStatus({
         kind: "error",
         message: getErrorMessage(error, "Could not open the file."),
       });
-    } finally {
-      setBusy(false);
     }
-  }, [busy]);
+    setBusy(false);
+  };
 
-  const handleSave = useCallback(async () => {
+  const handleSave = async () => {
     if (busy || !activeDoc) return;
     if (!activeDoc.uri) {
       setSaveModal({
@@ -297,55 +297,52 @@ export default function EditorScreen() {
       } else {
         setStatus({ kind: "error", message });
       }
-    } finally {
-      setBusy(false);
     }
-  }, [busy, activeDoc, markDocumentSaved]);
+    setBusy(false);
+  };
 
-  const handleSaveName = useCallback(
-    async (name: string) => {
-      if (busy || !saveModal || !saveModalDoc) return;
-      const document = saveModalDoc;
-      const destination = saveModal.destination;
-      setBusy(true);
-      try {
-        const content = document.stateManager.getContent();
-        const saved =
-          destination.kind === "appDocuments"
-            ? await saveTextDocumentAs(name, content, document.language)
-            : await saveTextDocumentToDirectory(
-                destination.uri,
-                name,
-                content,
-                document.language,
-              );
-        const language = detectLanguageFromFilename(saved.name);
-        markDocumentSaved(document.id, {
-          title: saved.name,
-          uri: saved.uri,
-          language,
-          canWrite: true,
-        });
-        setSaveModal(null);
-        setLocationPickerVisible(false);
-        void workspaceExplorerStore.getState().refresh();
-        setStatus({
-          kind: "info",
-          message: `Saved ${saved.name} (${formatFileSize(saved.size)})`,
-        });
-      } catch (error) {
-        Alert.alert(
-          "Couldn't save file",
-          getErrorMessage(error, "Could not save the file."),
+  const handleSaveName = async (name: string) => {
+    if (busy || !saveModal || !saveModalDoc) return;
+    const document = saveModalDoc;
+    const destination = saveModal.destination;
+    setBusy(true);
+    try {
+      const content = document.stateManager.getContent();
+      let saved: Awaited<ReturnType<typeof saveTextDocumentAs>>;
+      if (destination.kind === "appDocuments") {
+        saved = await saveTextDocumentAs(name, content, document.language);
+      } else {
+        saved = await saveTextDocumentToDirectory(
+          destination.uri,
+          name,
+          content,
+          document.language,
         );
-      } finally {
-        setBusy(false);
       }
-    },
-    [busy, saveModal, saveModalDoc, markDocumentSaved],
-  );
+      const language = detectLanguageFromFilename(saved.name);
+      markDocumentSaved(document.id, {
+        title: saved.name,
+        uri: saved.uri,
+        language,
+        canWrite: true,
+      });
+      setSaveModal(null);
+      setLocationPickerVisible(false);
+      void workspaceExplorerStore.getState().refresh();
+      setStatus({
+        kind: "info",
+        message: `Saved ${saved.name} (${formatFileSize(saved.size)})`,
+      });
+    } catch (error) {
+      Alert.alert(
+        "Couldn't save file",
+        getErrorMessage(error, "Could not save the file."),
+      );
+    }
+    setBusy(false);
+  };
 
-  const handleExport = useCallback(async () => {
+  const handleExport = async () => {
     if (busy || !activeDoc) return;
     void KeyboardController.dismiss();
     setBusy(true);
@@ -358,60 +355,53 @@ export default function EditorScreen() {
         kind: "error",
         message: getErrorMessage(error, "Could not share the file."),
       });
-    } finally {
-      setBusy(false);
     }
-  }, [busy, activeDoc]);
+    setBusy(false);
+  };
 
-  const handleCloseDocument = useCallback(
-    (id: string) => {
-      const doc = documentStore.getState().documents.find((candidate) => candidate.id === id);
-      if (!doc) return;
-      const performClose = () => {
-        if (documentStore.getState().activeId === id) {
-          void KeyboardController.dismiss();
-          setStatus(null);
-        }
-        closeDocument(id);
-      };
-      if (doc.isDirty) {
-        Alert.alert(
-          "Unsaved changes",
-          `Discard changes to "${doc.title}"?`,
-          [
-            { text: "Cancel", style: "cancel" },
-            { text: "Discard", style: "destructive", onPress: performClose },
-          ],
-        );
-        return;
+  const handleCloseDocument = (id: string) => {
+    const doc = documentStore.getState().documents.find((candidate) => candidate.id === id);
+    if (!doc) return;
+    const performClose = () => {
+      if (documentStore.getState().activeId === id) {
+        void KeyboardController.dismiss();
+        setStatus(null);
       }
-      performClose();
-    },
-    [closeDocument],
-  );
+      closeDocument(id);
+    };
+    if (doc.isDirty) {
+      Alert.alert(
+        "Unsaved changes",
+        `Discard changes to "${doc.title}"?`,
+        [
+          { text: "Cancel", style: "cancel" },
+          { text: "Discard", style: "destructive", onPress: performClose },
+        ],
+      );
+      return;
+    }
+    performClose();
+  };
 
-  const handleSetLanguage = useCallback(
-    (language: SyntaxLanguage) => {
-      if (!activeDoc) return;
-      setDocumentLanguage(activeDoc.id, language);
-      setStatus({
-        kind: "info",
-        message: `Language set to ${languageDisplayName(language)}`,
-      });
-    },
-    [activeDoc, setDocumentLanguage],
-  );
+  const handleSetLanguage = (language: SyntaxLanguage) => {
+    if (!activeDoc) return;
+    setDocumentLanguage(activeDoc.id, language);
+    setStatus({
+      kind: "info",
+      message: `Language set to ${languageDisplayName(language)}`,
+    });
+  };
 
-  const openSaveAsModal = useCallback((doc: EditorDocument) => {
+  const openSaveAsModal = (doc: EditorDocument) => {
     setSaveModal({
       documentId: doc.id,
       mode: "saveAs",
       initialName: doc.title,
       destination: APP_DOCUMENTS_DESTINATION,
     });
-  }, []);
+  };
 
-  const handleChooseSaveFolder = useCallback(async () => {
+  const handleChooseSaveFolder = async () => {
     if (busy) return;
     setBusy(true);
     try {
@@ -435,16 +425,15 @@ export default function EditorScreen() {
         "Couldn't choose folder",
         getErrorMessage(error, "Could not open the folder picker."),
       );
-    } finally {
-      setBusy(false);
     }
-  }, [busy]);
+    setBusy(false);
+  };
 
-  const setSaveDestination = useCallback((destination: SaveDestination) => {
+  const setSaveDestination = (destination: SaveDestination) => {
     setSaveModal((current) =>
       current ? { ...current, destination } : current,
     );
-  }, []);
+  };
 
   const locationActions: ActionSheetItem[] = [
     {

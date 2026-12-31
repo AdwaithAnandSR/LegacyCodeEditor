@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -459,26 +459,22 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     return () => clearTimeout(timer);
   }, [notice, noticeAutoDismissEnabled, noticeAutoDismissSeconds]);
 
-  const docsByUri = useMemo(() => {
+  const docsByUri = (() => {
     const map = new Map<string, EditorDocument>();
     for (const doc of documents) {
       if (doc.uri) map.set(doc.uri, doc);
     }
     return map;
-  }, [documents]);
+  })();
 
-  const rootFolders = useMemo(
-    () =>
-      appDocumentsFolder
-        ? [
-            appDocumentsFolder,
-            ...folders.filter((folder) => folder.uri !== appDocumentsFolder.uri),
-          ]
-        : folders,
-    [appDocumentsFolder, folders],
-  );
+  const rootFolders = appDocumentsFolder
+    ? [
+        appDocumentsFolder,
+        ...folders.filter((folder) => folder.uri !== appDocumentsFolder.uri),
+      ]
+    : folders;
 
-  const renderedExpandedDirs = useMemo(() => {
+  const renderedExpandedDirs = (() => {
     let changed = false;
     const next = { ...expandedDirs };
     for (const uri of Object.keys(closingContainers)) {
@@ -488,9 +484,9 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
       }
     }
     return changed ? next : expandedDirs;
-  }, [closingContainers, expandedDirs]);
+  })();
 
-  const renderedCollapsedRoots = useMemo(() => {
+  const renderedCollapsedRoots = (() => {
     let changed = false;
     const next = { ...collapsedRoots };
     for (const uri of Object.keys(closingContainers)) {
@@ -500,29 +496,18 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
       }
     }
     return changed ? next : collapsedRoots;
-  }, [closingContainers, collapsedRoots]);
+  })();
 
-  const rows = useMemo(
-    () =>
-      flattenWorkspaceTreeForList({
-        folders: rootFolders,
-        entriesByDir,
-        expandedDirs: renderedExpandedDirs,
-        collapsedRoots: renderedCollapsedRoots,
-        loadingDirs,
-        errorByDir,
-      }),
-    [
-      renderedExpandedDirs,
-      renderedCollapsedRoots,
-      entriesByDir,
-      errorByDir,
-      loadingDirs,
-      rootFolders,
-    ],
-  );
+  const rows = flattenWorkspaceTreeForList({
+    folders: rootFolders,
+    entriesByDir,
+    expandedDirs: renderedExpandedDirs,
+    collapsedRoots: renderedCollapsedRoots,
+    loadingDirs,
+    errorByDir,
+  });
 
-  const rowLayouts = useMemo(() => {
+  const rowLayouts = (() => {
     let offset = 0;
     const layouts: { length: number; offset: number; index: number }[] = [];
     for (let index = 0; index < rows.length; index += 1) {
@@ -531,265 +516,221 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
       offset += length;
     }
     return layouts;
-  }, [rows]);
+  })();
 
-  const getItemLayout = useCallback(
-    (_data: ArrayLike<VirtualizedWorkspaceTreeRow> | null | undefined, index: number) =>
-      rowLayouts[index] ?? { length: 0, offset: 0, index },
-    [rowLayouts],
-  );
+  const getItemLayout = (
+    _data: ArrayLike<VirtualizedWorkspaceTreeRow> | null | undefined,
+    index: number,
+  ) => rowLayouts[index] ?? { length: 0, offset: 0, index };
 
-  const keyExtractor = useCallback(
-    (item: VirtualizedWorkspaceTreeRow) => item.key,
-    [],
-  );
+  const keyExtractor = (item: VirtualizedWorkspaceTreeRow) => item.key;
 
-  const getGroupProgress = useCallback(
-    (uri: string, initialValue = 1): SharedValue<number> => {
-      const progressMap = progressMapRef.current;
-      const existing = progressMap.get(uri);
-      if (existing) return existing;
-      const progress = makeMutable(initialValue);
-      progressMap.set(uri, progress);
-      return progress;
-    },
-    [],
-  );
+  const getGroupProgress = (uri: string, initialValue = 1): SharedValue<number> => {
+    const progressMap = progressMapRef.current;
+    const existing = progressMap.get(uri);
+    if (existing) return existing;
+    const progress = makeMutable(initialValue);
+    progressMap.set(uri, progress);
+    return progress;
+  };
 
-  const removeClosingContainer = useCallback((uri: string) => {
+  const removeClosingContainer = (uri: string) => {
     setClosingContainers((previous) => {
       if (previous[uri] !== true) return previous;
       const next = { ...previous };
       delete next[uri];
       return next;
     });
-  }, []);
+  };
 
-  const nextAnimationToken = useCallback((uri: string) => {
+  const nextAnimationToken = (uri: string) => {
     const tokens = animationTokensRef.current;
     const token = (tokens.get(uri) ?? 0) + 1;
     tokens.set(uri, token);
     return token;
-  }, []);
+  };
 
-  const handleCollapseFinished = useCallback(
-    (uri: string, token: number) => {
-      if (animationTokensRef.current.get(uri) !== token) return;
-      removeClosingContainer(uri);
+  const handleCollapseFinished = (uri: string, token: number) => {
+    if (animationTokensRef.current.get(uri) !== token) return;
+    removeClosingContainer(uri);
+    progressMapRef.current.delete(uri);
+  };
+
+  const startExpandAnimation = (uri: string) => {
+    nextAnimationToken(uri);
+    removeClosingContainer(uri);
+    const progress = getGroupProgress(uri, 0);
+    if (reducedMotion) {
+      progress.set(1);
+      return;
+    }
+    if (progress.value >= 1) progress.set(0);
+    progress.set(
+      withTiming(1, {
+        duration: TREE_SLIDE_DURATION,
+        easing: TREE_SLIDE_EASING,
+      }),
+    );
+  };
+
+  const startCollapseAnimation = (uri: string) => {
+    const progress = getGroupProgress(uri, 1);
+    const token = nextAnimationToken(uri);
+    if (reducedMotion) {
+      progress.set(0);
       progressMapRef.current.delete(uri);
-    },
-    [removeClosingContainer],
-  );
-
-  const startExpandAnimation = useCallback(
-    (uri: string) => {
-      nextAnimationToken(uri);
       removeClosingContainer(uri);
-      const progress = getGroupProgress(uri, 0);
-      if (reducedMotion) {
-        progress.set(1);
-        return;
-      }
-      if (progress.value >= 1) progress.set(0);
-      progress.set(
-        withTiming(1, {
-          duration: TREE_SLIDE_DURATION,
-          easing: TREE_SLIDE_EASING,
-        }),
-      );
-    },
-    [getGroupProgress, nextAnimationToken, reducedMotion, removeClosingContainer],
-  );
+      return;
+    }
+    setClosingContainers((previous) =>
+      previous[uri] === true ? previous : { ...previous, [uri]: true },
+    );
+    progress.set(
+      withTiming(
+        0,
+        { duration: TREE_SLIDE_DURATION, easing: TREE_SLIDE_EASING },
+        (finished) => {
+          if (finished) runOnJS(handleCollapseFinished)(uri, token);
+        },
+      ),
+    );
+  };
 
-  const startCollapseAnimation = useCallback(
-    (uri: string) => {
-      const progress = getGroupProgress(uri, 1);
-      const token = nextAnimationToken(uri);
-      if (reducedMotion) {
-        progress.set(0);
-        progressMapRef.current.delete(uri);
-        removeClosingContainer(uri);
-        return;
-      }
-      setClosingContainers((previous) =>
-        previous[uri] === true ? previous : { ...previous, [uri]: true },
-      );
-      progress.set(
-        withTiming(
-          0,
-          { duration: TREE_SLIDE_DURATION, easing: TREE_SLIDE_EASING },
-          (finished) => {
-            if (finished) runOnJS(handleCollapseFinished)(uri, token);
-          },
-        ),
-      );
-    },
-    [
-      getGroupProgress,
-      handleCollapseFinished,
-      nextAnimationToken,
-      reducedMotion,
-      removeClosingContainer,
-    ],
-  );
-
-  const handleChooseFolder = useCallback(() => {
+  const handleChooseFolder = () => {
     setOpenError(null);
     void workspaceExplorerStore.getState().chooseFolder();
-  }, []);
+  };
 
-  const handleRefresh = useCallback(() => {
+  const handleRefresh = () => {
     setOpenError(null);
     void workspaceExplorerStore.getState().refresh();
-  }, []);
+  };
 
-  const handleRemoveFolder = useCallback((uri: string) => {
+  const handleRemoveFolder = (uri: string) => {
     setOpenError(null);
     workspaceExplorerStore.getState().removeFolder(uri);
-  }, []);
+  };
 
-  const handleToggleRoot = useCallback(
-    (uri: string) => {
-      const explorer = workspaceExplorerStore.getState();
-      if (explorer.collapsedRoots[uri] === true) {
-        startExpandAnimation(uri);
-      } else {
-        startCollapseAnimation(uri);
-      }
-      explorer.toggleRoot(uri);
-    },
-    [startCollapseAnimation, startExpandAnimation],
-  );
+  const handleToggleRoot = (uri: string) => {
+    const explorer = workspaceExplorerStore.getState();
+    if (explorer.collapsedRoots[uri] === true) {
+      startExpandAnimation(uri);
+    } else {
+      startCollapseAnimation(uri);
+    }
+    explorer.toggleRoot(uri);
+  };
 
-  const handleToggleDirectory = useCallback(
-    (uri: string) => {
-      const explorer = workspaceExplorerStore.getState();
-      if (explorer.loadingDirs[uri] === true) return;
-      if (explorer.expandedDirs[uri] === true) {
-        startCollapseAnimation(uri);
-      } else {
-        startExpandAnimation(uri);
-      }
-      void explorer.toggleDirectory(uri);
-    },
-    [startCollapseAnimation, startExpandAnimation],
-  );
+  const handleToggleDirectory = (uri: string) => {
+    const explorer = workspaceExplorerStore.getState();
+    if (explorer.loadingDirs[uri] === true) return;
+    if (explorer.expandedDirs[uri] === true) {
+      startCollapseAnimation(uri);
+    } else {
+      startExpandAnimation(uri);
+    }
+    void explorer.toggleDirectory(uri);
+  };
 
-  const handleRetryDirectory = useCallback((uri: string) => {
+  const handleRetryDirectory = (uri: string) => {
     void workspaceExplorerStore.getState().reloadDirectory(uri);
-  }, []);
+  };
 
-  const handleOpenFile = useCallback(
-    async (entry: WorkspaceEntry) => {
-      if (openingUri) return;
-      setOpenError(null);
+  const handleOpenFile = async (entry: WorkspaceEntry) => {
+    if (openingUri) return;
+    setOpenError(null);
 
-      const existing = documentStore
-        .getState()
-        .documents.find((doc) => doc.uri === entry.uri);
-      if (existing) {
-        documentStore.getState().setActiveDocument(existing.id);
-        navigation.closeDrawer();
-        return;
-      }
+    const existing = documentStore
+      .getState()
+      .documents.find((doc) => doc.uri === entry.uri);
+    if (existing) {
+      documentStore.getState().setActiveDocument(existing.id);
+      navigation.closeDrawer();
+      return;
+    }
 
-      setOpeningUri(entry.uri);
-      try {
-        const { content } = await readTextDocumentContent(entry.uri, entry.name);
-        const access = getDocumentUriAccess(entry.uri);
-        documentStore.getState().openDocument({
-          name: entry.name,
-          uri: entry.uri,
-          content,
-          canWrite: resolveDocumentCanWrite(entry.uri, access),
-        });
-        navigation.closeDrawer();
-      } catch (error) {
-        setOpenError(getErrorMessage(error, `Could not open "${entry.name}".`));
-      } finally {
-        setOpeningUri(null);
-      }
-    },
-    [navigation, openingUri],
-  );
+    setOpeningUri(entry.uri);
+    try {
+      const { content } = await readTextDocumentContent(entry.uri, entry.name);
+      const access = getDocumentUriAccess(entry.uri);
+      documentStore.getState().openDocument({
+        name: entry.name,
+        uri: entry.uri,
+        content,
+        canWrite: resolveDocumentCanWrite(entry.uri, access),
+      });
+      navigation.closeDrawer();
+    } catch (error) {
+      setOpenError(getErrorMessage(error, `Could not open "${entry.name}".`));
+    }
+    setOpeningUri(null);
+  };
 
-  const handleOpenFilePress = useCallback(
-    (entry: WorkspaceEntry) => {
-      void handleOpenFile(entry);
-    },
-    [handleOpenFile],
-  );
+  const handleOpenFilePress = (entry: WorkspaceEntry) => {
+    void handleOpenFile(entry);
+  };
 
-  const dismissError = useCallback(() => {
+  const dismissError = () => {
     setOpenError(null);
     workspaceExplorerStore.getState().clearError();
-  }, []);
+  };
 
-  const dismissNotice = useCallback(() => {
+  const dismissNotice = () => {
     workspaceExplorerStore.getState().clearNotice();
-  }, []);
+  };
 
-  const closeMenu = useCallback(() => {
+  const closeMenu = () => {
     setMenuTarget(null);
-  }, []);
+  };
 
-  const openFolderMenu = useCallback((folder: WorkspaceFolder) => {
+  const openFolderMenu = (folder: WorkspaceFolder) => {
     setMenuTarget({ kind: "root", folder });
-  }, []);
+  };
 
-  const openEntryMenu = useCallback((entry: WorkspaceEntry) => {
+  const openEntryMenu = (entry: WorkspaceEntry) => {
     setMenuTarget({ kind: "entry", entry });
-  }, []);
+  };
 
-  const canPasteInto = useCallback(
-    (targetUri: string) => {
-      if (!clipboard) return false;
-      if (!clipboard.isDirectory) return true;
-      return !isWorkspaceUriWithin(targetUri, clipboard.uri);
-    },
-    [clipboard],
-  );
+  const canPasteInto = (targetUri: string) => {
+    if (!clipboard) return false;
+    if (!clipboard.isDirectory) return true;
+    return !isWorkspaceUriWithin(targetUri, clipboard.uri);
+  };
 
-  const handleRenameRequest = useCallback((target: ExplorerMenuTarget) => {
+  const handleRenameRequest = (target: ExplorerMenuTarget) => {
     setMenuTarget(null);
     setRenameTarget(target);
-  }, []);
+  };
 
-  const handleCreateRequest = useCallback((target: CreateEntryTarget) => {
+  const handleCreateRequest = (target: CreateEntryTarget) => {
     setMenuTarget(null);
     setCreateTarget(target);
-  }, []);
+  };
 
-  const handleCreateSubmit = useCallback(
-    (name: string) => {
-      const target = createTarget;
-      setCreateTarget(null);
-      if (!target) return;
-      const explorer = workspaceExplorerStore.getState();
-      if (target.kind === "file") {
-        void explorer.createFile(target.directoryUri, name);
-      } else {
-        void explorer.createFolder(target.directoryUri, name);
-      }
-    },
-    [createTarget],
-  );
+  const handleCreateSubmit = (name: string) => {
+    const target = createTarget;
+    setCreateTarget(null);
+    if (!target) return;
+    const explorer = workspaceExplorerStore.getState();
+    if (target.kind === "file") {
+      void explorer.createFile(target.directoryUri, name);
+    } else {
+      void explorer.createFolder(target.directoryUri, name);
+    }
+  };
 
-  const handleRenameSubmit = useCallback(
-    (name: string) => {
-      const target = renameTarget;
-      setRenameTarget(null);
-      if (!target) return;
-      if (target.kind === "root") {
-        workspaceExplorerStore.getState().renameFolder(target.folder.uri, name);
-      } else {
-        void workspaceExplorerStore.getState().renameEntry(target.entry, name);
-      }
-    },
-    [renameTarget],
-  );
+  const handleRenameSubmit = (name: string) => {
+    const target = renameTarget;
+    setRenameTarget(null);
+    if (!target) return;
+    if (target.kind === "root") {
+      workspaceExplorerStore.getState().renameFolder(target.folder.uri, name);
+    } else {
+      void workspaceExplorerStore.getState().renameEntry(target.entry, name);
+    }
+  };
 
-  const handleDeleteRequest = useCallback((entry: WorkspaceEntry) => {
+  const handleDeleteRequest = (entry: WorkspaceEntry) => {
     setMenuTarget(null);
     Alert.alert(
       entry.isDirectory ? "Delete folder?" : "Delete file?",
@@ -807,46 +748,27 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
         },
       ],
     );
-  }, []);
+  };
 
-  const renderTreeRow = useCallback(
-    ({ item }: ListRenderItemInfo<VirtualizedWorkspaceTreeRow>) => (
-      <WorkspaceTreeRowItem
-        row={item}
-        getGroupProgress={getGroupProgress}
-        expandedDirs={expandedDirs}
-        collapsedRoots={collapsedRoots}
-        loadingDirs={loadingDirs}
-        appDocumentsUri={appDocumentsFolder?.uri}
-        docsByUri={docsByUri}
-        activeId={activeId}
-        openingUri={openingUri}
-        busy={busy}
-        onToggleDirectory={handleToggleDirectory}
-        onToggleRoot={handleToggleRoot}
-        onRetryDirectory={handleRetryDirectory}
-        onOpenFile={handleOpenFilePress}
-        onEntryLongPress={openEntryMenu}
-        onFolderLongPress={openFolderMenu}
-      />
-    ),
-    [
-      activeId,
-      appDocumentsFolder?.uri,
-      busy,
-      collapsedRoots,
-      docsByUri,
-      expandedDirs,
-      getGroupProgress,
-      handleOpenFilePress,
-      handleRetryDirectory,
-      handleToggleDirectory,
-      handleToggleRoot,
-      loadingDirs,
-      openEntryMenu,
-      openFolderMenu,
-      openingUri,
-    ],
+  const renderTreeRow = ({ item }: ListRenderItemInfo<VirtualizedWorkspaceTreeRow>) => (
+    <WorkspaceTreeRowItem
+      row={item}
+      getGroupProgress={getGroupProgress}
+      expandedDirs={expandedDirs}
+      collapsedRoots={collapsedRoots}
+      loadingDirs={loadingDirs}
+      appDocumentsUri={appDocumentsFolder?.uri}
+      docsByUri={docsByUri}
+      activeId={activeId}
+      openingUri={openingUri}
+      busy={busy}
+      onToggleDirectory={handleToggleDirectory}
+      onToggleRoot={handleToggleRoot}
+      onRetryDirectory={handleRetryDirectory}
+      onOpenFile={handleOpenFilePress}
+      onEntryLongPress={openEntryMenu}
+      onFolderLongPress={openFolderMenu}
+    />
   );
 
   const initializingFolder = !initialized || initializing;
