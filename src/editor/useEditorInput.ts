@@ -443,11 +443,23 @@ export function useEditorInput(stateManager: EditorStateManager) {
         caret: preSel,
       };
 
-      // Move caret to the end of the current buffer before replacing text so Android
-      // updateExtraData and iOS _setAttributedString compute offsetFromEnd === 0 cleanly
-      // before applying `selection: { start: target, end: target }`.
-      if (preLen > 0 && preSel < preLen) {
-        input.setSelection?.(preLen, preLen);
+      if (Platform.OS === "ios") {
+        // Move caret to the end so _setAttributedString computes offsetFromEnd === 0 cleanly
+        // before applying `selection: { start: target, end: target }`.
+        if (preLen > 0 && preSel < preLen) {
+          input.setSelection?.(preLen, preLen);
+        }
+      } else {
+        // Android updateExtraData preserves the old caret's distance from the end when replacing
+        // text. Backspace/typing resets already have an 80-char right tail, so skip the pre-move
+        // there: moving to the end made the next held Backspace delete from the buffer tail
+        // before the RAF could re-center, eventually stranding the hidden caret at 0. For resets
+        // triggered by a cursor slide, align the pre-replace selection so the preserved offset
+        // still lands on `target` immediately when the new text mounts.
+        const alignedPreSelection = Math.max(0, preLen - (reset.text.length - target));
+        if (preSel !== alignedPreSelection) {
+          input.setSelection?.(alignedPreSelection, alignedPreSelection);
+        }
       }
 
       input.setNativeProps({
@@ -579,7 +591,22 @@ export function useEditorInput(stateManager: EditorStateManager) {
     if (pending) {
       if (textSentinel && textSentinel === getSentinelType(pending.text)) {
         prevStr = pending.text;
-        prevCaret = pending.slidAfterReset ? lastSelectionRef.current : pending.target;
+        // Derive the caret from the real native selection when available instead of assuming
+        // the reset RAF already centered it. A held Backspace can edit the freshly mounted
+        // buffer before that RAF runs; using the actual pre-edit caret avoids calculating zero
+        // right headroom and re-triggering a reset on every keystroke.
+        prevCaret =
+          nativeCaret !== undefined && nativeCaret >= 0 && nativeCaret <= text.length
+            ? Math.max(
+                0,
+                Math.min(
+                  pending.text.length,
+                  nativeCaret + (pending.text.length - text.length),
+                ),
+              )
+            : pending.slidAfterReset
+              ? lastSelectionRef.current
+              : pending.target;
         pendingResetRef.current = null;
         previousSentinelBufferRef.current = null;
         wasPending = false;
