@@ -21,6 +21,13 @@ const SENTINEL_HALF_REPEATS = 40;
 const SENTINEL_CENTER = SENTINEL_HALF_REPEATS * 2; // 80 chars left, 80 chars right
 const SENTINEL_A = REPEATER_A.repeat(SENTINEL_HALF_REPEATS * 2); // 160 chars
 const SENTINEL_B = REPEATER_B.repeat(SENTINEL_HALF_REPEATS * 2); // 160 chars
+// Alternate variants of each sentinel type, differing only in the final invisible char.
+// Fabric can drop a text update if a newer native event arrives first; retrying with the exact
+// same sentinel string is a no-op in the shadow tree and never reaches Android again. Alternating
+// variants forces a fresh state update while keeping the sentinel type distinguishable from the
+// OS buffer currently being edited.
+const SENTINEL_A_ALT = SENTINEL_A.slice(0, -1) + "\u200B";
+const SENTINEL_B_ALT = SENTINEL_B.slice(0, -1) + "\u200C";
 const BUFFER_MAX_LEN = 240;
 const REARM_EDGE_MARGIN = 15;
 
@@ -259,6 +266,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
 
   // Alternate between two distinct long invisible strings so we can detect unapplied resets.
   const sentinelRef = useRef<string>(SENTINEL_A);
+  const lastRequestedResetTextRef = useRef<string>(SENTINEL_A);
   const nativeTextRef = useRef<string>(SENTINEL_A);
   const lastSelectionRef = useRef<number>(SENTINEL_CENTER);
   const pendingResetRef = useRef<PendingReset | null>(null);
@@ -289,6 +297,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
     const { preResetTextLen: preLen, preResetSelection: preSel } = reset;
     const preservedOffsetSelection = reset.text.length - Math.max(0, preLen - preSel);
     const positions = [
+      0,
       reset.target,
       reset.text.length,
       preLen,
@@ -334,6 +343,17 @@ export function useEditorInput(stateManager: EditorStateManager) {
     }
     echoes.length = write;
     return matched;
+  }, []);
+
+  const clearResetZeroSelectionEcho = useCallback(() => {
+    const echoes = selectionEchoesRef.current;
+    let write = 0;
+    for (let i = 0; i < echoes.length; i++) {
+      if (echoes[i].position !== 0) {
+        echoes[write++] = echoes[i];
+      }
+    }
+    echoes.length = write;
   }, []);
 
   const settleReset = useCallback(
@@ -466,6 +486,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
         text: reset.text,
         selection: { start: target, end: target },
       });
+      lastRequestedResetTextRef.current = reset.text;
 
       if (Platform.OS === "ios") {
         // On iOS Fabric, setNativeProps + setSelection suppress delegate callbacks
@@ -512,9 +533,16 @@ export function useEditorInput(stateManager: EditorStateManager) {
   // causing lifecycle churn and breaking external buffer clearance during fast typing or menu actions.
   const clearInput = useCallback(
     (deferNativeReset = false, allowLocalSlide = false) => {
-      // Flip relative to the last text the OS REPORTED (not our own unacked request), so rapid
-      // resets cannot fold onto a sentinel the OS is still holding.
-      const nextSentinel = getSentinelType(nativeTextRef.current) === "A" ? SENTINEL_B : SENTINEL_A;
+      // Flip relative to the last text the OS REPORTED so old edits remain distinguishable from
+      // the reset buffer. If the previous reset was already requested with that same sentinel
+      // string, alternate to its variant to guarantee a fresh Fabric state update instead of a
+      // no-op retry that can strand held Backspace at the old buffer's left wall.
+      const reportedType = getSentinelType(nativeTextRef.current);
+      const baseSentinel = reportedType === "A" ? SENTINEL_B : SENTINEL_A;
+      const altSentinel = reportedType === "A" ? SENTINEL_B_ALT : SENTINEL_A_ALT;
+      const lastRequested = lastRequestedResetTextRef.current;
+      const nextSentinel =
+        lastRequested === baseSentinel ? altSentinel : baseSentinel;
       sentinelRef.current = nextSentinel;
 
       cancelResetTimers();
@@ -650,6 +678,11 @@ export function useEditorInput(stateManager: EditorStateManager) {
     } else if (insertText.length > 0) {
       stateManager.insertAtCursor(insertText);
     }
+    if (insertText.length > 0) {
+      // A real edit means the user has resumed normal input; don't let a held reset's zero echo
+      // suppress a later deliberate slide to column 0.
+      clearResetZeroSelectionEcho();
+    }
 
     const resolvedCaret =
       nativeCaret !== undefined && nativeCaret >= 0 && nativeCaret <= text.length
@@ -770,6 +803,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
           if (Math.abs(steps) <= REARM_EDGE_MARGIN && start <= pending.preResetTextLen) {
             lastSelectionRef.current = start;
             pending.slidAfterReset = true;
+            clearResetZeroSelectionEcho();
             stateManager.moveCursorHorizontal(steps, true);
           }
         }
@@ -777,6 +811,10 @@ export function useEditorInput(stateManager: EditorStateManager) {
       }
 
       pendingResetRef.current = null;
+    } else if (pending && start === 0) {
+      // A reset is queued for the next tick; a zero selection arriving before dispatch is an
+      // Android transient/echo, not a user slide to the left wall.
+      return;
     }
 
     // Echoes from setSelection/text-replace commands can arrive after a reset was settled by the
@@ -830,6 +868,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
 
     const moveSteps = countSlideSteps(nativeTextRef.current, prev, start);
     lastSelectionRef.current = start;
+    clearResetZeroSelectionEcho();
     stateManager.moveCursorHorizontal(moveSteps, true);
 
     // Unconditionally re-center at physical buffer walls (0 or maxKnownLen) so sliding

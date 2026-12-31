@@ -303,6 +303,159 @@ describe("useEditorInput held backspace reset echoes", () => {
     expect(input.setNativeProps.mock.calls.length).toBeLessThanOrEqual(8);
   });
 
+  test("ignores a delayed programmatic zero selection during held backspace near the sentinel wall", () => {
+    const manager = createFakeManager("x".repeat(220) + "p-co" + "y".repeat(76));
+    const apiRef: { current: HarnessApi | null } = { current: null };
+
+    const rafCallbacks = new Map<number, FrameRequestCallback>();
+    let rafId = 0;
+    jest
+      .spyOn(globalThis, "requestAnimationFrame")
+      .mockImplementation((callback) => {
+        const id = ++rafId;
+        rafCallbacks.set(id, callback);
+        return id;
+      });
+    jest
+      .spyOn(globalThis, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        if (id !== null && id !== undefined) rafCallbacks.delete(id);
+      });
+    const flushRaf = () => {
+      const callbacks = Array.from(rafCallbacks.entries());
+      rafCallbacks.clear();
+      for (const [, callback] of callbacks) callback(0);
+    };
+
+    function Harness() {
+      apiRef.current = useEditorInput(
+        manager as unknown as EditorStateManager,
+      ) as unknown as HarnessApi;
+      return null;
+    }
+
+    renderToStaticMarkup(React.createElement(Harness));
+
+    let hiddenText = SENTINEL;
+    let hiddenCaret = 80;
+    let applyResets = false;
+    const input: FakeTextInput = {
+      setSelection: jest.fn((start: number) => {
+        if (applyResets) {
+          hiddenCaret = Math.max(0, Math.min(hiddenText.length, start));
+        }
+      }),
+      setNativeProps: jest.fn(
+        (props: { text: string; selection: { start: number; end: number } }) => {
+          if (!applyResets) return;
+          const offsetFromEnd = hiddenText.length - hiddenCaret;
+          hiddenText = props.text;
+          hiddenCaret = Math.max(0, hiddenText.length - offsetFromEnd);
+        },
+      ),
+    };
+    apiRef.current!.inputRef.current = input;
+    const api = apiRef.current!;
+
+    const sendBackspace = () => {
+      const deleteAt = hiddenCaret - 1;
+      hiddenText = hiddenText.slice(0, deleteAt) + hiddenText.slice(hiddenCaret);
+      hiddenCaret -= 1;
+      api.handleChange({
+        nativeEvent: {
+          text: hiddenText,
+          selection: { start: hiddenCaret, end: hiddenCaret },
+        },
+      });
+    };
+
+    // Trigger the first held-backspace reset after 61 deletions.
+    for (let i = 0; i < 61; i++) sendBackspace();
+    jest.advanceTimersByTime(0);
+    expect(input.setNativeProps).toHaveBeenCalledTimes(1);
+
+    // Model Fabric mounting the reset after the reset RAF already ran: the RAF settles JS state
+    // while Android is still editing the old sentinel buffer. Fifteen more held Backspaces drop
+    // the old buffer's caret from 19 to 4 and move the document cursor to just after "p-co".
+    flushRaf();
+    for (let i = 0; i < 15; i++) sendBackspace();
+    expect(manager.cursor).toBe(224);
+    expect(manager.content.endsWith("p-co")).toBe(true);
+
+    // Android's delayed text replacement emits a transient selection 0. If treated as a slide,
+    // the cursor jumps four steps left and the rest of the deletion leaves exactly "p-co" behind.
+    api.handleSelectionChange({
+      nativeEvent: { selection: { start: 0, end: 0 } },
+    });
+    expect(manager.moveCursorHorizontal).not.toHaveBeenCalled();
+    expect(manager.cursor).toBe(224);
+
+    // Let the queued reset land and verify continuous deletion still removes everything.
+    applyResets = true;
+    jest.advanceTimersByTime(0);
+    flushRaf();
+    while (manager.cursor > 0) {
+      sendBackspace();
+      jest.advanceTimersByTime(0);
+    }
+    expect(manager.content).toBe("");
+    expect(manager.cursor).toBe(0);
+  });
+
+  test("alternates reset buffer content when retrying an unapplied reset during held backspace", () => {
+    const manager = createFakeManager("x".repeat(200));
+    const apiRef: { current: HarnessApi | null } = { current: null };
+
+    function Harness() {
+      apiRef.current = useEditorInput(
+        manager as unknown as EditorStateManager,
+      ) as unknown as HarnessApi;
+      return null;
+    }
+
+    renderToStaticMarkup(React.createElement(Harness));
+
+    let hiddenText = SENTINEL;
+    let hiddenCaret = 80;
+    const input: FakeTextInput = {
+      setSelection: jest.fn(),
+      setNativeProps: jest.fn(),
+    };
+    apiRef.current!.inputRef.current = input;
+    const api = apiRef.current!;
+
+    const sendBackspace = () => {
+      hiddenText = hiddenText.slice(0, hiddenCaret - 1) + hiddenText.slice(hiddenCaret);
+      hiddenCaret -= 1;
+      api.handleChange({
+        nativeEvent: {
+          text: hiddenText,
+          selection: { start: hiddenCaret, end: hiddenCaret },
+        },
+      });
+    };
+
+    for (let i = 0; i < 61; i++) sendBackspace();
+    jest.advanceTimersByTime(0);
+    expect(input.setNativeProps).toHaveBeenCalledTimes(1);
+    const firstRequested = input.setNativeProps.mock.calls[0][0].text as string;
+
+    // The reset never mounts; held Backspace continues on the old sentinel and schedules retries.
+    sendBackspace();
+    jest.advanceTimersByTime(0);
+    sendBackspace();
+    jest.advanceTimersByTime(0);
+
+    expect(manager.cursor).toBe(200 - 63);
+    expect(input.setNativeProps).toHaveBeenCalledTimes(3);
+    const secondRequested = input.setNativeProps.mock.calls[1][0].text as string;
+    const thirdRequested = input.setNativeProps.mock.calls[2][0].text as string;
+    expect(secondRequested).not.toBe(firstRequested);
+    expect(secondRequested).toHaveLength(firstRequested.length);
+    expect(secondRequested[0]).toBe(firstRequested[0]);
+    expect(thirdRequested).toBe(firstRequested);
+  });
+
   test("aligns Android pre-replace selection so wall-slide resets still land at center", () => {
     const manager = createFakeManager("x".repeat(200));
     const apiRef: { current: HarnessApi | null } = { current: null };
