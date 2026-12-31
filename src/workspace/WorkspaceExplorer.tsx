@@ -225,6 +225,7 @@ interface ActiveSlide {
 interface SlideRuntime {
   token: number;
   started: boolean;
+  animating: boolean;
   expectsContent: boolean;
   targetHeight: number;
 }
@@ -821,10 +822,11 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
       if (!runtime || runtime.token !== token) return;
       const slide = activeSlidesRef.current[uri];
       if (!slide || slide.token !== token) return;
-      if (slide.mode === "expand") {
-        if (runtime.expectsContent) return;
-        if (runtime.targetHeight !== targetHeight) return;
+      if (slide.mode === "expand" && runtime.targetHeight !== targetHeight) {
+        return;
       }
+      runtime.animating = false;
+      if (slide.mode === "expand" && runtime.expectsContent) return;
       finishSlide(uri, token);
     },
     [finishSlide],
@@ -832,6 +834,8 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
 
   const animateSlide = useCallback(
     (uri: string, slide: ActiveSlide, targetHeight: number) => {
+      const runtime = slideRuntimeRef.current.get(uri);
+      if (runtime?.token === slide.token) runtime.animating = true;
       slide.height.set(
         withTiming(
           targetHeight,
@@ -870,6 +874,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     slideRuntimeRef.current.set(uri, {
       token,
       started: false,
+      animating: false,
       expectsContent,
       targetHeight: 0,
     });
@@ -906,6 +911,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     slideRuntimeRef.current.set(uri, {
       token,
       started: false,
+      animating: false,
       expectsContent: false,
       targetHeight: 0,
     });
@@ -965,7 +971,10 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
         if (totalHeight !== runtime.targetHeight) {
           runtime.targetHeight = totalHeight;
           animateSlide(uri, slide, totalHeight);
-        } else {
+        } else if (!runtime.animating) {
+          // The listing resolved to the loading row's height (empty folder,
+          // single item, or error). If its slide is still running, let it
+          // finish instead of snapping the remaining pixels open.
           finishSlide(uri, slide.token);
         }
         continue;
