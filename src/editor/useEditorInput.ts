@@ -321,13 +321,13 @@ export function useEditorInput(stateManager: EditorStateManager) {
     [stateManager],
   );
 
-  const handleKeyboardHide = useCallback(() => {
+  const handleKeyboardHide = () => {
     isKeyboardVisible.current = false;
     stateManager.setKeyboardMetrics(false);
     // maxScrollY just shrank: pull the scroll offset back inside the new bounds.
     // scrollTo() clamps and calls invalidate() itself.
     stateManager.scrollTo(stateManager.scrollOffset.y);
-  }, [stateManager]);
+  };
 
   useKeyboardHandler(
     {
@@ -750,7 +750,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
     }
   };
 
-  const focus = useCallback(() => {
+  const focus = () => {
     const input = inputRef.current;
     if (input) {
       const keyboardVisible =
@@ -768,7 +768,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
         clearInput();
       }
     }
-  }, [clearInput]);
+  };
 
   return {
     inputRef,

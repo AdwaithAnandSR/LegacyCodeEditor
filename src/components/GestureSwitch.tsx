@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { Pressable, StyleSheet } from "react-native";
 import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import Animated, {
@@ -51,12 +51,9 @@ export function GestureSwitch({
   const isDragging = useSharedValue(false);
   const pressed = useSharedValue(false);
 
-  const commitValue = useCallback(
-    (nextValue: boolean) => {
-      onValueChange(nextValue);
-    },
-    [onValueChange],
-  );
+  const commitValue = (nextValue: boolean) => {
+    onValueChange(nextValue);
+  };
 
   useEffect(() => {
     const target = value ? 1 : 0;

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Pressable,
   ScrollView,
@@ -311,12 +311,10 @@ export function KeyboardAccessoryBar({
   // Each row displays up to 5 items:
   // buttonWidth = Math.floor((windowWidth - totalPadding - totalGaps) / 5)
   // Even if a row has fewer items, each item keeps this exact width.
-  const itemWidth = useMemo(() => {
-    const totalPadding = HORIZONTAL_PADDING * 2;
-    const totalGaps = ITEM_GAP * (VISIBLE_ITEMS_PER_ROW - 1);
-    const availableWidth = Math.max(0, windowWidth - totalPadding - totalGaps);
-    return Math.floor(availableWidth / VISIBLE_ITEMS_PER_ROW);
-  }, [windowWidth]);
+  const totalPadding = HORIZONTAL_PADDING * 2;
+  const totalGaps = ITEM_GAP * (VISIBLE_ITEMS_PER_ROW - 1);
+  const availableWidth = Math.max(0, windowWidth - totalPadding - totalGaps);
+  const itemWidth = Math.floor(availableWidth / VISIBLE_ITEMS_PER_ROW);
 
   // Initialize cycle index based on initialMode
   const initialIndex = initialMode === 'one' ? 1 : initialMode === 'hidden' ? 2 : 0;
@@ -388,41 +386,29 @@ export function KeyboardAccessoryBar({
     };
   });
 
-  const mergedCatalog = useMemo(
-    () => (customCatalog ? { ...ACCESSORY_CATALOG, ...customCatalog } : ACCESSORY_CATALOG),
-    [customCatalog],
-  );
+  const mergedCatalog = customCatalog
+    ? { ...ACCESSORY_CATALOG, ...customCatalog }
+    : ACCESSORY_CATALOG;
 
-  const resolvedRow1 = useMemo(
-    () =>
-      row1Items
-        .map((item) => (typeof item === 'string' ? mergedCatalog[item] : item))
-        .filter((item): item is AccessoryItemConfig => Boolean(item)),
-    [row1Items, mergedCatalog],
-  );
+  const resolvedRow1 = row1Items
+    .map((item) => (typeof item === 'string' ? mergedCatalog[item] : item))
+    .filter((item): item is AccessoryItemConfig => Boolean(item));
 
-  const resolvedRow2 = useMemo(
-    () =>
-      row2Items
-        .map((item) => (typeof item === 'string' ? mergedCatalog[item] : item))
-        .filter((item): item is AccessoryItemConfig => Boolean(item)),
-    [row2Items, mergedCatalog],
-  );
+  const resolvedRow2 = row2Items
+    .map((item) => (typeof item === 'string' ? mergedCatalog[item] : item))
+    .filter((item): item is AccessoryItemConfig => Boolean(item));
 
-  const getActionContext = useCallback(
-    (): AccessoryButtonActionContext => ({
-      stateManager,
-      insertText: (text: string) => stateManager.insertAtCursor(text),
-      insertPair: (open: string, close: string) => stateManager.insertPair(open, close),
-      isShiftActive: isShiftActiveRef.current,
-      setIsShiftActive,
-      isCtrlActive: isCtrlActiveRef.current,
-      setIsCtrlActive,
-    }),
-    [stateManager],
-  );
+  const getActionContext = (): AccessoryButtonActionContext => ({
+    stateManager,
+    insertText: (text: string) => stateManager.insertAtCursor(text),
+    insertPair: (open: string, close: string) => stateManager.insertPair(open, close),
+    isShiftActive: isShiftActiveRef.current,
+    setIsShiftActive,
+    isCtrlActive: isCtrlActiveRef.current,
+    setIsCtrlActive,
+  });
 
-  const cycleVisibility = useCallback(() => {
+  const cycleVisibility = () => {
     const nextIndex = (cycleIndex + 1) % CYCLE_STEPS.length;
     const nextStep = CYCLE_STEPS[nextIndex];
     const nextRows = rowsForMode(nextStep.mode);
@@ -439,7 +425,7 @@ export function KeyboardAccessoryBar({
 
     setCycleIndex(nextIndex);
     onModeChange?.(nextStep.mode);
-  }, [cycleIndex, onModeChange, reduceMotion, rows, chevronProgress]);
+  };
 
   const currentStep = CYCLE_STEPS[cycleIndex];
   const mode = currentStep.mode;
@@ -622,18 +608,14 @@ function AccessorySwipeItem({
   itemWidth: number;
   getActionContext: () => AccessoryButtonActionContext;
 }) {
-  const onTap = useCallback(() => {
+  const onTap = () => {
     item.onTap(getActionContext());
-  }, [item, getActionContext]);
+  };
 
-  const options = useMemo(
-    () =>
-      item.options.map((opt) => ({
-        label: opt.label,
-        onSelect: () => opt.onSelect(getActionContext()),
-      })),
-    [item, getActionContext],
-  );
+  const options = item.options.map((opt) => ({
+    label: opt.label,
+    onSelect: () => opt.onSelect(getActionContext()),
+  }));
 
   return (
     <SwipeButton
@@ -656,9 +638,9 @@ function AccessorySimpleItem({
   getActionContext: () => AccessoryButtonActionContext;
   isActive: boolean;
 }) {
-  const onPress = useCallback(() => {
+  const onPress = () => {
     item.onPress(getActionContext());
-  }, [item, getActionContext]);
+  };
 
   return (
     <SimpleButton

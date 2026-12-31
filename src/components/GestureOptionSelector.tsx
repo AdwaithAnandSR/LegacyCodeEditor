@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import {
   Pressable,
   StyleSheet,
@@ -120,18 +120,12 @@ export function GestureOptionSelector<T extends string | number>({
   style,
   testID,
 }: GestureOptionSelectorProps<T>) {
-  const palette = useMemo(
-    () => ({
-      ...DEFAULT_GESTURE_OPTION_SELECTOR_COLORS,
-      ...colors,
-    }),
-    [colors],
-  );
+  const palette = {
+    ...DEFAULT_GESTURE_OPTION_SELECTOR_COLORS,
+    ...colors,
+  };
 
-  const geometry = useMemo(
-    () => buildOptionSelectorGeometry(options),
-    [options],
-  );
+  const geometry = buildOptionSelectorGeometry(options);
   const initialIndex = findOptionIndexByValue(options, value);
 
   const selectedIndex = useSharedValue(initialIndex);
@@ -143,39 +137,26 @@ export function GestureOptionSelector<T extends string | number>({
   const isDragging = useSharedValue(false);
   const reduceMotion = useReducedMotion();
 
-  const selectIndex = useCallback(
-    (requestedIndex: number) => {
-      const count = geometry.count;
-      if (count === 0) return;
+  const selectIndex = (requestedIndex: number) => {
+    const count = geometry.count;
+    if (count === 0) return;
 
-      const index = Math.min(Math.max(requestedIndex, 0), count - 1);
-      const option = options[index];
-      if (!option) return;
+    const index = Math.min(Math.max(requestedIndex, 0), count - 1);
+    const option = options[index];
+    if (!option) return;
 
-      const nextCenter = geometry.centers[index] ?? 0;
-      selectedIndex.set(index);
-      activeIndex.set(index);
-      previewIndex.set(index);
-      centerFraction.set(
-        reduceMotion ? nextCenter : withSpring(nextCenter, SELECTION_SPRING),
-      );
+    const nextCenter = geometry.centers[index] ?? 0;
+    selectedIndex.set(index);
+    activeIndex.set(index);
+    previewIndex.set(index);
+    centerFraction.set(
+      reduceMotion ? nextCenter : withSpring(nextCenter, SELECTION_SPRING),
+    );
 
-      if (option.value !== value) {
-        onChange(option.value, index);
-      }
-    },
-    [
-      options,
-      geometry,
-      value,
-      onChange,
-      reduceMotion,
-      selectedIndex,
-      activeIndex,
-      previewIndex,
-      centerFraction,
-    ],
-  );
+    if (option.value !== value) {
+      onChange(option.value, index);
+    }
+  };
 
   // Keep the thumb and accessibility state in sync with the controlled value
   // and with changes to option weights/count.
@@ -208,14 +189,11 @@ export function GestureOptionSelector<T extends string | number>({
     centerFraction,
   ]);
 
-  const handleLayout = useCallback(
-    (event: LayoutChangeEvent) => {
-      trackWidth.set(
-        Math.max(0, event.nativeEvent.layout.width - TRACK_INSET * 2),
-      );
-    },
-    [trackWidth],
-  );
+  const handleLayout = (event: LayoutChangeEvent) => {
+    trackWidth.set(
+      Math.max(0, event.nativeEvent.layout.width - TRACK_INSET * 2),
+    );
+  };
 
   const panGesture = useMemo(() => {
     const { boundaries, centers, count } = geometry;
