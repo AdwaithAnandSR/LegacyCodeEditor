@@ -1,11 +1,10 @@
 import { useRef, useEffect, useCallback } from "react";
 import { Platform } from "react-native";
 import type {
-  TextInput,
-  NativeSyntheticEvent,
-  TextInputChangeEventData,
-  TextInputKeyPressEventData,
-  TextInputSelectionChangeEventData,
+  TextInputChangeEvent,
+  TextInputInstance,
+  TextInputKeyPressEvent,
+  TextInputSelectionChangeEvent,
 } from "react-native";
 import { KeyboardController, useKeyboardHandler } from "react-native-keyboard-controller";
 import { runOnJS } from "react-native-reanimated";
@@ -217,10 +216,6 @@ export function computeSentinelDiff(
   return { backspaceCount, insertText, forceReset, nextCaret };
 }
 
-type TextInputWithCommands = TextInput & {
-  setSelection?: (start: number, end: number) => void;
-};
-
 interface PendingReset {
   text: string;
   target: number;
@@ -245,7 +240,7 @@ interface SentinelBufferSnapshot {
 }
 
 export function useEditorInput(stateManager: EditorStateManager) {
-  const inputRef = useRef<TextInputWithCommands | null>(null);
+  const inputRef = useRef<TextInputInstance | null>(null);
   const focusTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const resetRafRef = useRef<number | null>(null);
@@ -566,10 +561,8 @@ export function useEditorInput(stateManager: EditorStateManager) {
     }
   };
 
-  const handleChange = (e: NativeSyntheticEvent<TextInputChangeEventData>) => {
-    const { text, selection } = e.nativeEvent as TextInputChangeEventData & {
-      selection?: { start: number; end: number };
-    };
+  const handleChange = (e: TextInputChangeEvent) => {
+    const { text, selection } = e.nativeEvent;
     const nativeCaret =
       selection &&
       selection.start === selection.end &&
@@ -580,7 +573,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
     handleTextChange(text, nativeCaret);
   };
 
-  const handleKeyPress = (e: NativeSyntheticEvent<TextInputKeyPressEventData>) => {
+  const handleKeyPress = (e: TextInputKeyPressEvent) => {
     const { key } = e.nativeEvent;
     const normSel = stateManager.getNormalizedSelection();
 
@@ -645,9 +638,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
     }
   };
 
-  const handleSelectionChange = (
-    e: NativeSyntheticEvent<TextInputSelectionChangeEventData>,
-  ) => {
+  const handleSelectionChange = (e: TextInputSelectionChangeEvent) => {
     selectionChangeSeqRef.current++;
     const { start, end } = e.nativeEvent.selection;
     if (start !== end) return;

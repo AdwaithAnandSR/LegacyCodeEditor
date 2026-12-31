@@ -155,7 +155,7 @@ jest.mock("expo-file-system", () => {
       this.handleMode = handleMode;
     }
 
-    readBytes(length: number): Uint8Array {
+    async readBytes(length: number): Promise<Uint8Array> {
       if (this.closed) throw new Error("Handle is closed");
       if (this.handleMode !== "read") throw new Error("Handle is not readable");
       const file = state.files.get(this.handleUri);
@@ -165,7 +165,7 @@ jest.mock("expo-file-system", () => {
       return chunk;
     }
 
-    writeBytes(bytes: Uint8Array): void {
+    async writeBytes(bytes: Uint8Array): Promise<void> {
       if (this.closed) throw new Error("Handle is closed");
       if (this.handleMode !== "write") throw new Error("Handle is not writable");
       const file = state.files.get(this.handleUri);

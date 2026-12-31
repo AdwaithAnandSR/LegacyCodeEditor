@@ -189,9 +189,9 @@ async function copyFileIntoDirectory(
     destinationHandle = destinationFile.open(FileMode.Truncate);
     let copiedChunks = 0;
     while (true) {
-      const chunk = sourceHandle.readBytes(COPY_CHUNK_SIZE);
+      const chunk = await sourceHandle.readBytes(COPY_CHUNK_SIZE);
       if (!chunk || chunk.length === 0) break;
-      destinationHandle.writeBytes(chunk);
+      await destinationHandle.writeBytes(chunk);
       copiedChunks += 1;
       if (copiedChunks % COPY_CHUNKS_PER_YIELD === 0) {
         await yieldToEventLoop();

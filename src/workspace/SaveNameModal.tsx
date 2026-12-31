@@ -6,6 +6,7 @@ import {
   Text,
   TextInput,
   View,
+  type TextInputInstance,
 } from "react-native";
 import {
   KeyboardAvoidingView,
@@ -42,7 +43,7 @@ export function SaveNameModal({
   onSubmit,
 }: SaveNameModalProps) {
   const [name, setName] = useState(initialName);
-  const inputRef = useRef<TextInput>(null);
+  const inputRef = useRef<TextInputInstance | null>(null);
 
   useEffect(() => {
     if (!visible) return;

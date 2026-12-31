@@ -50,7 +50,7 @@ interface ContainerRange {
 }
 
 /**
- * Flatten the tree for a virtualized FlatList while recording each container's
+ * Flatten the tree for a virtualized FlashList while recording each container's
  * full child span. Fixed row heights let a folder expand/collapse animate the
  * whole child block by clipping every row against one shared progress value.
  */
@@ -213,7 +213,7 @@ export function flattenWorkspaceTreeForList({
 
 /**
  * Flatten lazily loaded directory listings into a linear list of rows for
- * FlatList. Each open workspace folder becomes a root row, followed by its
+ * FlashList. Each open workspace folder becomes a root row, followed by its
  * visible descendants. Only expanded folders and roots contribute children,
  * keeping rendering cost proportional to what is visible in the tree.
  */
