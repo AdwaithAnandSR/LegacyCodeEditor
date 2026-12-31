@@ -1,20 +1,13 @@
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  FlatList,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   View,
-  type LayoutChangeEvent,
+  type ListRenderItemInfo,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import {
@@ -27,6 +20,7 @@ import Animated, {
   Easing,
   FadeInDown,
   FadeOutUp,
+  makeMutable,
   ReduceMotion,
   runOnJS,
   useAnimatedStyle,
@@ -35,6 +29,7 @@ import Animated, {
   withRepeat,
   withSequence,
   withTiming,
+  type SharedValue,
 } from "react-native-reanimated";
 
 import { useEditorPreferences } from "../store/useEditorPreferences";
@@ -53,6 +48,11 @@ import {
   type WorkspaceEntry,
   type WorkspaceFolder,
 } from "./workspaceFiles";
+import {
+  flattenWorkspaceTreeForList,
+  WORKSPACE_TREE_ROW_HEIGHTS,
+  type VirtualizedWorkspaceTreeRow,
+} from "./workspaceTree";
 
 const ROW_BASE_PADDING = 8;
 const TREE_INDENT = 14;
@@ -130,98 +130,162 @@ function CollapsibleRegion({
   children: () => ReactNode;
 }) {
   const reducedMotion = useReducedMotion();
-  const [open, setOpen] = useState(expanded);
-  const progress = useSharedValue(expanded ? 1 : 0);
-  const contentHeight = useSharedValue(0);
-  const pendingOpen = useRef(false);
-  const previousExpanded = useRef(expanded);
+  const [renderState, setRenderState] = useState<{
+    visible: boolean;
+    height: number | null;
+  }>(() => ({ visible: expanded, height: null }));
+  const { visible, height: animationHeight } = renderState;
+  const contentHeightRef = useRef(0);
+  const displayedHeightRef = useRef(0);
+  const animationFrameRef = useRef<number | null>(null);
+  const isAnimatingRef = useRef(false);
+  const pendingOpenRef = useRef(false);
+  const previousExpandedRef = useRef(expanded);
 
-  useEffect(() => {
-    if (previousExpanded.current === expanded) return;
-    previousExpanded.current = expanded;
-    pendingOpen.current = false;
+  const stopAnimation = useCallback(() => {
+    if (animationFrameRef.current !== null) {
+      cancelAnimationFrame(animationFrameRef.current);
+      animationFrameRef.current = null;
+    }
+    isAnimatingRef.current = false;
+  }, []);
+
+  const beginExpand = useCallback(() => {
+    stopAnimation();
+    pendingOpenRef.current = false;
+
     if (reducedMotion) {
-      progress.set(expanded ? 1 : 0);
-      runOnJS(setOpen)(expanded);
+      displayedHeightRef.current = contentHeightRef.current;
+      setRenderState({ visible: true, height: null });
       return;
     }
-    if (expanded) {
-      if (contentHeight.value > 0) {
-        progress.set(
-          withTiming(
-            1,
-            { duration: TREE_SLIDE_DURATION, easing: TREE_SLIDE_EASING },
-            (finished) => {
-              if (finished) runOnJS(setOpen)(true);
-            },
-          ),
-        );
+
+    const startHeight = displayedHeightRef.current;
+    const initialTarget = contentHeightRef.current;
+    if (initialTarget <= 0 || Math.abs(initialTarget - startHeight) < 0.5) {
+      displayedHeightRef.current = initialTarget;
+      setRenderState({ visible: true, height: null });
+      return;
+    }
+
+    isAnimatingRef.current = true;
+    setRenderState({ visible: true, height: startHeight });
+
+    let startTime: number | null = null;
+    const step = (timestamp: number) => {
+      if (startTime === null) startTime = timestamp;
+      const progress = Math.min(1, (timestamp - startTime) / TREE_SLIDE_DURATION);
+      const eased = TREE_SLIDE_EASING(progress);
+      const target = contentHeightRef.current;
+      const height = startHeight + (target - startHeight) * eased;
+      displayedHeightRef.current = height;
+      setRenderState({ visible: true, height });
+
+      if (progress < 1) {
+        animationFrameRef.current = requestAnimationFrame(step);
       } else {
-        pendingOpen.current = true;
+        animationFrameRef.current = null;
+        isAnimatingRef.current = false;
+        displayedHeightRef.current = target;
+        setRenderState({ visible: true, height: null });
+      }
+    };
+    animationFrameRef.current = requestAnimationFrame(step);
+  }, [reducedMotion, stopAnimation]);
+
+  const beginCollapse = useCallback(() => {
+    stopAnimation();
+    pendingOpenRef.current = false;
+
+    const startHeight = displayedHeightRef.current;
+    if (reducedMotion || startHeight <= 0) {
+      displayedHeightRef.current = 0;
+      setRenderState({ visible: false, height: null });
+      return;
+    }
+
+    isAnimatingRef.current = true;
+    setRenderState({ visible: true, height: startHeight });
+
+    let startTime: number | null = null;
+    const step = (timestamp: number) => {
+      if (startTime === null) startTime = timestamp;
+      const progress = Math.min(1, (timestamp - startTime) / TREE_SLIDE_DURATION);
+      const eased = TREE_SLIDE_EASING(progress);
+      const height = startHeight * (1 - eased);
+      displayedHeightRef.current = height;
+      setRenderState({ visible: true, height });
+
+      if (progress < 1) {
+        animationFrameRef.current = requestAnimationFrame(step);
+      } else {
+        animationFrameRef.current = null;
+        isAnimatingRef.current = false;
+        displayedHeightRef.current = 0;
+        setRenderState({ visible: false, height: null });
+      }
+    };
+    animationFrameRef.current = requestAnimationFrame(step);
+  }, [reducedMotion, stopAnimation]);
+
+  useEffect(() => {
+    if (previousExpandedRef.current === expanded) return;
+    previousExpandedRef.current = expanded;
+    pendingOpenRef.current = false;
+
+    if (expanded) {
+      if (reducedMotion || contentHeightRef.current > 0) {
+        beginExpand();
+      } else {
+        pendingOpenRef.current = true;
       }
       return;
     }
-    if (contentHeight.value > 0) {
-      progress.set(
-        withTiming(
-          0,
-          { duration: TREE_SLIDE_DURATION, easing: TREE_SLIDE_EASING },
-          (finished) => {
-            if (finished) runOnJS(setOpen)(false);
-          },
-        ),
-      );
-    } else {
-      progress.set(0);
-      runOnJS(setOpen)(false);
-    }
-  }, [contentHeight, expanded, progress, reducedMotion]);
+    beginCollapse();
+  }, [beginCollapse, beginExpand, expanded, reducedMotion]);
 
-  useEffect(() => () => cancelAnimation(progress), [progress]);
-
-  const animatedHeightStyle = useAnimatedStyle(() => ({
-    height: Math.max(0, contentHeight.value * progress.value),
-  }));
+  useEffect(() => () => stopAnimation(), [stopAnimation]);
 
   const handleContentLayout = useCallback(
     (event: LayoutChangeEvent) => {
       const height = event.nativeEvent.layout.height;
-      contentHeight.set(height);
-      if (!pendingOpen.current || height <= 0) return;
-      pendingOpen.current = false;
-      if (reducedMotion) {
-        progress.set(1);
-        setOpen(true);
+      contentHeightRef.current = height;
+      if (pendingOpenRef.current && height > 0) {
+        pendingOpenRef.current = false;
+        beginExpand();
         return;
       }
-      progress.set(
-        withTiming(
-          1,
-          { duration: TREE_SLIDE_DURATION, easing: TREE_SLIDE_EASING },
-          (finished) => {
-            if (finished) runOnJS(setOpen)(true);
-          },
-        ),
-      );
+      if (!isAnimatingRef.current && expanded && visible) {
+        displayedHeightRef.current = height;
+      }
     },
-    [contentHeight, progress, reducedMotion],
+    [beginExpand, expanded, visible],
   );
 
-  if (!expanded && !open) return null;
+  const animating =
+    !reducedMotion && (animationHeight !== null || (expanded && !visible));
+  const showContent = expanded || visible;
+  const content = useMemo(
+    () => (showContent ? children() : null),
+    [children, showContent],
+  );
 
-  const animating = !reducedMotion && expanded !== open;
+  if (!showContent) return null;
 
   return (
-    <Animated.View
-      style={[styles.collapsibleRegion, animating && animatedHeightStyle]}
+    <View
+      style={[
+        styles.collapsibleRegion,
+        animating && { height: animationHeight ?? 0 },
+      ]}
     >
       <View
         style={animating ? styles.collapsibleMeasure : undefined}
         onLayout={handleContentLayout}
       >
-        {children()}
+        {content}
       </View>
-    </Animated.View>
+    </View>
   );
 }
 
