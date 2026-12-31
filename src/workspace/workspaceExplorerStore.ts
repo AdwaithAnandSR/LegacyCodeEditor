@@ -322,6 +322,15 @@ export function createWorkspaceExplorerStore(
         errorByDir: omitKey(state.errorByDir, uri),
       }));
 
+      // Let React paint the spinner and loading placeholder before the
+      // synchronous directory listing runs on the JS thread.
+      await yieldToUi();
+      if (activeDirectoryRequests.get(uri) !== request) return;
+      if (!hasAvailableFolder(get(), uri)) {
+        activeDirectoryRequests.delete(uri);
+        return;
+      }
+
       try {
         const entries = await deps.listDirectory(uri);
         if (activeDirectoryRequests.get(uri) !== request) return;

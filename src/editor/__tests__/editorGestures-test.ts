@@ -325,4 +325,55 @@ describe("editor gestures", () => {
     invoke(selection, "onFinalize");
     expect(fakeStateManager.handleSelectionEnd).toHaveBeenCalledTimes(1);
   });
+
+  test("failed long-press gesture does not abort an active selection handle drag", () => {
+    const state = createGestureSessionState();
+    const {
+      sharedValues,
+      fakeStateManager,
+      selectionGesture: selection,
+      panGesture,
+    } = setupGestures(state);
+    sharedValues.handlesActive.value = true;
+    sharedValues.scrollX.value = 0;
+    sharedValues.scrollY.value = 0;
+    sharedValues.startHandleX.value = 60;
+    sharedValues.startHandleY.value = 43;
+    sharedValues.endHandleX.value = 100;
+    sharedValues.endHandleY.value = 43;
+
+    let scheduledFrame: FrameRequestCallback | null = null;
+    const rafSpy = jest
+      .spyOn(globalThis, "requestAnimationFrame")
+      .mockImplementation((callback) => {
+        scheduledFrame = callback;
+        return 1;
+      });
+
+    try {
+      invoke(panGesture, "onBegin", panEvent({ x: 100, y: 43 }));
+      expect(fakeStateManager.activeHandle).toBe("end");
+      expect(fakeStateManager.isDraggingSelection).toBe(true);
+
+      // The long-press selection gesture always fails when the handle pan wins Exclusive.
+      invoke(selection, "onFinalize");
+      expect(fakeStateManager.activeHandle).toBe("end");
+      expect(fakeStateManager.isDraggingSelection).toBe(true);
+      expect(fakeStateManager.handleSelectionEnd).not.toHaveBeenCalled();
+
+      invoke(panGesture, "onStart");
+      invoke(panGesture, "onUpdate", panEvent({ x: 120, y: 43 }));
+      expect(scheduledFrame).not.toBeNull();
+      const frame = scheduledFrame as FrameRequestCallback | null;
+      scheduledFrame = null;
+      frame?.(0);
+      expect(fakeStateManager.handleHandleDrag).toHaveBeenCalledWith(120, 43);
+
+      invoke(panGesture, "onEnd", panEvent({ x: 120, y: 43 }));
+      expect(fakeStateManager.activeHandle).toBeNull();
+      expect(fakeStateManager.isDraggingSelection).toBe(false);
+    } finally {
+      rafSpy.mockRestore();
+    }
+  });
 });

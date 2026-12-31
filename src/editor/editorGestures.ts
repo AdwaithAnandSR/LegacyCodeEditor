@@ -174,18 +174,14 @@ export function createManagedEditorGestures({
   };
 
   const finishSelectionOnJS = () => {
-    const wasActive =
-      stateManager.isDraggingSelection ||
-      stateManager.activeHandle !== null ||
-      state.gestureOwner === 'selection';
+    // The long-press selection gesture fails whenever the scroll/handle pan gesture wins
+    // the Exclusive composition. Only tear down document state that this gesture owns;
+    // otherwise the failed long-press finalize would abort an active handle drag.
+    if (state.gestureOwner !== 'selection') return;
     stateManager.isDraggingSelection = false;
     stateManager.activeHandle = null;
-    if (state.gestureOwner === 'selection') {
-      stateManager.handleSelectionEnd();
-      state.gestureOwner = null;
-    } else if (wasActive) {
-      stateManager.invalidate();
-    }
+    stateManager.handleSelectionEnd();
+    state.gestureOwner = null;
   };
 
   const handleTapOnJS = (x: number, y: number, wasScrolling: boolean) => {

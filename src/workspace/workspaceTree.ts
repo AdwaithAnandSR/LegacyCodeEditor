@@ -3,6 +3,7 @@ import type { WorkspaceEntry, WorkspaceFolder } from "./workspaceFiles";
 export type WorkspaceTreeRow =
   | { key: string; kind: "root"; depth: 0; folder: WorkspaceFolder }
   | { key: string; kind: "entry"; depth: number; entry: WorkspaceEntry }
+  | { key: string; kind: "loading"; depth: number; uri: string }
   | { key: string; kind: "error"; depth: number; uri: string; message: string }
   | { key: string; kind: "empty"; depth: number; uri: string };
 
@@ -43,7 +44,15 @@ export function flattenWorkspaceTree({
         entry,
       });
       if (!entry.isDirectory || expandedDirs[entry.uri] !== true) continue;
-      if (loadingDirs[entry.uri] === true) continue;
+      if (loadingDirs[entry.uri] === true) {
+        rows.push({
+          key: `${rootUri}:loading:${entry.uri}`,
+          kind: "loading",
+          depth: depth + 1,
+          uri: entry.uri,
+        });
+        continue;
+      }
 
       const error = errorByDir[entry.uri];
       if (error) {

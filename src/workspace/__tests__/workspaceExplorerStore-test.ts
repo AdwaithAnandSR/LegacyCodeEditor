@@ -426,6 +426,9 @@ describe("workspace explorer lazy directory loading", () => {
     const expanding = store.getState().toggleDirectory(src.uri);
     expect(store.getState().expandedDirs[src.uri]).toBe(true);
     expect(store.getState().loadingDirs[src.uri]).toBe(true);
+    // Yields to the UI thread so the loading state can paint before listing.
+    expect(listDirectory).not.toHaveBeenCalled();
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(listDirectory).toHaveBeenCalledWith(src.uri);
 
     // Duplicate taps while a folder is loading are ignored.

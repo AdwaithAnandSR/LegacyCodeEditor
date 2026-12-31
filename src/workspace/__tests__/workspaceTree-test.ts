@@ -174,6 +174,12 @@ describe("flattenWorkspaceTree", () => {
         entry: loadingDir,
       },
       {
+        key: `${ROOT_URI}:loading:${loadingDir.uri}`,
+        kind: "loading",
+        depth: 2,
+        uri: loadingDir.uri,
+      },
+      {
         key: `${ROOT_URI}:entry:${pendingDir.uri}`,
         kind: "entry",
         depth: 1,

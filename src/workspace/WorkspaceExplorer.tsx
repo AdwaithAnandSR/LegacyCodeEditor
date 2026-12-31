@@ -16,9 +16,17 @@ import {
 } from "expo-router/drawer";
 import { KeyboardController } from "react-native-keyboard-controller";
 import Animated, {
+  cancelAnimation,
+  Easing,
   FadeInDown,
   FadeOutUp,
   ReduceMotion,
+  useAnimatedStyle,
+  useReducedMotion,
+  useSharedValue,
+  withRepeat,
+  withSequence,
+  withTiming,
 } from "react-native-reanimated";
 
 import { useEditorPreferences } from "../store/useEditorPreferences";
@@ -44,6 +52,7 @@ const TREE_INDENT = 14;
 const LONG_PRESS_DELAY = 400;
 const NOTICE_ENTER_DURATION = 220;
 const NOTICE_EXIT_DURATION = 180;
+const LOADING_PULSE_DURATION = 520;
 
 type ExplorerMenuTarget =
   | { kind: "root"; folder: WorkspaceFolder }
@@ -101,6 +110,47 @@ function NoticeBanner({
         <Text style={styles.bannerDismiss}>✕</Text>
       </Pressable>
     </Animated.View>
+  );
+}
+
+function FolderLoadingRow({ paddingLeft }: { paddingLeft: number }) {
+  const reducedMotion = useReducedMotion();
+  const pulse = useSharedValue(reducedMotion ? 0.7 : 0.3);
+
+  useEffect(() => {
+    if (reducedMotion) {
+      pulse.value = 0.7;
+      return;
+    }
+    pulse.value = withRepeat(
+      withSequence(
+        withTiming(0.95, {
+          duration: LOADING_PULSE_DURATION,
+          easing: Easing.inOut(Easing.ease),
+        }),
+        withTiming(0.3, {
+          duration: LOADING_PULSE_DURATION,
+          easing: Easing.inOut(Easing.ease),
+        }),
+      ),
+      -1,
+    );
+    return () => cancelAnimation(pulse);
+  }, [pulse, reducedMotion]);
+
+  const pulseStyle = useAnimatedStyle(() => ({
+    opacity: pulse.value,
+  }));
+
+  return (
+    <View
+      style={[styles.row, styles.loadingRow, { paddingLeft }]}
+      accessibilityRole="progressbar"
+      accessibilityLabel="Loading folder contents"
+    >
+      <View style={styles.chevronSlot} />
+      <Animated.View style={[styles.loadingSkeleton, pulseStyle]} />
+    </View>
   );
 }
 
@@ -387,6 +437,10 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
             {isAppRoot ? <Text style={styles.appRootBadge}>LOCAL</Text> : null}
           </Pressable>
         );
+      }
+
+      if (item.kind === "loading") {
+        return <FolderLoadingRow paddingLeft={paddingLeft} />;
       }
 
       if (item.kind === "empty") {
@@ -1209,6 +1263,15 @@ const styles = StyleSheet.create({
     borderRadius: 3,
     backgroundColor: "#E5C07B",
     marginLeft: 6,
+  },
+  loadingRow: {
+    minHeight: 30,
+  },
+  loadingSkeleton: {
+    width: 112,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: "#4A4A4E",
   },
   emptyFolderText: {
     color: "#8A8A8A",
