@@ -1,3 +1,5 @@
+import { PixelRatio } from "react-native";
+
 import type { WorkspaceEntry, WorkspaceFolder } from "./workspaceFiles";
 
 export type WorkspaceTreeRow =
@@ -17,13 +19,17 @@ export interface WorkspaceTreeInput {
 }
 
 // Keep every row the same fixed height so FlashList's index-based layout stays
-// aligned when rows are inserted or removed during folder toggles.
+// aligned when rows are inserted or removed during folder toggles. Snap the
+// height to the device pixel grid because FlashList measures rounded values;
+// otherwise its layout drifts from these offsets by 1-3px across many rows.
+const WORKSPACE_TREE_ROW_HEIGHT = PixelRatio.roundToNearestPixel(34);
+
 export const WORKSPACE_TREE_ROW_HEIGHTS = {
-  root: 34,
-  entry: 34,
-  loading: 34,
-  error: 34,
-  empty: 34,
+  root: WORKSPACE_TREE_ROW_HEIGHT,
+  entry: WORKSPACE_TREE_ROW_HEIGHT,
+  loading: WORKSPACE_TREE_ROW_HEIGHT,
+  error: WORKSPACE_TREE_ROW_HEIGHT,
+  empty: WORKSPACE_TREE_ROW_HEIGHT,
 } as const;
 
 export interface WorkspaceTreeRowGroup {
