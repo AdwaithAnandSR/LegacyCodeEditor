@@ -92,6 +92,28 @@ function getGroupTotalHeight(
   return 0;
 }
 
+function getSlideTrimTargetHeight(
+  groupStartY: number | null,
+  windowHeight: number,
+  list: FlashListRef<VirtualizedWorkspaceTreeRow> | null,
+): number {
+  let trimTargetHeight = windowHeight + TREE_ANIMATION_TRIM_BUFFER;
+  if (groupStartY === null || !list) return trimTargetHeight;
+  try {
+    const listHeight = list.getWindowSize().height;
+    const viewportHeight = listHeight > 0 ? listHeight : windowHeight;
+    const absoluteScrollOffset = list.getAbsoluteLastScrollOffset();
+    const visibleBelow = Math.max(
+      0,
+      absoluteScrollOffset + viewportHeight - groupStartY,
+    );
+    trimTargetHeight = visibleBelow + TREE_ANIMATION_TRIM_BUFFER;
+  } catch {
+    // Fall back to a viewport-sized prefix if the native list is not ready.
+  }
+  return trimTargetHeight;
+}
+
 type ExplorerMenuTarget =
   | { kind: "root"; folder: WorkspaceFolder }
   | { kind: "entry"; entry: WorkspaceEntry };
@@ -192,26 +214,27 @@ function FolderLoadingRow({ paddingLeft }: { paddingLeft: number }) {
   );
 }
 
-interface GroupProgress {
+interface OmittedRange {
+  start: number;
+  end: number;
+}
+
+interface FolderAnimationHandle {
+  visibleHeight: SharedValue<number>;
+  layoutHeight: SharedValue<number>;
+  active: SharedValue<number>;
+}
+
+interface RowClipGroup {
+  active: SharedValue<number>;
   height: SharedValue<number>;
   offset: number;
 }
 
-interface GroupShift {
+interface RowShiftGroup {
+  active: SharedValue<number>;
   height: SharedValue<number>;
-  prefixHeight: number;
-}
-
-interface ShiftContribution extends GroupShift {
-  end: number;
-  totalHeight: number;
-  uri: string;
-  token: number;
-}
-
-interface OmittedRange {
-  start: number;
-  end: number;
+  layoutHeight: SharedValue<number>;
 }
 
 interface ActiveSlide {
@@ -230,10 +253,193 @@ interface SlideRuntime {
   targetHeight: number;
 }
 
-interface WorkspaceTreeRowItemProps {
+interface SlideLayout {
+  omittedRanges: OmittedRange[];
+  activeLayoutHeights: Map<string, number>;
+}
+
+const EMPTY_CLIP_GROUPS: RowClipGroup[] = [];
+const EMPTY_SHIFT_GROUPS: RowShiftGroup[] = [];
+const ROW_GROUP_ENTRY_SEPARATOR = "\u0001";
+const ROW_GROUP_OFFSET_SEPARATOR = "\u0000";
+
+function getRowFolderUri(row: VirtualizedWorkspaceTreeRow): string | null {
+  if (row.kind === "root") return row.folder.uri;
+  if (row.kind === "entry" && row.entry.isDirectory) return row.entry.uri;
+  return null;
+}
+
+function getRowClipKey(groups: VirtualizedWorkspaceTreeRow["groups"]): string {
+  let key = "";
+  for (let index = 0; index < groups.length; index += 1) {
+    const group = groups[index];
+    if (index > 0) key += ROW_GROUP_ENTRY_SEPARATOR;
+    key += `${group.uri}${ROW_GROUP_OFFSET_SEPARATOR}${group.offset}`;
+  }
+  return key;
+}
+
+function buildClipGroups(
+  clipKey: string,
+  handles: ReadonlyMap<string, FolderAnimationHandle>,
+): RowClipGroup[] {
+  if (!clipKey) return EMPTY_CLIP_GROUPS;
+  const groups: RowClipGroup[] = [];
+  for (const entry of clipKey.split(ROW_GROUP_ENTRY_SEPARATOR)) {
+    const separatorIndex = entry.lastIndexOf(ROW_GROUP_OFFSET_SEPARATOR);
+    if (separatorIndex < 0) continue;
+    const handle = handles.get(entry.slice(0, separatorIndex));
+    if (!handle) continue;
+    groups.push({
+      active: handle.active,
+      height: handle.visibleHeight,
+      offset: Number(
+        entry.slice(separatorIndex + ROW_GROUP_OFFSET_SEPARATOR.length),
+      ),
+    });
+  }
+  return groups.length > 0 ? groups : EMPTY_CLIP_GROUPS;
+}
+
+function buildShiftGroups(
+  shiftPrefix: string,
+  clipKey: string,
+  handles: ReadonlyMap<string, FolderAnimationHandle>,
+): RowShiftGroup[] {
+  if (!shiftPrefix) return EMPTY_SHIFT_GROUPS;
+  const ancestorUris = new Set<string>();
+  if (clipKey) {
+    for (const entry of clipKey.split(ROW_GROUP_ENTRY_SEPARATOR)) {
+      const separatorIndex = entry.lastIndexOf(ROW_GROUP_OFFSET_SEPARATOR);
+      if (separatorIndex >= 0) {
+        ancestorUris.add(entry.slice(0, separatorIndex));
+      }
+    }
+  }
+  const groups: RowShiftGroup[] = [];
+  for (const uri of shiftPrefix.split(ROW_GROUP_ENTRY_SEPARATOR)) {
+    if (ancestorUris.has(uri)) continue;
+    const handle = handles.get(uri);
+    if (!handle) continue;
+    groups.push({
+      active: handle.active,
+      height: handle.visibleHeight,
+      layoutHeight: handle.layoutHeight,
+    });
+  }
+  return groups.length > 0 ? groups : EMPTY_SHIFT_GROUPS;
+}
+
+function getTrimPrefixHeight(
+  rows: VirtualizedWorkspaceTreeRow[],
+  uri: string,
+  trimTargetHeight: number,
+  totalHeight: number,
+): number {
+  if (trimTargetHeight <= 0) return 0;
+  let prefixHeight = 0;
+  for (const row of rows) {
+    if (!row.groups.some((group) => group.uri === uri)) continue;
+    prefixHeight += row.height;
+    if (prefixHeight >= trimTargetHeight) return prefixHeight;
+  }
+  return totalHeight > 0 ? totalHeight : prefixHeight;
+}
+
+function countExpandedDirectoryRows(
+  uri: string,
+  entriesByDir: Record<string, WorkspaceEntry[]>,
+  expandedDirs: Record<string, boolean>,
+  loadingDirs: Record<string, boolean>,
+  errorByDir: Record<string, string>,
+): number {
+  if (loadingDirs[uri] === true) return 1;
+  if (errorByDir[uri]) return 1;
+  return countExpandedChildRows(
+    uri,
+    entriesByDir,
+    expandedDirs,
+    loadingDirs,
+    errorByDir,
+  );
+}
+
+function countExpandedChildRows(
+  directoryUri: string,
+  entriesByDir: Record<string, WorkspaceEntry[]>,
+  expandedDirs: Record<string, boolean>,
+  loadingDirs: Record<string, boolean>,
+  errorByDir: Record<string, string>,
+): number {
+  const entries = entriesByDir[directoryUri];
+  if (!entries) return 0;
+  if (entries.length === 0) return 1;
+  let count = 0;
+  for (const entry of entries) {
+    count += 1;
+    if (entry.isDirectory && expandedDirs[entry.uri] === true) {
+      count += countExpandedDirectoryRows(
+        entry.uri,
+        entriesByDir,
+        expandedDirs,
+        loadingDirs,
+        errorByDir,
+      );
+    }
+  }
+  return count;
+}
+
+function getExpandedGroupLayoutHeight(
+  rowCount: number,
+  trimTargetHeight: number,
+): number {
+  if (rowCount <= 0 || trimTargetHeight <= 0) return 0;
+  const rowHeight = WORKSPACE_TREE_ROW_HEIGHTS.entry;
+  return (
+    Math.min(rowCount, Math.ceil(trimTargetHeight / rowHeight)) * rowHeight
+  );
+}
+
+function getSlideLayout(
+  rows: VirtualizedWorkspaceTreeRow[],
+  activeSlides: Record<string, ActiveSlide>,
+): SlideLayout {
+  const omittedRanges: OmittedRange[] = [];
+  const activeLayoutHeights = new Map<string, number>();
+  for (const [slideUri, slide] of Object.entries(activeSlides)) {
+    let firstIndex = -1;
+    let endIndex = -1;
+    let totalHeight = 0;
+    for (let index = 0; index < rows.length; index += 1) {
+      const group = rows[index].groups.find((item) => item.uri === slideUri);
+      if (!group) continue;
+      if (firstIndex === -1) {
+        firstIndex = index;
+        totalHeight = group.totalHeight;
+      }
+      endIndex = index + 1;
+    }
+    if (firstIndex === -1) continue;
+
+    let prefixHeight = 0;
+    let keepEnd = firstIndex;
+    while (keepEnd < endIndex && prefixHeight < slide.trimTargetHeight) {
+      prefixHeight += rows[keepEnd].height;
+      keepEnd += 1;
+    }
+    if (keepEnd < endIndex) {
+      omittedRanges.push({ start: keepEnd, end: endIndex });
+    } else {
+      prefixHeight = totalHeight;
+    }
+    activeLayoutHeights.set(slideUri, prefixHeight);
+  }
+  return { omittedRanges, activeLayoutHeights };
+}
+
+interface WorkspaceTreeRowContentProps {
   row: VirtualizedWorkspaceTreeRow;
-  shiftGroups: GroupShift[] | undefined;
-  activeSlides: Record<string, ActiveSlide>;
   expandedDirs: Record<string, boolean>;
   collapsedRoots: Record<string, boolean>;
   loadingDirs: Record<string, boolean>;
@@ -250,10 +456,64 @@ interface WorkspaceTreeRowItemProps {
   onFolderLongPress: (folder: WorkspaceFolder) => void;
 }
 
+interface WorkspaceTreeRowItemProps extends WorkspaceTreeRowContentProps {
+  shiftPrefix: string;
+  folderHandles: ReadonlyMap<string, FolderAnimationHandle>;
+}
+
 function WorkspaceTreeRowItem({
+  shiftPrefix,
+  folderHandles,
+  ...contentProps
+}: WorkspaceTreeRowItemProps) {
+  // Keep the animation worklet inputs stable across row re-renders. React
+  // Compiler prunes values used only by a Reanimated worklet, so this wrapper
+  // opts out while the row content below remains compiler-optimized.
+  "use no memo";
+  const rowHeight = contentProps.row.height;
+  const clipKey = getRowClipKey(contentProps.row.groups);
+  const clipGroups = useMemo(
+    () => buildClipGroups(clipKey, folderHandles),
+    [clipKey, folderHandles],
+  );
+  const shiftGroups = useMemo(
+    () => buildShiftGroups(shiftPrefix, clipKey, folderHandles),
+    [shiftPrefix, clipKey, folderHandles],
+  );
+
+  const animatedStyle = useAnimatedStyle(() => {
+    let height = rowHeight;
+    for (let index = 0; index < clipGroups.length; index += 1) {
+      const group = clipGroups[index];
+      if (group.active.value === 0) continue;
+      const visibleHeight = group.height.value - group.offset;
+      if (visibleHeight <= 0) {
+        height = 0;
+        break;
+      }
+      if (visibleHeight < height) height = visibleHeight;
+    }
+
+    let translateY = 0;
+    for (let index = 0; index < shiftGroups.length; index += 1) {
+      const group = shiftGroups[index];
+      if (group.active.value === 0) continue;
+      translateY += group.height.value - group.layoutHeight.value;
+    }
+    return { height, transform: [{ translateY }] };
+  });
+
+  return (
+    <View style={[styles.flashRow, { height: rowHeight }]}>
+      <Animated.View style={[styles.virtualRow, animatedStyle]}>
+        <WorkspaceTreeRowContent {...contentProps} />
+      </Animated.View>
+    </View>
+  );
+}
+
+function WorkspaceTreeRowContent({
   row,
-  shiftGroups,
-  activeSlides,
   expandedDirs,
   collapsedRoots,
   loadingDirs,
@@ -268,42 +528,7 @@ function WorkspaceTreeRowItem({
   onOpenFile,
   onEntryLongPress,
   onFolderLongPress,
-}: WorkspaceTreeRowItemProps) {
-  const rowGroups = useMemo<GroupProgress[]>(
-    () =>
-      row.groups.flatMap((group) => {
-        const slide = activeSlides[group.uri];
-        if (!slide) return [];
-        return [{ height: slide.height, offset: group.offset }];
-      }),
-    [activeSlides, row.groups],
-  );
-
-  const animatedHeightStyle = useAnimatedStyle(() => {
-    let height = row.height;
-    for (let index = 0; index < rowGroups.length; index += 1) {
-      const group = rowGroups[index];
-      const visibleHeight = group.height.value - group.offset;
-      if (visibleHeight <= 0) {
-        height = 0;
-        break;
-      }
-      if (visibleHeight < height) height = visibleHeight;
-    }
-    return { height };
-  });
-
-  const animatedShiftStyle = useAnimatedStyle(() => {
-    let translateY = 0;
-    if (shiftGroups) {
-      for (let index = 0; index < shiftGroups.length; index += 1) {
-        const group = shiftGroups[index];
-        translateY += group.height.value - group.prefixHeight;
-      }
-    }
-    return { transform: [{ translateY }] };
-  });
-
+}: WorkspaceTreeRowContentProps) {
   const paddingLeft = ROW_BASE_PADDING + row.depth * TREE_INDENT;
   let content;
 
@@ -449,15 +674,7 @@ function WorkspaceTreeRowItem({
     );
   }
 
-  return (
-    <Animated.View
-      style={[styles.flashRow, { height: row.height }, animatedShiftStyle]}
-    >
-      <Animated.View style={[styles.virtualRow, animatedHeightStyle]}>
-        {content}
-      </Animated.View>
-    </Animated.View>
-  );
+  return content;
 }
 
 export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
@@ -504,9 +721,13 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     Record<string, boolean>
   >({});
   const [activeSlides, setActiveSlides] = useState<Record<string, ActiveSlide>>({});
+  const [folderHandleSnapshot, setFolderHandleSnapshot] = useState<
+    ReadonlyMap<string, FolderAnimationHandle>
+  >(() => new Map());
   const activeSlidesRef = useRef<Record<string, ActiveSlide>>({});
   const listRef = useRef<FlashListRef<VirtualizedWorkspaceTreeRow>>(null);
-  const groupHeightMapRef = useRef(new Map<string, SharedValue<number>>());
+  const folderHandlesRef = useRef(new Map<string, FolderAnimationHandle>());
+  const activeHandleUrisRef = useRef(new Set<string>());
   const slideRuntimeRef = useRef(new Map<string, SlideRuntime>());
   const animationTokensRef = useRef(new Map<string, number>());
 
@@ -515,14 +736,16 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
   }, []);
 
   useEffect(() => {
-    const groupHeightMap = groupHeightMapRef.current;
+    const folderHandles = folderHandlesRef.current;
+    const activeHandleUris = activeHandleUrisRef.current;
     const slideRuntime = slideRuntimeRef.current;
     const animationTokens = animationTokensRef.current;
     return () => {
-      for (const height of groupHeightMap.values()) {
-        cancelAnimation(height);
+      for (const handle of folderHandles.values()) {
+        cancelAnimation(handle.visibleHeight);
       }
-      groupHeightMap.clear();
+      folderHandles.clear();
+      activeHandleUris.clear();
       slideRuntime.clear();
       animationTokens.clear();
       activeSlidesRef.current = {};
@@ -591,68 +814,12 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     errorByDir,
   });
 
-  const omittedRanges: OmittedRange[] = [];
-  const shiftContributions: ShiftContribution[] = [];
-  for (const [slideUri, slide] of Object.entries(activeSlides)) {
-    let firstIndex = -1;
-    let endIndex = -1;
-    let totalHeight = 0;
-    for (let index = 0; index < rows.length; index += 1) {
-      const group = rows[index].groups.find((item) => item.uri === slideUri);
-      if (!group) continue;
-      if (firstIndex === -1) {
-        firstIndex = index;
-        totalHeight = group.totalHeight;
-      }
-      endIndex = index + 1;
-    }
-    if (firstIndex === -1) continue;
-
-    let prefixHeight = 0;
-    let keepEnd = firstIndex;
-    while (keepEnd < endIndex && prefixHeight < slide.trimTargetHeight) {
-      prefixHeight += rows[keepEnd].height;
-      keepEnd += 1;
-    }
-    if (keepEnd < endIndex) {
-      omittedRanges.push({ start: keepEnd, end: endIndex });
-    } else {
-      prefixHeight = totalHeight;
-    }
-    shiftContributions.push({
-      end: endIndex,
-      height: slide.height,
-      totalHeight,
-      prefixHeight,
-      uri: slideUri,
-      token: slide.token,
-    });
-  }
-
-  // Shifting rows change their animated worklet inputs when a folder starts or
-  // finishes animating. Including those inputs in the FlashList key forces a
-  // fresh cell so the initial transform is correct before the first paint.
-  const withAnimationKey = (
-    row: VirtualizedWorkspaceTreeRow,
-    originalIndex: number,
-  ): VirtualizedWorkspaceTreeRow => {
-    if (shiftContributions.length === 0) return row;
-    let signature = "";
-    for (let index = 0; index < shiftContributions.length; index += 1) {
-      const shift = shiftContributions[index];
-      if (originalIndex < shift.end) continue;
-      signature += `|${shift.uri}:${shift.token}:${shift.totalHeight}:${shift.prefixHeight}`;
-    }
-    if (!signature) return row;
-    return { ...row, key: `${row.key}${signature}` };
-  };
+  const { omittedRanges } = getSlideLayout(rows, activeSlides);
 
   let displayRows: VirtualizedWorkspaceTreeRow[] = rows;
-  let displayOriginalIndices: number[] | null = null;
   if (omittedRanges.length > 0) {
     omittedRanges.sort((first, second) => first.start - second.start);
     const nextRows: VirtualizedWorkspaceTreeRow[] = [];
-    const nextIndices: number[] = [];
     let rangeIndex = 0;
     for (let index = 0; index < rows.length; index += 1) {
       while (
@@ -663,43 +830,68 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
       }
       const range = omittedRanges[rangeIndex];
       if (range && index >= range.start && index < range.end) continue;
-      nextRows.push(withAnimationKey(rows[index], index));
-      nextIndices.push(index);
+      nextRows.push(rows[index]);
     }
     displayRows = nextRows;
-    displayOriginalIndices = nextIndices;
-  } else if (shiftContributions.length > 0) {
-    displayRows = rows.map((row, index) => withAnimationKey(row, index));
   }
 
-  const prepareTreeLayoutChange = useCallback(() => {
-    try {
-      // Prevent FlashList from recycling cells into new keys during the
-      // folder slide, which would briefly paint a recycled animated style.
-      listRef.current?.prepareForLayoutAnimationRender();
-    } catch {
-      // The native list may not be ready yet; the next render is still safe.
+  // Every row receives the folder rows above it as a stable prefix key. The
+  // cells build their Reanimated worklet inputs from persistent per-folder
+  // shared values, so a folder toggle never changes the row key or remounts a
+  // cell.
+  const displayShiftPrefixes: string[] = [];
+  let displayShiftPrefix = "";
+  for (const row of displayRows) {
+    displayShiftPrefixes.push(displayShiftPrefix);
+    const folderUri = getRowFolderUri(row);
+    if (folderUri) {
+      displayShiftPrefix = displayShiftPrefix
+        ? `${displayShiftPrefix}${ROW_GROUP_ENTRY_SEPARATOR}${folderUri}`
+        : folderUri;
     }
-  }, []);
-
-  useEffect(() => {
-    return workspaceExplorerStore.subscribe((state, previousState) => {
-      if (Object.keys(activeSlidesRef.current).length === 0) return;
-      if (
-        state.entriesByDir !== previousState.entriesByDir ||
-        state.loadingDirs !== previousState.loadingDirs ||
-        state.errorByDir !== previousState.errorByDir
-      ) {
-        // Directory contents can arrive mid-animation and change row heights.
-        prepareTreeLayoutChange();
-      }
-    });
-  }, [prepareTreeLayoutChange]);
+  }
 
   const updateActiveSlides = useCallback((next: Record<string, ActiveSlide>) => {
     activeSlidesRef.current = next;
     setActiveSlides(next);
   }, []);
+
+  const ensureFolderHandle = useCallback((uri: string): FolderAnimationHandle => {
+    const handles = folderHandlesRef.current;
+    const existing = handles.get(uri);
+    if (existing) return existing;
+    const handle: FolderAnimationHandle = {
+      visibleHeight: makeMutable(0),
+      layoutHeight: makeMutable(0),
+      active: makeMutable(0),
+    };
+    handles.set(uri, handle);
+    return handle;
+  }, []);
+
+  const publishFolderHandles = useCallback(() => {
+    setFolderHandleSnapshot(new Map(folderHandlesRef.current));
+  }, []);
+
+  useEffect(() => {
+    for (const row of rows) {
+      const folderUri = getRowFolderUri(row);
+      if (folderUri) ensureFolderHandle(folderUri);
+      for (const group of row.groups) ensureFolderHandle(group.uri);
+    }
+    if (
+      folderHandlesRef.current.size !== folderHandleSnapshot.size &&
+      Object.keys(activeSlides).length === 0
+    ) {
+      publishFolderHandles();
+    }
+  }, [
+    rows,
+    activeSlides,
+    folderHandleSnapshot,
+    ensureFolderHandle,
+    publishFolderHandles,
+  ]);
 
   const removeClosingContainer = useCallback((uri: string) => {
     setClosingContainers((previous) => {
@@ -730,7 +922,6 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
         nextAnimationToken(uri);
         cancelAnimation(slide.height);
         slideRuntimeRef.current.delete(uri);
-        groupHeightMapRef.current.delete(uri);
         if (slide.mode === "collapse") removeClosingContainer(uri);
         delete next[uri];
       }
@@ -749,56 +940,29 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     [finalizeSlides],
   );
 
-  const getSlideStart = useCallback(
-    (uri: string) => {
-      let ancestorUris: string[] = [];
-      let groupStartY: number | null = null;
-      let rowBottom = LIST_CONTENT_PADDING_TOP;
-      for (const row of rows) {
-        rowBottom += row.height;
-        const isFolderRow =
-          (row.kind === "root" && row.folder.uri === uri) ||
-          (row.kind === "entry" &&
-            row.entry.isDirectory &&
-            row.entry.uri === uri);
-        if (!isFolderRow) continue;
-        ancestorUris = row.groups.map((group) => group.uri);
-        groupStartY = rowBottom;
-        break;
-      }
-
-      let trimTargetHeight = windowHeight + TREE_ANIMATION_TRIM_BUFFER;
-      const list = listRef.current;
-      if (groupStartY !== null && list) {
-        try {
-          const listHeight = list.getWindowSize().height;
-          const viewportHeight = listHeight > 0 ? listHeight : windowHeight;
-          const absoluteScrollOffset = list.getAbsoluteLastScrollOffset();
-          const visibleBelow = Math.max(
-            0,
-            absoluteScrollOffset + viewportHeight - groupStartY,
-          );
-          trimTargetHeight = visibleBelow + TREE_ANIMATION_TRIM_BUFFER;
-        } catch {
-          // Fall back to a viewport-sized prefix if the native list is not ready.
-        }
-      }
-      return { ancestorUris, trimTargetHeight };
-    },
-    [rows, windowHeight],
-  );
-
-  const getGroupHeight = useCallback(
-    (uri: string, initialValue = 0): SharedValue<number> => {
-      const heightMap = groupHeightMapRef.current;
-      const existing = heightMap.get(uri);
-      if (existing) return existing;
-      const height = makeMutable(initialValue);
-      heightMap.set(uri, height);
-      return height;
-    },
-    [],
-  );
+  const getSlideStart = (uri: string) => {
+    let ancestorUris: string[] = [];
+    let groupStartY: number | null = null;
+    let rowBottom = LIST_CONTENT_PADDING_TOP;
+    for (const row of rows) {
+      rowBottom += row.height;
+      const isFolderRow =
+        (row.kind === "root" && row.folder.uri === uri) ||
+        (row.kind === "entry" &&
+          row.entry.isDirectory &&
+          row.entry.uri === uri);
+      if (!isFolderRow) continue;
+      ancestorUris = row.groups.map((group) => group.uri);
+      groupStartY = rowBottom;
+      break;
+    }
+    const trimTargetHeight = getSlideTrimTargetHeight(
+      groupStartY,
+      windowHeight,
+      listRef.current,
+    );
+    return { ancestorUris, trimTargetHeight };
+  };
 
   const finishSlide = useCallback(
     (uri: string, token: number) => {
@@ -806,14 +970,12 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
       if (runtime?.token === token) slideRuntimeRef.current.delete(uri);
       const current = activeSlidesRef.current;
       if (current[uri]?.token !== token) return;
-      prepareTreeLayoutChange();
       const next = { ...current };
       delete next[uri];
       updateActiveSlides(next);
-      groupHeightMapRef.current.delete(uri);
       removeClosingContainer(uri);
     },
-    [prepareTreeLayoutChange, removeClosingContainer, updateActiveSlides],
+    [removeClosingContainer, updateActiveSlides],
   );
 
   const handleSlideAnimationFinished = useCallback(
@@ -855,22 +1017,55 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     [handleSlideAnimationFinished],
   );
 
-  const startExpandAnimation = (uri: string, expectsContent = false) => {
-    prepareTreeLayoutChange();
+  const startExpandAnimation = (
+    uri: string,
+    expectsContent = false,
+    isRoot = false,
+  ) => {
     const { ancestorUris, trimTargetHeight } = getSlideStart(uri);
     finalizeConflictingSlides(uri, ancestorUris, reducedMotion);
     const token = nextAnimationToken(uri);
     removeClosingContainer(uri);
+    const hadPublishedHandle = folderHandleSnapshot.has(uri);
+    const handle = ensureFolderHandle(uri);
+    if (!hadPublishedHandle) publishFolderHandles();
+    cancelAnimation(handle.visibleHeight);
     if (reducedMotion) {
-      const existing = groupHeightMapRef.current.get(uri);
-      if (existing) cancelAnimation(existing);
-      groupHeightMapRef.current.delete(uri);
       slideRuntimeRef.current.delete(uri);
       return;
     }
     // Height is stored in pixels so a folder can grow (for example when its
-    // directory listing finishes loading) without rescaling or jumping.
-    const height = getGroupHeight(uri, 0);
+    // directory listing finishes loading) without rescaling or jumping. The
+    // initial trimmed prefix is computed before render so the first animated
+    // frame already shifts the rows after this folder to the right position.
+    const explorerState = workspaceExplorerStore.getState();
+    const futureRowCount = isRoot
+      ? explorerState.errorByDir[uri]
+        ? 1
+        : countExpandedChildRows(
+            uri,
+            explorerState.entriesByDir,
+            explorerState.expandedDirs,
+            explorerState.loadingDirs,
+            explorerState.errorByDir,
+          )
+      : expectsContent
+        ? 1
+        : countExpandedChildRows(
+            uri,
+            explorerState.entriesByDir,
+            explorerState.expandedDirs,
+            explorerState.loadingDirs,
+            explorerState.errorByDir,
+          );
+    const initialLayoutHeight = getExpandedGroupLayoutHeight(
+      futureRowCount,
+      trimTargetHeight,
+    );
+    handle.visibleHeight.value = 0;
+    handle.layoutHeight.value = initialLayoutHeight;
+    activeHandleUrisRef.current.add(uri);
+    handle.active.value = 1;
     slideRuntimeRef.current.set(uri, {
       token,
       started: false,
@@ -884,27 +1079,36 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
         mode: "expand",
         trimTargetHeight,
         ancestorUris,
-        height,
+        height: handle.visibleHeight,
         token,
       },
     });
   };
 
   const startCollapseAnimation = (uri: string) => {
-    prepareTreeLayoutChange();
     const { ancestorUris, trimTargetHeight } = getSlideStart(uri);
     const totalHeight = getGroupTotalHeight(rows, uri);
     finalizeConflictingSlides(uri, ancestorUris, reducedMotion);
     const token = nextAnimationToken(uri);
+    const hadPublishedHandle = folderHandleSnapshot.has(uri);
+    const handle = ensureFolderHandle(uri);
+    if (!hadPublishedHandle) publishFolderHandles();
+    cancelAnimation(handle.visibleHeight);
     if (reducedMotion) {
-      const existing = groupHeightMapRef.current.get(uri);
-      if (existing) cancelAnimation(existing);
-      groupHeightMapRef.current.delete(uri);
       slideRuntimeRef.current.delete(uri);
       removeClosingContainer(uri);
       return;
     }
-    const height = getGroupHeight(uri, totalHeight);
+    const initialLayoutHeight = getTrimPrefixHeight(
+      rows,
+      uri,
+      trimTargetHeight,
+      totalHeight,
+    );
+    handle.visibleHeight.value = totalHeight;
+    handle.layoutHeight.value = initialLayoutHeight;
+    activeHandleUrisRef.current.add(uri);
+    handle.active.value = 1;
     setClosingContainers((previous) =>
       previous[uri] === true ? previous : { ...previous, [uri]: true },
     );
@@ -921,13 +1125,27 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
         mode: "collapse",
         trimTargetHeight,
         ancestorUris,
-        height,
+        height: handle.visibleHeight,
         token,
       },
     });
   };
 
   useLayoutEffect(() => {
+    const activeHandleUris = activeHandleUrisRef.current;
+    for (const uri of Array.from(activeHandleUris)) {
+      if (activeSlides[uri]) continue;
+      activeHandleUris.delete(uri);
+      const handle = folderHandlesRef.current.get(uri);
+      if (handle) handle.active.value = 0;
+    }
+
+    const { activeLayoutHeights } = getSlideLayout(rows, activeSlides);
+    for (const [uri, targetHeight] of activeLayoutHeights) {
+      const handle = folderHandlesRef.current.get(uri);
+      if (handle) handle.layoutHeight.value = targetHeight;
+    }
+
     const runtimeMap = slideRuntimeRef.current;
     for (const uri of Array.from(runtimeMap.keys())) {
       if (!activeSlides[uri]) runtimeMap.delete(uri);
@@ -1009,7 +1227,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
         explorer.entriesByDir,
         uri,
       );
-      startExpandAnimation(uri, !entriesLoaded);
+      startExpandAnimation(uri, !entriesLoaded, true);
     } else {
       startCollapseAnimation(uri);
     }
@@ -1153,16 +1371,11 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     item,
     index,
   }: ListRenderItemInfo<VirtualizedWorkspaceTreeRow>) => {
-    const originalIndex = displayOriginalIndices?.[index] ?? index;
-    const shiftGroups =
-      shiftContributions.length > 0
-        ? shiftContributions.filter((shift) => originalIndex >= shift.end)
-        : undefined;
     return (
       <WorkspaceTreeRowItem
         row={item}
-        shiftGroups={shiftGroups}
-        activeSlides={activeSlides}
+        shiftPrefix={displayShiftPrefixes[index] ?? ""}
+        folderHandles={folderHandleSnapshot}
         expandedDirs={expandedDirs}
         collapsedRoots={collapsedRoots}
         loadingDirs={loadingDirs}
