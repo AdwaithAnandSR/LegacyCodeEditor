@@ -20,6 +20,7 @@ import {
   setEmojiCells,
   snapColumnInText,
   snapToGraphemeBoundary,
+  SYNTAX_DELETION_BURST_IDLE_MS,
   visualToColumn,
 } from "../EditorStateManager";
 
@@ -439,6 +440,93 @@ describe("EditorStateManager syntax cache and polling", () => {
       [1, 1],
       [1, 1],
     ]);
+  });
+
+  test("freezes syntax tokens during rapid backspace bursts and refreshes after idle", () => {
+    jest.useFakeTimers();
+    const { manager, engine } = setup("const a = 1;");
+    manager.setCursor(1, manager.getContent().length);
+    const first = manager.getSyntaxTokens(1, 1);
+    expect(engine.syntaxRequests).toHaveLength(1);
+
+    const invalidate = jest.fn();
+    manager.setInvalidate(invalidate);
+    const renderRevision = manager.renderRevision;
+
+    manager.backspace();
+    manager.backspace();
+    manager.backspace();
+    expect(engine.getContent()).toBe("const a =");
+    expect(manager.getSyntaxTokens(1, 1)).toBe(first);
+    expect(manager.renderRevision).toBe(renderRevision);
+    expect(engine.syntaxRequests).toHaveLength(1);
+
+    // Each further Backspace extends the idle window without refetching syntax tokens.
+    jest.advanceTimersByTime(SYNTAX_DELETION_BURST_IDLE_MS - 1);
+    manager.backspace();
+    jest.advanceTimersByTime(SYNTAX_DELETION_BURST_IDLE_MS - 1);
+    expect(manager.getSyntaxTokens(1, 1)).toBe(first);
+    expect(engine.syntaxRequests).toHaveLength(1);
+
+    invalidate.mockClear();
+    jest.advanceTimersByTime(1);
+    expect(invalidate).toHaveBeenCalledTimes(1);
+    expect(engine.syntaxRequests).toHaveLength(1);
+
+    const refreshed = manager.getSyntaxTokens(1, 1);
+    expect(refreshed).not.toBe(first);
+    expect(engine.syntaxRequests).toEqual([
+      [1, 1],
+      [1, 1],
+    ]);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  test("defers background syntax completion until a deletion burst ends", () => {
+    jest.useFakeTimers();
+    const { manager, engine } = setup("const a = 1;");
+    const first = manager.getSyntaxTokens(1, 1);
+    const invalidate = jest.fn();
+    manager.setInvalidate(invalidate);
+
+    engine.syntaxStatus = 1;
+    engine.syntaxStatusRequests = 0;
+    manager.syncSyntaxRefreshTimer();
+    expect(engine.syntaxStatusRequests).toBe(1);
+
+    manager.setCursor(1, manager.getContent().length);
+    manager.backspace();
+    invalidate.mockClear();
+    engine.syntaxStatus = 2;
+    engine.syntaxStatusRequests = 0;
+
+    jest.advanceTimersByTime(SYNTAX_DELETION_BURST_IDLE_MS - 1);
+    expect(engine.syntaxStatusRequests).toBe(0);
+    expect(manager.getSyntaxTokens(1, 1)).toBe(first);
+
+    jest.advanceTimersByTime(1);
+    expect(engine.syntaxStatusRequests).toBeGreaterThanOrEqual(1);
+    expect(invalidate).toHaveBeenCalled();
+    expect(manager.getSyntaxTokens(1, 1)).not.toBe(first);
+    expect(engine.syntaxRequests).toHaveLength(2);
+  });
+
+  test("typing during a deletion burst refreshes syntax immediately and cancels the timer", () => {
+    jest.useFakeTimers();
+    const { manager, engine } = setup("const a = 1;");
+    manager.setCursor(1, manager.getContent().length);
+    const first = manager.getSyntaxTokens(1, 1);
+
+    manager.backspace();
+    expect(jest.getTimerCount()).toBe(1);
+
+    manager.insertAtCursor("x");
+    expect(jest.getTimerCount()).toBe(0);
+    expect(manager.getSyntaxTokens(1, 1)).not.toBe(first);
+    expect(engine.syntaxRequests).toHaveLength(2);
+
+    jest.advanceTimersByTime(1000);
+    expect(engine.syntaxRequests).toHaveLength(2);
   });
 
   test("indent clears pending polling, token cache, and max line width", () => {

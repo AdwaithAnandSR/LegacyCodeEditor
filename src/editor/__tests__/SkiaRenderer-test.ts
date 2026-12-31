@@ -7,7 +7,11 @@ import {
 } from "editor-engine";
 import * as SkiaModule from "@shopify/react-native-skia";
 
-import { EditorStateManager, setEmojiCells } from "../EditorStateManager";
+import {
+  EditorStateManager,
+  setEmojiCells,
+  SYNTAX_DELETION_BURST_IDLE_MS,
+} from "../EditorStateManager";
 import {
   createEditorPictures,
   createRendererResources,
@@ -397,6 +401,35 @@ describe("SkiaRenderer caching", () => {
     expect(engine.lineLengthsRequests).toBe(lengthRequests + 1);
     expect(engine.linesRequests).toBe(lineRequests + 1);
     expect(engine.syntaxRequests.length).toBe(syntaxRequests + 1);
+  });
+
+  test("freezes syntax tokens during backspace bursts and refetches once after idle", () => {
+    jest.useFakeTimers();
+    const first = render();
+    const initialSyntaxRequests = engine.syntaxRequests.length;
+    expect(initialSyntaxRequests).toBe(1);
+
+    manager.setCursor(2, 12);
+    manager.backspace();
+    const duringFirst = render();
+    expect(duringFirst.contentChanged).toBe(true);
+    expect(duringFirst.contentPicture).not.toBe(first.contentPicture);
+    expect(engine.syntaxRequests).toHaveLength(initialSyntaxRequests);
+
+    manager.backspace();
+    const duringSecond = render();
+    expect(duringSecond.contentChanged).toBe(true);
+    expect(engine.syntaxRequests).toHaveLength(initialSyntaxRequests);
+
+    jest.advanceTimersByTime(SYNTAX_DELETION_BURST_IDLE_MS - 1);
+    const stillDuring = render();
+    expect(stillDuring.contentChanged).toBe(false);
+    expect(engine.syntaxRequests).toHaveLength(initialSyntaxRequests);
+
+    jest.advanceTimersByTime(1);
+    const afterIdle = render();
+    expect(afterIdle.contentChanged).toBe(true);
+    expect(engine.syntaxRequests).toHaveLength(initialSyntaxRequests + 1);
   });
 
   test("refreshes syntax colors without refetching unchanged line text", () => {

@@ -64,6 +64,8 @@ export type InvalidateCallback = () => void;
 export const INDENT_WIDTH = 2;
 export const TAB_SIZE = INDENT_WIDTH;
 export const LONG_LINE_THRESHOLD = 4096;
+/** Keep the previous syntax colors during a rapid backspace burst, then recolor once idle. */
+export const SYNTAX_DELETION_BURST_IDLE_MS = 150;
 
 function hasLineBreak(text: string): boolean {
   return text.includes("\n") || text.includes("\r");
@@ -904,6 +906,9 @@ export class EditorStateManager {
   private _syntaxRefreshAttempts = 0;
   private _syntaxTokenCacheKey = "";
   private _syntaxTokenCache: SyntaxToken[] = [];
+  private _syntaxDeletionBurstTimer: ReturnType<typeof setTimeout> | null = null;
+  private _syntaxDeletionBurstActive = false;
+  private _syntaxDeletionBurstTokens: SyntaxToken[] | null = null;
 
   private invalidateSyntaxTokens() {
     this._renderRevision += 1;
@@ -920,8 +925,48 @@ export class EditorStateManager {
     this._syntaxRefreshAttempts = 0;
   }
 
+  private cancelSyntaxDeletionBurst() {
+    if (this._syntaxDeletionBurstTimer) {
+      clearTimeout(this._syntaxDeletionBurstTimer);
+      this._syntaxDeletionBurstTimer = null;
+    }
+    this._syntaxDeletionBurstActive = false;
+    this._syntaxDeletionBurstTokens = null;
+  }
+
+  /**
+   * During a held Backspace, keep the last syntax token snapshot and skip token
+   * fetches/polling so the UI preserves the previous colors while deleting. The
+   * idle timer ends the burst and triggers one recoloring pass.
+   */
+  private holdSyntaxDuringDeletionBurst() {
+    if (this._disposed) return;
+    if (!this._syntaxDeletionBurstActive) {
+      this._syntaxDeletionBurstActive = true;
+      this._syntaxDeletionBurstTokens = this._syntaxTokenCache;
+      this.clearSyntaxRefreshTimer();
+    }
+    if (this._syntaxDeletionBurstTimer) {
+      clearTimeout(this._syntaxDeletionBurstTimer);
+    }
+    this._syntaxDeletionBurstTimer = setTimeout(() => {
+      this._syntaxDeletionBurstTimer = null;
+      this.endSyntaxDeletionBurst();
+    }, SYNTAX_DELETION_BURST_IDLE_MS);
+  }
+
+  private endSyntaxDeletionBurst() {
+    this._syntaxDeletionBurstActive = false;
+    this._syntaxDeletionBurstTokens = null;
+    if (this._disposed) return;
+    this.resetSyntaxRefreshPolling();
+    this.syncSyntaxRefreshTimer();
+    this.invalidate();
+  }
+
   /** Cancel pending syntax polling and restart backoff after a document change. */
   private resetSyntaxRefreshPolling() {
+    this.cancelSyntaxDeletionBurst();
     this.clearSyntaxRefreshTimer();
     this.invalidateSyntaxTokens();
   }
@@ -932,6 +977,10 @@ export class EditorStateManager {
    */
   getSyntaxTokens(startLine: number, endLine: number): SyntaxToken[] {
     if (this._disposed) return [];
+    if (this._syntaxDeletionBurstActive) {
+      // Keep the pre-burst colors frozen across viewport changes too.
+      return this._syntaxDeletionBurstTokens ?? this._syntaxTokenCache;
+    }
     const cacheKey = `${startLine}:${endLine}`;
     if (this._syntaxTokenCacheKey === cacheKey) {
       return this._syntaxTokenCache;
@@ -947,7 +996,7 @@ export class EditorStateManager {
    * and trigger a single repaint once the new syntax tree is ready.
    */
   syncSyntaxRefreshTimer() {
-    if (this._disposed) return;
+    if (this._disposed || this._syntaxDeletionBurstActive) return;
     const status = this.engine.getSyntaxStatus();
     if (status === 2) {
       this.resetSyntaxRefreshPolling();
@@ -1038,13 +1087,18 @@ export class EditorStateManager {
   replaceBeforeCursor(backspaceCount: number, newText: string) {
     if (this._disposed) return;
     const normalized = this.normalizeNewlines(newText);
+    const isDeletion = backspaceCount > 0 && normalized.length === 0;
     const normSel = this.getNormalizedSelection();
     if (normSel) {
       this.maybeResetMaxLineWidth(normSel.startLine !== normSel.endLine || hasLineBreak(newText));
       const newPos = this.engine.replaceText(normSel, normalized);
       this.invalidateLineCache();
       this.setCursorTrusted(newPos.line, newPos.column);
-      this.resetSyntaxRefreshPolling();
+      if (isDeletion) {
+        this.holdSyntaxDuringDeletionBurst();
+      } else {
+        this.resetSyntaxRefreshPolling();
+      }
       this.scrollToCursor();
       this.invalidateContentChanged();
       this.notifyContentChanged();
@@ -1090,7 +1144,11 @@ export class EditorStateManager {
     );
     this.invalidateLineCache();
     this.setCursorTrusted(newPos.line, newPos.column);
-    this.resetSyntaxRefreshPolling();
+    if (isDeletion) {
+      this.holdSyntaxDuringDeletionBurst();
+    } else {
+      this.resetSyntaxRefreshPolling();
+    }
     this.scrollToCursor();
     this.invalidateContentChanged();
     this.notifyContentChanged();
@@ -1311,7 +1369,7 @@ export class EditorStateManager {
       this.engine.deleteText(normSel);
       this.invalidateLineCache();
       this.setCursorTrusted(normSel.startLine, normSel.startColumn);
-      this.resetSyntaxRefreshPolling();
+      this.holdSyntaxDuringDeletionBurst();
       this.scrollToCursor();
       this.invalidateContentChanged();
       this.notifyContentChanged();
@@ -1371,7 +1429,7 @@ export class EditorStateManager {
       this.setCursorTrusted(line, col);
     }
 
-    this.resetSyntaxRefreshPolling();
+    this.holdSyntaxDuringDeletionBurst();
     this.scrollToCursor();
     this.invalidateContentChanged();
     this.notifyContentChanged();
