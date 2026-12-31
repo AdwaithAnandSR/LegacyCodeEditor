@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -72,6 +79,18 @@ const TREE_LIST_MAINTAIN_VISIBLE_CONTENT_POSITION = { disabled: true };
 
 const getTreeRowKey = (item: VirtualizedWorkspaceTreeRow) => item.key;
 const getTreeRowType = (item: VirtualizedWorkspaceTreeRow) => item.kind;
+
+function getGroupTotalHeight(
+  rows: VirtualizedWorkspaceTreeRow[],
+  uri: string,
+): number {
+  for (const row of rows) {
+    for (const group of row.groups) {
+      if (group.uri === uri) return group.totalHeight;
+    }
+  }
+  return 0;
+}
 
 type ExplorerMenuTarget =
   | { kind: "root"; folder: WorkspaceFolder }
@@ -174,19 +193,18 @@ function FolderLoadingRow({ paddingLeft }: { paddingLeft: number }) {
 }
 
 interface GroupProgress {
-  progress: SharedValue<number>;
+  height: SharedValue<number>;
   offset: number;
-  totalHeight: number;
 }
 
 interface GroupShift {
-  progress: SharedValue<number>;
-  totalHeight: number;
+  height: SharedValue<number>;
   prefixHeight: number;
 }
 
 interface ShiftContribution extends GroupShift {
   end: number;
+  totalHeight: number;
   uri: string;
   token: number;
 }
@@ -200,14 +218,21 @@ interface ActiveSlide {
   mode: "expand" | "collapse";
   trimTargetHeight: number;
   ancestorUris: string[];
-  progress: SharedValue<number>;
+  height: SharedValue<number>;
   token: number;
+}
+
+interface SlideRuntime {
+  token: number;
+  started: boolean;
+  expectsContent: boolean;
+  targetHeight: number;
 }
 
 interface WorkspaceTreeRowItemProps {
   row: VirtualizedWorkspaceTreeRow;
   shiftGroups: GroupShift[] | undefined;
-  getGroupProgress: (uri: string, initialValue?: number) => SharedValue<number>;
+  activeSlides: Record<string, ActiveSlide>;
   expandedDirs: Record<string, boolean>;
   collapsedRoots: Record<string, boolean>;
   loadingDirs: Record<string, boolean>;
@@ -227,7 +252,7 @@ interface WorkspaceTreeRowItemProps {
 function WorkspaceTreeRowItem({
   row,
   shiftGroups,
-  getGroupProgress,
+  activeSlides,
   expandedDirs,
   collapsedRoots,
   loadingDirs,
@@ -245,21 +270,19 @@ function WorkspaceTreeRowItem({
 }: WorkspaceTreeRowItemProps) {
   const rowGroups = useMemo<GroupProgress[]>(
     () =>
-      row.groups.map((group) => ({
-        progress: getGroupProgress(group.uri, 1),
-        offset: group.offset,
-        totalHeight: group.totalHeight,
-      })),
-    [getGroupProgress, row.groups],
+      row.groups.flatMap((group) => {
+        const slide = activeSlides[group.uri];
+        if (!slide) return [];
+        return [{ height: slide.height, offset: group.offset }];
+      }),
+    [activeSlides, row.groups],
   );
 
   const animatedHeightStyle = useAnimatedStyle(() => {
     let height = row.height;
     for (let index = 0; index < rowGroups.length; index += 1) {
       const group = rowGroups[index];
-      const progress = group.progress.value;
-      if (progress >= 1) continue;
-      const visibleHeight = progress * group.totalHeight - group.offset;
+      const visibleHeight = group.height.value - group.offset;
       if (visibleHeight <= 0) {
         height = 0;
         break;
@@ -274,7 +297,7 @@ function WorkspaceTreeRowItem({
     if (shiftGroups) {
       for (let index = 0; index < shiftGroups.length; index += 1) {
         const group = shiftGroups[index];
-        translateY += group.progress.value * group.totalHeight - group.prefixHeight;
+        translateY += group.height.value - group.prefixHeight;
       }
     }
     return { transform: [{ translateY }] };
@@ -482,7 +505,8 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
   const [activeSlides, setActiveSlides] = useState<Record<string, ActiveSlide>>({});
   const activeSlidesRef = useRef<Record<string, ActiveSlide>>({});
   const listRef = useRef<FlashListRef<VirtualizedWorkspaceTreeRow>>(null);
-  const progressMapRef = useRef(new Map<string, SharedValue<number>>());
+  const groupHeightMapRef = useRef(new Map<string, SharedValue<number>>());
+  const slideRuntimeRef = useRef(new Map<string, SlideRuntime>());
   const animationTokensRef = useRef(new Map<string, number>());
 
   useEffect(() => {
@@ -490,13 +514,15 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
   }, []);
 
   useEffect(() => {
-    const progressMap = progressMapRef.current;
+    const groupHeightMap = groupHeightMapRef.current;
+    const slideRuntime = slideRuntimeRef.current;
     const animationTokens = animationTokensRef.current;
     return () => {
-      for (const progress of progressMap.values()) {
-        cancelAnimation(progress);
+      for (const height of groupHeightMap.values()) {
+        cancelAnimation(height);
       }
-      progressMap.clear();
+      groupHeightMap.clear();
+      slideRuntime.clear();
       animationTokens.clear();
       activeSlidesRef.current = {};
     };
@@ -564,15 +590,6 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     errorByDir,
   });
 
-  const getGroupProgress = (uri: string, initialValue = 1): SharedValue<number> => {
-    const progressMap = progressMapRef.current;
-    const existing = progressMap.get(uri);
-    if (existing) return existing;
-    const progress = makeMutable(initialValue);
-    progressMap.set(uri, progress);
-    return progress;
-  };
-
   const omittedRanges: OmittedRange[] = [];
   const shiftContributions: ShiftContribution[] = [];
   for (const [slideUri, slide] of Object.entries(activeSlides)) {
@@ -603,7 +620,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     }
     shiftContributions.push({
       end: endIndex,
-      progress: slide.progress,
+      height: slide.height,
       totalHeight,
       prefixHeight,
       uri: slideUri,
@@ -654,7 +671,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     displayRows = rows.map((row, index) => withAnimationKey(row, index));
   }
 
-  const prepareTreeLayoutChange = () => {
+  const prepareTreeLayoutChange = useCallback(() => {
     try {
       // Prevent FlashList from recycling cells into new keys during the
       // folder slide, which would briefly paint a recycled animated style.
@@ -662,192 +679,304 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     } catch {
       // The native list may not be ready yet; the next render is still safe.
     }
-  };
+  }, []);
 
-  const updateActiveSlides = (next: Record<string, ActiveSlide>) => {
+  useEffect(() => {
+    return workspaceExplorerStore.subscribe((state, previousState) => {
+      if (Object.keys(activeSlidesRef.current).length === 0) return;
+      if (
+        state.entriesByDir !== previousState.entriesByDir ||
+        state.loadingDirs !== previousState.loadingDirs ||
+        state.errorByDir !== previousState.errorByDir
+      ) {
+        // Directory contents can arrive mid-animation and change row heights.
+        prepareTreeLayoutChange();
+      }
+    });
+  }, [prepareTreeLayoutChange]);
+
+  const updateActiveSlides = useCallback((next: Record<string, ActiveSlide>) => {
     activeSlidesRef.current = next;
     setActiveSlides(next);
-  };
+  }, []);
 
-  const removeClosingContainer = (uri: string) => {
+  const removeClosingContainer = useCallback((uri: string) => {
     setClosingContainers((previous) => {
       if (previous[uri] !== true) return previous;
       const next = { ...previous };
       delete next[uri];
       return next;
     });
-  };
+  }, []);
 
-  const nextAnimationToken = (uri: string) => {
+  const nextAnimationToken = useCallback((uri: string) => {
     const tokens = animationTokensRef.current;
     const token = (tokens.get(uri) ?? 0) + 1;
     tokens.set(uri, token);
     return token;
-  };
+  }, []);
 
-  const finalizeSlides = (
-    predicate: (slide: ActiveSlide, uri: string) => boolean,
-  ) => {
-    const current = activeSlidesRef.current;
-    const entries = Object.entries(current);
-    if (entries.length === 0) return;
-    const next = { ...current };
-    let changed = false;
-    for (const [uri, slide] of entries) {
-      if (!predicate(slide, uri)) continue;
-      changed = true;
-      nextAnimationToken(uri);
-      const progress = slide.progress;
-      if (slide.mode === "collapse") {
-        cancelAnimation(progress);
-        progress.set(0);
-        removeClosingContainer(uri);
-      } else {
-        cancelAnimation(progress);
-        progress.set(1);
+  const finalizeSlides = useCallback(
+    (predicate: (slide: ActiveSlide, uri: string) => boolean) => {
+      const current = activeSlidesRef.current;
+      const entries = Object.entries(current);
+      if (entries.length === 0) return;
+      const next = { ...current };
+      let changed = false;
+      for (const [uri, slide] of entries) {
+        if (!predicate(slide, uri)) continue;
+        changed = true;
+        nextAnimationToken(uri);
+        cancelAnimation(slide.height);
+        slideRuntimeRef.current.delete(uri);
+        groupHeightMapRef.current.delete(uri);
+        if (slide.mode === "collapse") removeClosingContainer(uri);
+        delete next[uri];
       }
+      if (changed) updateActiveSlides(next);
+    },
+    [nextAnimationToken, removeClosingContainer, updateActiveSlides],
+  );
+
+  const finalizeConflictingSlides = useCallback(
+    (uri: string, ancestorUris: string[], finalizeSame: boolean) => {
+      finalizeSlides((slide, slideUri) => {
+        if (slideUri === uri) return finalizeSame;
+        return slide.ancestorUris.includes(uri) || ancestorUris.includes(slideUri);
+      });
+    },
+    [finalizeSlides],
+  );
+
+  const getSlideStart = useCallback(
+    (uri: string) => {
+      let ancestorUris: string[] = [];
+      let groupStartY: number | null = null;
+      let rowBottom = LIST_CONTENT_PADDING_TOP;
+      for (const row of rows) {
+        rowBottom += row.height;
+        const isFolderRow =
+          (row.kind === "root" && row.folder.uri === uri) ||
+          (row.kind === "entry" &&
+            row.entry.isDirectory &&
+            row.entry.uri === uri);
+        if (!isFolderRow) continue;
+        ancestorUris = row.groups.map((group) => group.uri);
+        groupStartY = rowBottom;
+        break;
+      }
+
+      let trimTargetHeight = windowHeight + TREE_ANIMATION_TRIM_BUFFER;
+      const list = listRef.current;
+      if (groupStartY !== null && list) {
+        try {
+          const listHeight = list.getWindowSize().height;
+          const viewportHeight = listHeight > 0 ? listHeight : windowHeight;
+          const absoluteScrollOffset = list.getAbsoluteLastScrollOffset();
+          const visibleBelow = Math.max(
+            0,
+            absoluteScrollOffset + viewportHeight - groupStartY,
+          );
+          trimTargetHeight = visibleBelow + TREE_ANIMATION_TRIM_BUFFER;
+        } catch {
+          // Fall back to a viewport-sized prefix if the native list is not ready.
+        }
+      }
+      return { ancestorUris, trimTargetHeight };
+    },
+    [rows, windowHeight],
+  );
+
+  const getGroupHeight = useCallback(
+    (uri: string, initialValue = 0): SharedValue<number> => {
+      const heightMap = groupHeightMapRef.current;
+      const existing = heightMap.get(uri);
+      if (existing) return existing;
+      const height = makeMutable(initialValue);
+      heightMap.set(uri, height);
+      return height;
+    },
+    [],
+  );
+
+  const finishSlide = useCallback(
+    (uri: string, token: number) => {
+      const runtime = slideRuntimeRef.current.get(uri);
+      if (runtime?.token === token) slideRuntimeRef.current.delete(uri);
+      const current = activeSlidesRef.current;
+      if (current[uri]?.token !== token) return;
+      prepareTreeLayoutChange();
+      const next = { ...current };
       delete next[uri];
-    }
-    if (changed) updateActiveSlides(next);
-  };
+      updateActiveSlides(next);
+      groupHeightMapRef.current.delete(uri);
+      removeClosingContainer(uri);
+    },
+    [prepareTreeLayoutChange, removeClosingContainer, updateActiveSlides],
+  );
 
-  const finalizeConflictingSlides = (
-    uri: string,
-    ancestorUris: string[],
-    finalizeSame: boolean,
-  ) => {
-    finalizeSlides((slide, slideUri) => {
-      if (slideUri === uri) return finalizeSame;
-      return slide.ancestorUris.includes(uri) || ancestorUris.includes(slideUri);
-    });
-  };
-
-  const getSlideStart = (uri: string) => {
-    let ancestorUris: string[] = [];
-    let groupStartY: number | null = null;
-    let rowBottom = LIST_CONTENT_PADDING_TOP;
-    for (const row of rows) {
-      rowBottom += row.height;
-      const isFolderRow =
-        (row.kind === "root" && row.folder.uri === uri) ||
-        (row.kind === "entry" &&
-          row.entry.isDirectory &&
-          row.entry.uri === uri);
-      if (!isFolderRow) continue;
-      ancestorUris = row.groups.map((group) => group.uri);
-      groupStartY = rowBottom;
-      break;
-    }
-
-    let trimTargetHeight = windowHeight + TREE_ANIMATION_TRIM_BUFFER;
-    const list = listRef.current;
-    if (groupStartY !== null && list) {
-      try {
-        const listHeight = list.getWindowSize().height;
-        const viewportHeight = listHeight > 0 ? listHeight : windowHeight;
-        const absoluteScrollOffset = list.getAbsoluteLastScrollOffset();
-        const visibleBelow = Math.max(
-          0,
-          absoluteScrollOffset + viewportHeight - groupStartY,
-        );
-        trimTargetHeight = visibleBelow + TREE_ANIMATION_TRIM_BUFFER;
-      } catch {
-        // Fall back to a viewport-sized prefix if the native list is not ready.
+  const handleSlideAnimationFinished = useCallback(
+    (uri: string, token: number, targetHeight: number) => {
+      const runtime = slideRuntimeRef.current.get(uri);
+      if (!runtime || runtime.token !== token) return;
+      const slide = activeSlidesRef.current[uri];
+      if (!slide || slide.token !== token) return;
+      if (slide.mode === "expand") {
+        if (runtime.expectsContent) return;
+        if (runtime.targetHeight !== targetHeight) return;
       }
-    }
-    return { ancestorUris, trimTargetHeight };
-  };
+      finishSlide(uri, token);
+    },
+    [finishSlide],
+  );
 
-  const handleExpandFinished = (uri: string, token: number) => {
-    if (animationTokensRef.current.get(uri) !== token) return;
-    const current = activeSlidesRef.current;
-    if (current[uri]?.mode !== "expand") return;
-    prepareTreeLayoutChange();
-    const next = { ...current };
-    delete next[uri];
-    updateActiveSlides(next);
-  };
+  const animateSlide = useCallback(
+    (uri: string, slide: ActiveSlide, targetHeight: number) => {
+      slide.height.set(
+        withTiming(
+          targetHeight,
+          { duration: TREE_SLIDE_DURATION, easing: TREE_SLIDE_EASING },
+          (finished) => {
+            if (finished) {
+              runOnJS(handleSlideAnimationFinished)(
+                uri,
+                slide.token,
+                targetHeight,
+              );
+            }
+          },
+        ),
+      );
+    },
+    [handleSlideAnimationFinished],
+  );
 
-  const handleCollapseFinished = (uri: string, token: number) => {
-    if (animationTokensRef.current.get(uri) !== token) return;
-    prepareTreeLayoutChange();
-    removeClosingContainer(uri);
-    progressMapRef.current.delete(uri);
-    const current = activeSlidesRef.current;
-    if (!current[uri]) return;
-    const next = { ...current };
-    delete next[uri];
-    updateActiveSlides(next);
-  };
-
-  const startExpandAnimation = (uri: string) => {
+  const startExpandAnimation = (uri: string, expectsContent = false) => {
     prepareTreeLayoutChange();
     const { ancestorUris, trimTargetHeight } = getSlideStart(uri);
     finalizeConflictingSlides(uri, ancestorUris, reducedMotion);
     const token = nextAnimationToken(uri);
     removeClosingContainer(uri);
-    const progress = getGroupProgress(uri, 0);
     if (reducedMotion) {
-      progress.set(1);
+      const existing = groupHeightMapRef.current.get(uri);
+      if (existing) cancelAnimation(existing);
+      groupHeightMapRef.current.delete(uri);
+      slideRuntimeRef.current.delete(uri);
       return;
     }
-    if (progress.value >= 1) progress.set(0);
+    // Height is stored in pixels so a folder can grow (for example when its
+    // directory listing finishes loading) without rescaling or jumping.
+    const height = getGroupHeight(uri, 0);
+    slideRuntimeRef.current.set(uri, {
+      token,
+      started: false,
+      expectsContent,
+      targetHeight: 0,
+    });
     updateActiveSlides({
       ...activeSlidesRef.current,
       [uri]: {
         mode: "expand",
         trimTargetHeight,
         ancestorUris,
-        progress,
+        height,
         token,
       },
     });
-    progress.set(
-      withTiming(
-        1,
-        { duration: TREE_SLIDE_DURATION, easing: TREE_SLIDE_EASING },
-        (finished) => {
-          if (finished) runOnJS(handleExpandFinished)(uri, token);
-        },
-      ),
-    );
   };
 
   const startCollapseAnimation = (uri: string) => {
     prepareTreeLayoutChange();
     const { ancestorUris, trimTargetHeight } = getSlideStart(uri);
+    const totalHeight = getGroupTotalHeight(rows, uri);
     finalizeConflictingSlides(uri, ancestorUris, reducedMotion);
-    const progress = getGroupProgress(uri, 1);
     const token = nextAnimationToken(uri);
     if (reducedMotion) {
-      progress.set(0);
-      progressMapRef.current.delete(uri);
+      const existing = groupHeightMapRef.current.get(uri);
+      if (existing) cancelAnimation(existing);
+      groupHeightMapRef.current.delete(uri);
+      slideRuntimeRef.current.delete(uri);
       removeClosingContainer(uri);
       return;
     }
+    const height = getGroupHeight(uri, totalHeight);
     setClosingContainers((previous) =>
       previous[uri] === true ? previous : { ...previous, [uri]: true },
     );
+    slideRuntimeRef.current.set(uri, {
+      token,
+      started: false,
+      expectsContent: false,
+      targetHeight: 0,
+    });
     updateActiveSlides({
       ...activeSlidesRef.current,
       [uri]: {
         mode: "collapse",
         trimTargetHeight,
         ancestorUris,
-        progress,
+        height,
         token,
       },
     });
-    progress.set(
-      withTiming(
-        0,
-        { duration: TREE_SLIDE_DURATION, easing: TREE_SLIDE_EASING },
-        (finished) => {
-          if (finished) runOnJS(handleCollapseFinished)(uri, token);
-        },
-      ),
-    );
   };
+
+  useLayoutEffect(() => {
+    const runtimeMap = slideRuntimeRef.current;
+    for (const uri of Array.from(runtimeMap.keys())) {
+      if (!activeSlides[uri]) runtimeMap.delete(uri);
+    }
+    for (const [uri, slide] of Object.entries(activeSlides)) {
+      const runtime = runtimeMap.get(uri);
+      if (!runtime || runtime.token !== slide.token) continue;
+      const totalHeight = getGroupTotalHeight(rows, uri);
+
+      if (slide.mode === "collapse") {
+        if (!runtime.started) {
+          if (totalHeight <= 0 && slide.height.value <= 0) {
+            finishSlide(uri, slide.token);
+            continue;
+          }
+          runtime.started = true;
+          runtime.targetHeight = 0;
+          animateSlide(uri, slide, 0);
+        }
+        continue;
+      }
+
+      if (totalHeight <= 0) {
+        finishSlide(uri, slide.token);
+        continue;
+      }
+
+      if (!runtime.started) {
+        runtime.started = true;
+        if (runtime.expectsContent && loadingDirs[uri] !== true) {
+          runtime.expectsContent = false;
+        }
+        runtime.targetHeight = totalHeight;
+        animateSlide(uri, slide, totalHeight);
+        continue;
+      }
+
+      if (runtime.expectsContent) {
+        if (loadingDirs[uri] === true) continue;
+        runtime.expectsContent = false;
+        if (totalHeight !== runtime.targetHeight) {
+          runtime.targetHeight = totalHeight;
+          animateSlide(uri, slide, totalHeight);
+        } else {
+          finishSlide(uri, slide.token);
+        }
+        continue;
+      }
+
+      if (totalHeight !== runtime.targetHeight) {
+        runtime.targetHeight = totalHeight;
+        animateSlide(uri, slide, totalHeight);
+      }
+    }
+  }, [activeSlides, rows, loadingDirs, animateSlide, finishSlide]);
 
   const handleChooseFolder = () => {
     setOpenError(null);
@@ -867,7 +996,11 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
   const handleToggleRoot = (uri: string) => {
     const explorer = workspaceExplorerStore.getState();
     if (explorer.collapsedRoots[uri] === true) {
-      startExpandAnimation(uri);
+      const entriesLoaded = Object.prototype.hasOwnProperty.call(
+        explorer.entriesByDir,
+        uri,
+      );
+      startExpandAnimation(uri, !entriesLoaded);
     } else {
       startCollapseAnimation(uri);
     }
@@ -880,7 +1013,11 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     if (explorer.expandedDirs[uri] === true) {
       startCollapseAnimation(uri);
     } else {
-      startExpandAnimation(uri);
+      const entriesLoaded = Object.prototype.hasOwnProperty.call(
+        explorer.entriesByDir,
+        uri,
+      );
+      startExpandAnimation(uri, !entriesLoaded);
     }
     void explorer.toggleDirectory(uri);
   };
@@ -1016,7 +1153,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
       <WorkspaceTreeRowItem
         row={item}
         shiftGroups={shiftGroups}
-        getGroupProgress={getGroupProgress}
+        activeSlides={activeSlides}
         expandedDirs={expandedDirs}
         collapsedRoots={collapsedRoots}
         loadingDirs={loadingDirs}
