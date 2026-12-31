@@ -64,8 +64,8 @@ const LONG_PRESS_DELAY = 400;
 const NOTICE_ENTER_DURATION = 220;
 const NOTICE_EXIT_DURATION = 180;
 const LOADING_PULSE_DURATION = 520;
-const TREE_SLIDE_DURATION = 280;
-const TREE_SLIDE_EASING = Easing.inOut(Easing.cubic);
+const TREE_SLIDE_DURATION = 220;
+const TREE_SLIDE_EASING = Easing.bezier(0.25, 0.1, 0.25, 1);
 const LIST_CONTENT_PADDING_TOP = 6;
 const TREE_ANIMATION_TRIM_BUFFER = 72;
 const TREE_LIST_MAINTAIN_VISIBLE_CONTENT_POSITION = { disabled: true };
@@ -1755,8 +1755,8 @@ const styles = StyleSheet.create({
   treeErrorText: {
     flex: 1,
     color: "#F48771",
-    fontSize: 12,
-    lineHeight: 16,
-    paddingVertical: 6,
+    fontSize: 11,
+    lineHeight: 14,
+    paddingVertical: 3,
   },
 });

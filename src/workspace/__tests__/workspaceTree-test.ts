@@ -348,26 +348,26 @@ describe("flattenWorkspaceTreeForList", () => {
       "entry",
     ]);
     expect(rows.map((row) => row.height)).toEqual([
-      32, 34, 34, 34, 44, 34, 30, 34, 34,
+      34, 34, 34, 34, 34, 34, 34, 34, 34,
     ]);
 
     expect(rows[2].groups).toEqual([
-      { uri: ROOT_URI, offset: 34, totalHeight: 278 },
+      { uri: ROOT_URI, offset: 34, totalHeight: 272 },
       { uri: emptyDir.uri, offset: 0, totalHeight: 34 },
     ]);
     expect(rows[4].groups).toEqual([
-      { uri: ROOT_URI, offset: 102, totalHeight: 278 },
-      { uri: brokenDir.uri, offset: 0, totalHeight: 44 },
+      { uri: ROOT_URI, offset: 102, totalHeight: 272 },
+      { uri: brokenDir.uri, offset: 0, totalHeight: 34 },
     ]);
     expect(rows[6].groups).toEqual([
-      { uri: ROOT_URI, offset: 180, totalHeight: 278 },
-      { uri: loadingDir.uri, offset: 0, totalHeight: 30 },
+      { uri: ROOT_URI, offset: 170, totalHeight: 272 },
+      { uri: loadingDir.uri, offset: 0, totalHeight: 34 },
     ]);
     expect(rows[7].groups).toEqual([
-      { uri: ROOT_URI, offset: 210, totalHeight: 278 },
+      { uri: ROOT_URI, offset: 204, totalHeight: 272 },
     ]);
     expect(rows[8].groups).toEqual([
-      { uri: ROOT_URI, offset: 244, totalHeight: 278 },
+      { uri: ROOT_URI, offset: 238, totalHeight: 272 },
     ]);
   });
 

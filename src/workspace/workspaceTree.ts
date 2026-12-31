@@ -16,11 +16,13 @@ export interface WorkspaceTreeInput {
   errorByDir: Record<string, string>;
 }
 
+// Keep every row the same fixed height so FlashList's index-based layout stays
+// aligned when rows are inserted or removed during folder toggles.
 export const WORKSPACE_TREE_ROW_HEIGHTS = {
-  root: 32,
+  root: 34,
   entry: 34,
-  loading: 30,
-  error: 44,
+  loading: 34,
+  error: 34,
   empty: 34,
 } as const;
 
