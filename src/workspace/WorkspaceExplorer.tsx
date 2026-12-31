@@ -1,13 +1,20 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   ActivityIndicator,
   Alert,
-  FlatList,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
-  type ListRenderItemInfo,
+  type LayoutChangeEvent,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import {
@@ -21,6 +28,7 @@ import Animated, {
   FadeInDown,
   FadeOutUp,
   ReduceMotion,
+  runOnJS,
   useAnimatedStyle,
   useReducedMotion,
   useSharedValue,
@@ -45,7 +53,6 @@ import {
   type WorkspaceEntry,
   type WorkspaceFolder,
 } from "./workspaceFiles";
-import { flattenWorkspaceTree, type WorkspaceTreeRow } from "./workspaceTree";
 
 const ROW_BASE_PADDING = 8;
 const TREE_INDENT = 14;
@@ -53,6 +60,8 @@ const LONG_PRESS_DELAY = 400;
 const NOTICE_ENTER_DURATION = 220;
 const NOTICE_EXIT_DURATION = 180;
 const LOADING_PULSE_DURATION = 520;
+const TREE_SLIDE_DURATION = 280;
+const TREE_SLIDE_EASING = Easing.inOut(Easing.cubic);
 
 type ExplorerMenuTarget =
   | { kind: "root"; folder: WorkspaceFolder }
@@ -109,6 +118,104 @@ function NoticeBanner({
       >
         <Text style={styles.bannerDismiss}>✕</Text>
       </Pressable>
+    </Animated.View>
+  );
+}
+
+function CollapsibleRegion({
+  expanded,
+  children,
+}: {
+  expanded: boolean;
+  children: () => ReactNode;
+}) {
+  const reducedMotion = useReducedMotion();
+  const [open, setOpen] = useState(expanded);
+  const progress = useSharedValue(expanded ? 1 : 0);
+  const contentHeight = useSharedValue(0);
+  const pendingOpen = useRef(false);
+  const previousExpanded = useRef(expanded);
+
+  useEffect(() => {
+    if (previousExpanded.current === expanded) return;
+    previousExpanded.current = expanded;
+    pendingOpen.current = false;
+    if (reducedMotion) {
+      progress.set(expanded ? 1 : 0);
+      runOnJS(setOpen)(expanded);
+      return;
+    }
+    if (expanded) {
+      if (contentHeight.value > 0) {
+        progress.set(
+          withTiming(
+            1,
+            { duration: TREE_SLIDE_DURATION, easing: TREE_SLIDE_EASING },
+            (finished) => {
+              if (finished) runOnJS(setOpen)(true);
+            },
+          ),
+        );
+      } else {
+        pendingOpen.current = true;
+      }
+      return;
+    }
+    if (contentHeight.value > 0) {
+      progress.set(
+        withTiming(
+          0,
+          { duration: TREE_SLIDE_DURATION, easing: TREE_SLIDE_EASING },
+          (finished) => {
+            if (finished) runOnJS(setOpen)(false);
+          },
+        ),
+      );
+    } else {
+      progress.set(0);
+      runOnJS(setOpen)(false);
+    }
+  }, [contentHeight, expanded, progress, reducedMotion]);
+
+  useEffect(() => () => cancelAnimation(progress), [progress]);
+
+  const animatedHeightStyle = useAnimatedStyle(() => ({
+    height: Math.max(0, contentHeight.value * progress.value),
+  }));
+
+  const handleContentLayout = useCallback(
+    (event: LayoutChangeEvent) => {
+      const height = event.nativeEvent.layout.height;
+      contentHeight.set(height);
+      if (!pendingOpen.current || height <= 0) return;
+      pendingOpen.current = false;
+      if (reducedMotion) {
+        progress.set(1);
+        setOpen(true);
+        return;
+      }
+      progress.set(
+        withTiming(
+          1,
+          { duration: TREE_SLIDE_DURATION, easing: TREE_SLIDE_EASING },
+          (finished) => {
+            if (finished) runOnJS(setOpen)(true);
+          },
+        ),
+      );
+    },
+    [contentHeight, progress, reducedMotion],
+  );
+
+  if (!expanded && !open) return null;
+
+  const animating = !reducedMotion && expanded !== open;
+
+  return (
+    <Animated.View
+      style={[styles.collapsibleRegion, animating && animatedHeightStyle]}
+    >
+      <View onLayout={handleContentLayout}>{children()}</View>
     </Animated.View>
   );
 }
@@ -228,26 +335,6 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
           ]
         : folders,
     [appDocumentsFolder, folders],
-  );
-
-  const rows = useMemo(
-    () =>
-      flattenWorkspaceTree({
-        folders: rootFolders,
-        entriesByDir,
-        expandedDirs,
-        collapsedRoots,
-        loadingDirs,
-        errorByDir,
-      }),
-    [
-      entriesByDir,
-      errorByDir,
-      collapsedRoots,
-      expandedDirs,
-      rootFolders,
-      loadingDirs,
-    ],
   );
 
   const handleChooseFolder = useCallback(() => {
@@ -400,88 +487,72 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     );
   }, []);
 
-  const renderTreeRow = useCallback(
-    ({ item }: ListRenderItemInfo<WorkspaceTreeRow>) => {
-      const paddingLeft = ROW_BASE_PADDING + item.depth * TREE_INDENT;
+  const renderErrorRow = (uri: string, message: string, depth: number) => (
+    <Pressable
+      key={`error:${uri}`}
+      style={({ pressed }) => [
+        styles.row,
+        { paddingLeft: ROW_BASE_PADDING + depth * TREE_INDENT },
+        pressed && styles.rowPressed,
+      ]}
+      onPress={() => handleRetryDirectory(uri)}
+      disabled={busy}
+      accessibilityRole="button"
+      accessibilityState={{ disabled: busy }}
+      accessibilityLabel={`${message} Tap to retry`}
+    >
+      <Text style={styles.treeErrorText} numberOfLines={2}>
+        {`${message} Tap to retry.`}
+      </Text>
+    </Pressable>
+  );
 
-      if (item.kind === "root") {
-        const expanded = collapsedRoots[item.folder.uri] !== true;
-        const isAppRoot = appDocumentsFolder?.uri === item.folder.uri;
-        return (
+  const renderEmptyRow = (uri: string, depth: number) => (
+    <View
+      key={`empty:${uri}`}
+      style={[styles.row, { paddingLeft: ROW_BASE_PADDING + depth * TREE_INDENT }]}
+    >
+      <Text style={styles.emptyFolderText}>Empty folder</Text>
+    </View>
+  );
+
+  const renderDirectoryContent = (
+    rootUri: string,
+    entry: WorkspaceEntry,
+    depth: number,
+  ): ReactNode => {
+    if (loadingDirs[entry.uri] === true) {
+      return (
+        <FolderLoadingRow
+          key={`${rootUri}:loading:${entry.uri}`}
+          paddingLeft={ROW_BASE_PADDING + (depth + 1) * TREE_INDENT}
+        />
+      );
+    }
+    const error = errorByDir[entry.uri];
+    if (error) return renderErrorRow(entry.uri, error, depth + 1);
+    const children = entriesByDir[entry.uri];
+    if (!children) return null;
+    if (children.length === 0) return renderEmptyRow(entry.uri, depth + 1);
+    return children.map((child) => renderEntry(rootUri, child, depth + 1));
+  };
+
+  const renderEntry = (
+    rootUri: string,
+    entry: WorkspaceEntry,
+    depth: number,
+  ): ReactNode => {
+    const paddingLeft = ROW_BASE_PADDING + depth * TREE_INDENT;
+
+    if (entry.isDirectory) {
+      const expanded = expandedDirs[entry.uri] === true;
+      const loading = loadingDirs[entry.uri] === true;
+      return (
+        <View key={`${rootUri}:entry:${entry.uri}`}>
           <Pressable
             style={({ pressed }) => [
               styles.row,
-              styles.rootRow,
               { paddingLeft },
-              pressed && styles.rowPressed,
-            ]}
-            onPress={() => handleToggleRoot(item.folder.uri)}
-            onLongPress={() => openFolderMenu(item.folder)}
-            delayLongPress={LONG_PRESS_DELAY}
-            disabled={busy}
-            accessibilityRole="button"
-            accessibilityState={{ expanded, disabled: busy }}
-            accessibilityHint="Long press for folder options"
-            accessibilityLabel={`${isAppRoot ? "App Documents folder" : "Folder"} ${
-              item.folder.name
-            }, ${expanded ? "expanded" : "collapsed"}`}
-          >
-            <Text style={styles.rootChevron}>{expanded ? "▾" : "▸"}</Text>
-            <Text
-              style={[styles.rootName, isAppRoot && styles.appRootName]}
-              numberOfLines={1}
-              ellipsizeMode="middle"
-            >
-              {item.folder.name}
-            </Text>
-            {isAppRoot ? <Text style={styles.appRootBadge}>LOCAL</Text> : null}
-          </Pressable>
-        );
-      }
-
-      if (item.kind === "loading") {
-        return <FolderLoadingRow paddingLeft={paddingLeft} />;
-      }
-
-      if (item.kind === "empty") {
-        return (
-          <View style={[styles.row, { paddingLeft }]}>
-            <Text style={styles.emptyFolderText}>Empty folder</Text>
-          </View>
-        );
-      }
-
-      if (item.kind === "error") {
-        return (
-          <Pressable
-            style={({ pressed }) => [
-              styles.row,
-              { paddingLeft },
-              pressed && styles.rowPressed,
-            ]}
-            onPress={() => handleRetryDirectory(item.uri)}
-            disabled={busy}
-            accessibilityRole="button"
-            accessibilityState={{ disabled: busy }}
-            accessibilityLabel={`${item.message} Tap to retry`}
-          >
-            <Text style={styles.treeErrorText} numberOfLines={2}>
-              {`${item.message} Tap to retry.`}
-            </Text>
-          </Pressable>
-        );
-      }
-
-      const { entry, depth } = item;
-
-      if (entry.isDirectory) {
-        const expanded = expandedDirs[entry.uri] === true;
-        const loading = loadingDirs[entry.uri] === true;
-        return (
-          <Pressable
-            style={({ pressed }) => [
-              styles.row,
-              { paddingLeft: ROW_BASE_PADDING + depth * TREE_INDENT },
               pressed && styles.rowPressed,
             ]}
             onPress={() => handleToggleDirectory(entry.uri)}
@@ -504,71 +575,109 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
               {entry.name}
             </Text>
           </Pressable>
-        );
-      }
+          <CollapsibleRegion expanded={expanded}>
+            {() => renderDirectoryContent(rootUri, entry, depth)}
+          </CollapsibleRegion>
+        </View>
+      );
+    }
 
-      const doc = docsByUri.get(entry.uri);
-      const active = doc !== undefined && doc.id === activeId;
-      const opening = openingUri === entry.uri;
-      const badge = fileBadge(entry.name);
+    const doc = docsByUri.get(entry.uri);
+    const active = doc !== undefined && doc.id === activeId;
+    const opening = openingUri === entry.uri;
+    const badge = fileBadge(entry.name);
 
-      return (
+    return (
+      <Pressable
+        key={`${rootUri}:entry:${entry.uri}`}
+        style={({ pressed }) => [
+          styles.row,
+          { paddingLeft },
+          active && styles.rowActive,
+          pressed && styles.rowPressed,
+        ]}
+        onPress={() => void handleOpenFile(entry)}
+        onLongPress={() => openEntryMenu(entry)}
+        delayLongPress={LONG_PRESS_DELAY}
+        disabled={openingUri !== null || busy}
+        accessibilityRole="button"
+        accessibilityState={{ selected: active, disabled: openingUri !== null || busy }}
+        accessibilityHint="Long press for file options"
+        accessibilityLabel={`${entry.name}${doc ? ", open" : ""}${
+          doc?.isDirty ? ", unsaved changes" : ""
+        }`}
+      >
+        <View style={styles.chevronSlot} />
+        <Text style={[styles.fileBadge, { color: badge.color }]}>{badge.label}</Text>
+        <Text
+          style={[
+            styles.fileName,
+            doc !== undefined && !active && styles.openFileName,
+            active && styles.activeFileName,
+          ]}
+          numberOfLines={1}
+          ellipsizeMode="middle"
+        >
+          {entry.name}
+        </Text>
+        {opening ? (
+          <ActivityIndicator size="small" color="#CCCCCC" />
+        ) : doc?.isDirty ? (
+          <View style={styles.dirtyDot} />
+        ) : null}
+      </Pressable>
+    );
+  };
+
+  const renderRootBranch = (folder: WorkspaceFolder) => {
+    const expanded = collapsedRoots[folder.uri] !== true;
+    const isAppRoot = appDocumentsFolder?.uri === folder.uri;
+    const rootError = errorByDir[folder.uri];
+
+    const renderRootContent = (): ReactNode => {
+      if (rootError) return renderErrorRow(folder.uri, rootError, 1);
+      const entries = entriesByDir[folder.uri];
+      if (!entries) return null;
+      if (entries.length === 0) return renderEmptyRow(folder.uri, 1);
+      return entries.map((entry) => renderEntry(folder.uri, entry, 1));
+    };
+
+    return (
+      <View key={`root:${folder.uri}`}>
         <Pressable
           style={({ pressed }) => [
             styles.row,
-            { paddingLeft: ROW_BASE_PADDING + depth * TREE_INDENT },
-            active && styles.rowActive,
+            styles.rootRow,
+            { paddingLeft: ROW_BASE_PADDING },
             pressed && styles.rowPressed,
           ]}
-          onPress={() => void handleOpenFile(entry)}
-          onLongPress={() => openEntryMenu(entry)}
+          onPress={() => handleToggleRoot(folder.uri)}
+          onLongPress={() => openFolderMenu(folder)}
           delayLongPress={LONG_PRESS_DELAY}
-          disabled={openingUri !== null || busy}
+          disabled={busy}
           accessibilityRole="button"
-          accessibilityState={{ selected: active, disabled: openingUri !== null || busy }}
-          accessibilityHint="Long press for file options"
-          accessibilityLabel={`${entry.name}${doc ? ", open" : ""}${
-            doc?.isDirty ? ", unsaved changes" : ""
-          }`}
+          accessibilityState={{ expanded, disabled: busy }}
+          accessibilityHint="Long press for folder options"
+          accessibilityLabel={`${isAppRoot ? "App Documents folder" : "Folder"} ${
+            folder.name
+          }, ${expanded ? "expanded" : "collapsed"}`}
         >
-          <View style={styles.chevronSlot} />
-          <Text style={[styles.fileBadge, { color: badge.color }]}>{badge.label}</Text>
+          <Text style={styles.rootChevron}>{expanded ? "▾" : "▸"}</Text>
           <Text
-            style={[
-              styles.fileName,
-              doc !== undefined && !active && styles.openFileName,
-              active && styles.activeFileName,
-            ]}
+            style={[styles.rootName, isAppRoot && styles.appRootName]}
             numberOfLines={1}
             ellipsizeMode="middle"
           >
-            {entry.name}
+            {folder.name}
           </Text>
-          {opening ? (
-            <ActivityIndicator size="small" color="#CCCCCC" />
-          ) : doc?.isDirty ? (
-            <View style={styles.dirtyDot} />
-          ) : null}
+          {isAppRoot ? <Text style={styles.appRootBadge}>LOCAL</Text> : null}
         </Pressable>
-      );
-    },
-    [
-      activeId,
-      appDocumentsFolder,
-      busy,
-      collapsedRoots,
-      docsByUri,
-      expandedDirs,
-      handleOpenFile,
-      handleRetryDirectory,
-      handleToggleDirectory,
-      handleToggleRoot,
-      loadingDirs,
-      openEntryMenu,
-      openFolderMenu,
-      openingUri,
-    ],
-  );
+        <CollapsibleRegion expanded={expanded}>
+          {renderRootContent}
+        </CollapsibleRegion>
+      </View>
+    );
+  };
 
   const initializingFolder = !initialized || initializing;
   const choosingFolder = busy && busyTask?.kind === "choose-folder";
@@ -891,21 +1000,15 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
             </View>
           ) : null}
 
-          <FlatList
-            data={rows}
-            renderItem={renderTreeRow}
-            keyExtractor={(row) => row.key}
+          <ScrollView
+            style={styles.list}
             contentContainerStyle={styles.listContent}
-            ListEmptyComponent={
-              <Text style={styles.listEmptyText}>This folder is empty.</Text>
-            }
             keyboardShouldPersistTaps="handled"
             keyboardDismissMode="on-drag"
             showsVerticalScrollIndicator={false}
-            initialNumToRender={40}
-            maxToRenderPerBatch={40}
-            windowSize={9}
-          />
+          >
+            {rootFolders.map((folder) => renderRootBranch(folder))}
+          </ScrollView>
         </>
       )}
 
@@ -1200,15 +1303,15 @@ const styles = StyleSheet.create({
     color: "#F0D0CC",
     fontSize: 13,
   },
+  list: {
+    flex: 1,
+  },
   listContent: {
     paddingVertical: 6,
     paddingBottom: 24,
   },
-  listEmptyText: {
-    color: "#8C8C8C",
-    fontSize: 12,
-    textAlign: "center",
-    paddingVertical: 20,
+  collapsibleRegion: {
+    overflow: "hidden",
   },
   row: {
     minHeight: 34,
