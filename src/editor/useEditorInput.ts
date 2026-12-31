@@ -239,6 +239,17 @@ interface SentinelBufferSnapshot {
   caret: number;
 }
 
+interface SelectionEcho {
+  position: number;
+  expiresAt: number;
+}
+
+// Programmatic reset commands (setSelection to buffer end, text replacement preserving offset from
+// end, and RAF setSelection to center) emit selection events that can be delivered to JS after the
+// reset has already been settled or superseded by a held-backspace text event. Remember those
+// positions briefly and never treat them as user cursor movement.
+const RESET_ECHO_TTL_MS = 500;
+
 export function useEditorInput(stateManager: EditorStateManager) {
   const inputRef = useRef<TextInputInstance | null>(null);
   const focusTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -253,6 +264,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
   const pendingResetRef = useRef<PendingReset | null>(null);
   const recentResetRef = useRef<RecentReset | null>(null);
   const previousSentinelBufferRef = useRef<SentinelBufferSnapshot | null>(null);
+  const selectionEchoesRef = useRef<SelectionEcho[]>([]);
   const resetSeqRef = useRef<number>(0);
   const textChangeSeqRef = useRef<number>(0);
   const selectionChangeSeqRef = useRef<number>(0);
@@ -271,6 +283,59 @@ export function useEditorInput(stateManager: EditorStateManager) {
     }
   }, []);
 
+  const rememberResetSelectionEchoes = useCallback((reset: PendingReset) => {
+    const now = Date.now();
+    const expiresAt = now + RESET_ECHO_TTL_MS;
+    const { preResetTextLen: preLen, preResetSelection: preSel } = reset;
+    const preservedOffsetSelection = reset.text.length - Math.max(0, preLen - preSel);
+    const positions = [
+      reset.target,
+      reset.text.length,
+      preLen,
+      preSel,
+      preservedOffsetSelection,
+    ];
+
+    const echoes = selectionEchoesRef.current;
+    let write = 0;
+    for (let i = 0; i < echoes.length; i++) {
+      if (echoes[i].expiresAt > now) {
+        echoes[write++] = echoes[i];
+      }
+    }
+    echoes.length = write;
+
+    for (const position of positions) {
+      if (!Number.isFinite(position) || position < 0) continue;
+      let found = false;
+      for (let i = 0; i < echoes.length; i++) {
+        if (echoes[i].position === position) {
+          echoes[i].expiresAt = expiresAt;
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        echoes.push({ position, expiresAt });
+      }
+    }
+  }, []);
+
+  const isResetSelectionEcho = useCallback((position: number) => {
+    const now = Date.now();
+    const echoes = selectionEchoesRef.current;
+    let write = 0;
+    let matched = false;
+    for (let i = 0; i < echoes.length; i++) {
+      const echo = echoes[i];
+      if (echo.expiresAt <= now) continue;
+      if (echo.position === position) matched = true;
+      echoes[write++] = echo;
+    }
+    echoes.length = write;
+    return matched;
+  }, []);
+
   const settleReset = useCallback(
     (reset: PendingReset, nextSelection?: number) => {
       cancelResetTimers();
@@ -278,6 +343,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
       if (nextSelection !== undefined) {
         lastSelectionRef.current = nextSelection;
       }
+      rememberResetSelectionEchoes(reset);
       recentResetRef.current = {
         settledAt: Date.now(),
         fromSelection: reset.preResetSelection,
@@ -285,7 +351,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
       };
       pendingResetRef.current = null;
     },
-    [cancelResetTimers],
+    [cancelResetTimers, rememberResetSelectionEchoes],
   );
 
   useEffect(() => {
@@ -368,6 +434,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
       reset.allowLocalSlide =
         reset.allowLocalSlide ||
         (preLen === reset.text.length && Math.abs(preSel - target) <= 5);
+      rememberResetSelectionEchoes(reset);
 
       // Keep a snapshot of the previous buffer so an edit racing ahead of Fabric's mount
       // still diffs against the buffer the OS actually modified.
@@ -423,7 +490,7 @@ export function useEditorInput(stateManager: EditorStateManager) {
         settleReset(active, target);
       });
     },
-    [settleReset],
+    [rememberResetSelectionEchoes, settleReset],
   );
 
   // DO NOT REMOVE THIS useCallback:
@@ -517,6 +584,15 @@ export function useEditorInput(stateManager: EditorStateManager) {
         previousSentinelBufferRef.current = null;
         wasPending = false;
         cancelResetTimers();
+        // A held Backspace can delete from the freshly mounted buffer before the reset RAF
+        // settles. Still record the reset jump so late selection echoes from the programmatic
+        // reset commands cannot be mistaken for a cursor slide.
+        rememberResetSelectionEchoes(pending);
+        recentResetRef.current = {
+          settledAt: Date.now(),
+          fromSelection: pending.preResetSelection,
+          target: pending.target,
+        };
       } else if (!pending.dispatched) {
         // Pending reset hasn't even been sent to native yet; we'll re-schedule cleanly
         // after this edit rather than duplicating or dropping it.
@@ -676,6 +752,12 @@ export function useEditorInput(stateManager: EditorStateManager) {
       pendingResetRef.current = null;
     }
 
+    // Echoes from setSelection/text-replace commands can arrive after a reset was settled by the
+    // next onChange event. Ignore them outright instead of moving the editor cursor.
+    if (isResetSelectionEcho(start)) {
+      return;
+    }
+
     const maxKnownLen = nativeTextRef.current.length;
     const deferReset = Boolean(pending && !pending.dispatched);
     if (start > maxKnownLen) {
@@ -700,9 +782,9 @@ export function useEditorInput(stateManager: EditorStateManager) {
         Math.abs(recent.target - recent.fromSelection) > 35 &&
         Math.abs(delta) > 35
       ) {
-        if (Math.abs(start - recent.target) <= 35) {
-          lastSelectionRef.current = start;
-        }
+        // A large jump right after a reset is a stale native echo, not a real cursor slide.
+        // Do not resync lastSelectionRef to it; the native caret may already have moved past
+        // the reset target due to held Backspace/typing.
         return;
       }
     }
