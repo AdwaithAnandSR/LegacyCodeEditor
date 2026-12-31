@@ -16,6 +16,201 @@ export interface WorkspaceTreeInput {
   errorByDir: Record<string, string>;
 }
 
+export const WORKSPACE_TREE_ROW_HEIGHTS = {
+  root: 32,
+  entry: 34,
+  loading: 30,
+  error: 44,
+  empty: 34,
+} as const;
+
+export interface WorkspaceTreeRowGroup {
+  /** Folder/root URI whose child block contains this row. */
+  uri: string;
+  /** Distance from the first child row of the group to this row. */
+  offset: number;
+  /** Full height of all child rows in the group. */
+  totalHeight: number;
+}
+
+export type VirtualizedWorkspaceTreeRow = WorkspaceTreeRow & {
+  height: number;
+  groups: WorkspaceTreeRowGroup[];
+};
+
+interface DraftTreeRow {
+  row: WorkspaceTreeRow;
+  height: number;
+  ancestorUris: string[];
+}
+
+interface ContainerRange {
+  start: number;
+  end: number;
+}
+
+/**
+ * Flatten the tree for a virtualized FlatList while recording each container's
+ * full child span. Fixed row heights let a folder expand/collapse animate the
+ * whole child block by clipping every row against one shared progress value.
+ */
+export function flattenWorkspaceTreeForList({
+  folders,
+  entriesByDir,
+  expandedDirs,
+  collapsedRoots,
+  loadingDirs,
+  errorByDir,
+}: WorkspaceTreeInput): VirtualizedWorkspaceTreeRow[] {
+  const drafts: DraftTreeRow[] = [];
+  const ranges = new Map<string, ContainerRange>();
+
+  const pushRow = (row: WorkspaceTreeRow, ancestorUris: string[]) => {
+    drafts.push({
+      row,
+      height: WORKSPACE_TREE_ROW_HEIGHTS[row.kind],
+      ancestorUris,
+    });
+  };
+
+  const walk = (
+    rootUri: string,
+    parentUri: string,
+    depth: number,
+    ancestorUris: string[],
+  ) => {
+    const entries = entriesByDir[parentUri];
+    if (!entries) return;
+
+    for (const entry of entries) {
+      pushRow(
+        {
+          key: `${rootUri}:entry:${entry.uri}`,
+          kind: "entry",
+          depth,
+          entry,
+        },
+        ancestorUris,
+      );
+      if (!entry.isDirectory || expandedDirs[entry.uri] !== true) continue;
+
+      const groupAncestors = [...ancestorUris, entry.uri];
+      const start = drafts.length;
+      if (loadingDirs[entry.uri] === true) {
+        pushRow(
+          {
+            key: `${rootUri}:loading:${entry.uri}`,
+            kind: "loading",
+            depth: depth + 1,
+            uri: entry.uri,
+          },
+          groupAncestors,
+        );
+      } else {
+        const error = errorByDir[entry.uri];
+        if (error) {
+          pushRow(
+            {
+              key: `${rootUri}:error:${entry.uri}`,
+              kind: "error",
+              depth: depth + 1,
+              uri: entry.uri,
+              message: error,
+            },
+            groupAncestors,
+          );
+        } else {
+          const children = entriesByDir[entry.uri];
+          if (children) {
+            if (children.length === 0) {
+              pushRow(
+                {
+                  key: `${rootUri}:empty:${entry.uri}`,
+                  kind: "empty",
+                  depth: depth + 1,
+                  uri: entry.uri,
+                },
+                groupAncestors,
+              );
+            } else {
+              walk(rootUri, entry.uri, depth + 1, groupAncestors);
+            }
+          }
+        }
+      }
+      ranges.set(entry.uri, { start, end: drafts.length });
+    }
+  };
+
+  for (const folder of folders) {
+    pushRow(
+      {
+        key: `root:${folder.uri}`,
+        kind: "root",
+        depth: 0,
+        folder,
+      },
+      [],
+    );
+    if (collapsedRoots[folder.uri] === true) continue;
+
+    const groupAncestors = [folder.uri];
+    const start = drafts.length;
+    const rootError = errorByDir[folder.uri];
+    if (rootError) {
+      pushRow(
+        {
+          key: `${folder.uri}:error:${folder.uri}`,
+          kind: "error",
+          depth: 1,
+          uri: folder.uri,
+          message: rootError,
+        },
+        groupAncestors,
+      );
+    } else {
+      const entries = entriesByDir[folder.uri];
+      if (entries) {
+        if (entries.length === 0) {
+          pushRow(
+            {
+              key: `${folder.uri}:empty:${folder.uri}`,
+              kind: "empty",
+              depth: 1,
+              uri: folder.uri,
+            },
+            groupAncestors,
+          );
+        } else {
+          walk(folder.uri, folder.uri, 1, groupAncestors);
+        }
+      }
+    }
+    ranges.set(folder.uri, { start, end: drafts.length });
+  }
+
+  const offsets: number[] = new Array(drafts.length + 1);
+  offsets[0] = 0;
+  for (let index = 0; index < drafts.length; index += 1) {
+    offsets[index + 1] = offsets[index] + drafts[index].height;
+  }
+
+  return drafts.map(({ row, height, ancestorUris }, index) => ({
+    ...row,
+    height,
+    groups: ancestorUris.map((uri) => {
+      const range = ranges.get(uri);
+      const start = range?.start ?? index;
+      const end = range?.end ?? index;
+      return {
+        uri,
+        offset: offsets[index] - offsets[start],
+        totalHeight: offsets[end] - offsets[start],
+      };
+    }),
+  }));
+}
+
 /**
  * Flatten lazily loaded directory listings into a linear list of rows for
  * FlatList. Each open workspace folder becomes a root row, followed by its

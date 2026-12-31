@@ -122,173 +122,6 @@ function NoticeBanner({
   );
 }
 
-function CollapsibleRegion({
-  expanded,
-  children,
-}: {
-  expanded: boolean;
-  children: () => ReactNode;
-}) {
-  const reducedMotion = useReducedMotion();
-  const [renderState, setRenderState] = useState<{
-    visible: boolean;
-    height: number | null;
-  }>(() => ({ visible: expanded, height: null }));
-  const { visible, height: animationHeight } = renderState;
-  const contentHeightRef = useRef(0);
-  const displayedHeightRef = useRef(0);
-  const animationFrameRef = useRef<number | null>(null);
-  const isAnimatingRef = useRef(false);
-  const pendingOpenRef = useRef(false);
-  const previousExpandedRef = useRef(expanded);
-
-  const stopAnimation = useCallback(() => {
-    if (animationFrameRef.current !== null) {
-      cancelAnimationFrame(animationFrameRef.current);
-      animationFrameRef.current = null;
-    }
-    isAnimatingRef.current = false;
-  }, []);
-
-  const beginExpand = useCallback(() => {
-    stopAnimation();
-    pendingOpenRef.current = false;
-
-    if (reducedMotion) {
-      displayedHeightRef.current = contentHeightRef.current;
-      setRenderState({ visible: true, height: null });
-      return;
-    }
-
-    const startHeight = displayedHeightRef.current;
-    const initialTarget = contentHeightRef.current;
-    if (initialTarget <= 0 || Math.abs(initialTarget - startHeight) < 0.5) {
-      displayedHeightRef.current = initialTarget;
-      setRenderState({ visible: true, height: null });
-      return;
-    }
-
-    isAnimatingRef.current = true;
-    setRenderState({ visible: true, height: startHeight });
-
-    let startTime: number | null = null;
-    const step = (timestamp: number) => {
-      if (startTime === null) startTime = timestamp;
-      const progress = Math.min(1, (timestamp - startTime) / TREE_SLIDE_DURATION);
-      const eased = TREE_SLIDE_EASING(progress);
-      const target = contentHeightRef.current;
-      const height = startHeight + (target - startHeight) * eased;
-      displayedHeightRef.current = height;
-      setRenderState({ visible: true, height });
-
-      if (progress < 1) {
-        animationFrameRef.current = requestAnimationFrame(step);
-      } else {
-        animationFrameRef.current = null;
-        isAnimatingRef.current = false;
-        displayedHeightRef.current = target;
-        setRenderState({ visible: true, height: null });
-      }
-    };
-    animationFrameRef.current = requestAnimationFrame(step);
-  }, [reducedMotion, stopAnimation]);
-
-  const beginCollapse = useCallback(() => {
-    stopAnimation();
-    pendingOpenRef.current = false;
-
-    const startHeight = displayedHeightRef.current;
-    if (reducedMotion || startHeight <= 0) {
-      displayedHeightRef.current = 0;
-      setRenderState({ visible: false, height: null });
-      return;
-    }
-
-    isAnimatingRef.current = true;
-    setRenderState({ visible: true, height: startHeight });
-
-    let startTime: number | null = null;
-    const step = (timestamp: number) => {
-      if (startTime === null) startTime = timestamp;
-      const progress = Math.min(1, (timestamp - startTime) / TREE_SLIDE_DURATION);
-      const eased = TREE_SLIDE_EASING(progress);
-      const height = startHeight * (1 - eased);
-      displayedHeightRef.current = height;
-      setRenderState({ visible: true, height });
-
-      if (progress < 1) {
-        animationFrameRef.current = requestAnimationFrame(step);
-      } else {
-        animationFrameRef.current = null;
-        isAnimatingRef.current = false;
-        displayedHeightRef.current = 0;
-        setRenderState({ visible: false, height: null });
-      }
-    };
-    animationFrameRef.current = requestAnimationFrame(step);
-  }, [reducedMotion, stopAnimation]);
-
-  useEffect(() => {
-    if (previousExpandedRef.current === expanded) return;
-    previousExpandedRef.current = expanded;
-    pendingOpenRef.current = false;
-
-    if (expanded) {
-      if (reducedMotion || contentHeightRef.current > 0) {
-        beginExpand();
-      } else {
-        pendingOpenRef.current = true;
-      }
-      return;
-    }
-    beginCollapse();
-  }, [beginCollapse, beginExpand, expanded, reducedMotion]);
-
-  useEffect(() => () => stopAnimation(), [stopAnimation]);
-
-  const handleContentLayout = useCallback(
-    (event: LayoutChangeEvent) => {
-      const height = event.nativeEvent.layout.height;
-      contentHeightRef.current = height;
-      if (pendingOpenRef.current && height > 0) {
-        pendingOpenRef.current = false;
-        beginExpand();
-        return;
-      }
-      if (!isAnimatingRef.current && expanded && visible) {
-        displayedHeightRef.current = height;
-      }
-    },
-    [beginExpand, expanded, visible],
-  );
-
-  const animating =
-    !reducedMotion && (animationHeight !== null || (expanded && !visible));
-  const showContent = expanded || visible;
-  const content = useMemo(
-    () => (showContent ? children() : null),
-    [children, showContent],
-  );
-
-  if (!showContent) return null;
-
-  return (
-    <View
-      style={[
-        styles.collapsibleRegion,
-        animating && { height: animationHeight ?? 0 },
-      ]}
-    >
-      <View
-        style={animating ? styles.collapsibleMeasure : undefined}
-        onLayout={handleContentLayout}
-      >
-        {content}
-      </View>
-    </View>
-  );
-}
-
 function FolderLoadingRow({ paddingLeft }: { paddingLeft: number }) {
   const reducedMotion = useReducedMotion();
   const pulse = useSharedValue(reducedMotion ? 0.7 : 0.3);
@@ -330,6 +163,227 @@ function FolderLoadingRow({ paddingLeft }: { paddingLeft: number }) {
   );
 }
 
+interface GroupProgress {
+  progress: SharedValue<number>;
+  offset: number;
+  totalHeight: number;
+}
+
+interface WorkspaceTreeRowItemProps {
+  row: VirtualizedWorkspaceTreeRow;
+  getGroupProgress: (uri: string, initialValue?: number) => SharedValue<number>;
+  expandedDirs: Record<string, boolean>;
+  collapsedRoots: Record<string, boolean>;
+  loadingDirs: Record<string, boolean>;
+  appDocumentsUri: string | undefined;
+  docsByUri: Map<string, EditorDocument>;
+  activeId: string | null;
+  openingUri: string | null;
+  busy: boolean;
+  onToggleDirectory: (uri: string) => void;
+  onToggleRoot: (uri: string) => void;
+  onRetryDirectory: (uri: string) => void;
+  onOpenFile: (entry: WorkspaceEntry) => void;
+  onEntryLongPress: (entry: WorkspaceEntry) => void;
+  onFolderLongPress: (folder: WorkspaceFolder) => void;
+}
+
+function WorkspaceTreeRowItem({
+  row,
+  getGroupProgress,
+  expandedDirs,
+  collapsedRoots,
+  loadingDirs,
+  appDocumentsUri,
+  docsByUri,
+  activeId,
+  openingUri,
+  busy,
+  onToggleDirectory,
+  onToggleRoot,
+  onRetryDirectory,
+  onOpenFile,
+  onEntryLongPress,
+  onFolderLongPress,
+}: WorkspaceTreeRowItemProps) {
+  const rowGroups = useMemo<GroupProgress[]>(
+    () =>
+      row.groups.map((group) => ({
+        progress: getGroupProgress(group.uri, 1),
+        offset: group.offset,
+        totalHeight: group.totalHeight,
+      })),
+    [getGroupProgress, row.groups],
+  );
+
+  const animatedHeightStyle = useAnimatedStyle(() => {
+    let height = row.height;
+    for (let index = 0; index < rowGroups.length; index += 1) {
+      const group = rowGroups[index];
+      const progress = group.progress.value;
+      if (progress >= 1) continue;
+      const visibleHeight = progress * group.totalHeight - group.offset;
+      if (visibleHeight <= 0) {
+        height = 0;
+        break;
+      }
+      if (visibleHeight < height) height = visibleHeight;
+    }
+    return { height };
+  }, [row.height, rowGroups]);
+
+  const paddingLeft = ROW_BASE_PADDING + row.depth * TREE_INDENT;
+  let content;
+
+  if (row.kind === "root") {
+    const folder = row.folder;
+    const expanded = collapsedRoots[folder.uri] !== true;
+    const isAppRoot = appDocumentsUri === folder.uri;
+    content = (
+      <Pressable
+        style={({ pressed }) => [
+          styles.row,
+          styles.rootRow,
+          { paddingLeft: ROW_BASE_PADDING },
+          pressed && styles.rowPressed,
+        ]}
+        onPress={() => onToggleRoot(folder.uri)}
+        onLongPress={() => onFolderLongPress(folder)}
+        delayLongPress={LONG_PRESS_DELAY}
+        disabled={busy}
+        accessibilityRole="button"
+        accessibilityState={{ expanded, disabled: busy }}
+        accessibilityHint="Long press for folder options"
+        accessibilityLabel={`${isAppRoot ? "App Documents folder" : "Folder"} ${
+          folder.name
+        }, ${expanded ? "expanded" : "collapsed"}`}
+      >
+        <Text style={styles.rootChevron}>{expanded ? "▾" : "▸"}</Text>
+        <Text
+          style={[styles.rootName, isAppRoot && styles.appRootName]}
+          numberOfLines={1}
+          ellipsizeMode="middle"
+        >
+          {folder.name}
+        </Text>
+        {isAppRoot ? <Text style={styles.appRootBadge}>LOCAL</Text> : null}
+      </Pressable>
+    );
+  } else if (row.kind === "entry") {
+    const entry = row.entry;
+    if (entry.isDirectory) {
+      const expanded = expandedDirs[entry.uri] === true;
+      const loading = loadingDirs[entry.uri] === true;
+      content = (
+        <Pressable
+          style={({ pressed }) => [
+            styles.row,
+            { paddingLeft },
+            pressed && styles.rowPressed,
+          ]}
+          onPress={() => onToggleDirectory(entry.uri)}
+          onLongPress={() => onEntryLongPress(entry)}
+          delayLongPress={LONG_PRESS_DELAY}
+          disabled={busy}
+          accessibilityRole="button"
+          accessibilityState={{ expanded, disabled: busy }}
+          accessibilityHint="Long press for folder options"
+          accessibilityLabel={`Folder ${entry.name}, ${expanded ? "expanded" : "collapsed"}`}
+        >
+          <View style={styles.chevronSlot}>
+            {loading ? (
+              <ActivityIndicator size="small" color="#9A9A9A" />
+            ) : (
+              <Text style={styles.chevron}>{expanded ? "▾" : "▸"}</Text>
+            )}
+          </View>
+          <Text style={styles.treeFolderName} numberOfLines={1} ellipsizeMode="middle">
+            {entry.name}
+          </Text>
+        </Pressable>
+      );
+    } else {
+      const doc = docsByUri.get(entry.uri);
+      const active = doc !== undefined && doc.id === activeId;
+      const opening = openingUri === entry.uri;
+      const badge = fileBadge(entry.name);
+      content = (
+        <Pressable
+          style={({ pressed }) => [
+            styles.row,
+            { paddingLeft },
+            active && styles.rowActive,
+            pressed && styles.rowPressed,
+          ]}
+          onPress={() => onOpenFile(entry)}
+          onLongPress={() => onEntryLongPress(entry)}
+          delayLongPress={LONG_PRESS_DELAY}
+          disabled={openingUri !== null || busy}
+          accessibilityRole="button"
+          accessibilityState={{ selected: active, disabled: openingUri !== null || busy }}
+          accessibilityHint="Long press for file options"
+          accessibilityLabel={`${entry.name}${doc ? ", open" : ""}${
+            doc?.isDirty ? ", unsaved changes" : ""
+          }`}
+        >
+          <View style={styles.chevronSlot} />
+          <Text style={[styles.fileBadge, { color: badge.color }]}>{badge.label}</Text>
+          <Text
+            style={[
+              styles.fileName,
+              doc !== undefined && !active && styles.openFileName,
+              active && styles.activeFileName,
+            ]}
+            numberOfLines={1}
+            ellipsizeMode="middle"
+          >
+            {entry.name}
+          </Text>
+          {opening ? (
+            <ActivityIndicator size="small" color="#CCCCCC" />
+          ) : doc?.isDirty ? (
+            <View style={styles.dirtyDot} />
+          ) : null}
+        </Pressable>
+      );
+    }
+  } else if (row.kind === "loading") {
+    content = <FolderLoadingRow paddingLeft={paddingLeft} />;
+  } else if (row.kind === "error") {
+    content = (
+      <Pressable
+        style={({ pressed }) => [
+          styles.row,
+          styles.errorRow,
+          { paddingLeft },
+          pressed && styles.rowPressed,
+        ]}
+        onPress={() => onRetryDirectory(row.uri)}
+        disabled={busy}
+        accessibilityRole="button"
+        accessibilityState={{ disabled: busy }}
+        accessibilityLabel={`${row.message} Tap to retry`}
+      >
+        <Text style={styles.treeErrorText} numberOfLines={2}>
+          {`${row.message} Tap to retry.`}
+        </Text>
+      </Pressable>
+    );
+  } else {
+    content = (
+      <View style={[styles.row, styles.emptyRow, { paddingLeft }]}>
+        <Text style={styles.emptyFolderText}>Empty folder</Text>
+      </View>
+    );
+  }
+
+  return (
+    <Animated.View style={[styles.virtualRow, animatedHeightStyle]}>
+      {content}
+    </Animated.View>
+  );
+}
+
 export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
   const drawerStatus = useDrawerStatus();
   const folders = useWorkspaceExplorerStore((state) => state.folders);
@@ -362,15 +416,33 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
 
   const documents = useDocumentStore((state) => state.documents);
   const activeId = useDocumentStore((state) => state.activeId);
+  const reducedMotion = useReducedMotion();
 
   const [openingUri, setOpeningUri] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
   const [menuTarget, setMenuTarget] = useState<ExplorerMenuTarget | null>(null);
   const [renameTarget, setRenameTarget] = useState<ExplorerMenuTarget | null>(null);
   const [createTarget, setCreateTarget] = useState<CreateEntryTarget | null>(null);
+  const [closingContainers, setClosingContainers] = useState<
+    Record<string, boolean>
+  >({});
+  const progressMapRef = useRef(new Map<string, SharedValue<number>>());
+  const animationTokensRef = useRef(new Map<string, number>());
 
   useEffect(() => {
     void workspaceExplorerStore.getState().initialize();
+  }, []);
+
+  useEffect(() => {
+    const progressMap = progressMapRef.current;
+    const animationTokens = animationTokensRef.current;
+    return () => {
+      for (const progress of progressMap.values()) {
+        cancelAnimation(progress);
+      }
+      progressMap.clear();
+      animationTokens.clear();
+    };
   }, []);
 
   useEffect(() => {
@@ -406,6 +478,161 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     [appDocumentsFolder, folders],
   );
 
+  const renderedExpandedDirs = useMemo(() => {
+    let changed = false;
+    const next = { ...expandedDirs };
+    for (const uri of Object.keys(closingContainers)) {
+      if (closingContainers[uri] === true && next[uri] !== true) {
+        next[uri] = true;
+        changed = true;
+      }
+    }
+    return changed ? next : expandedDirs;
+  }, [closingContainers, expandedDirs]);
+
+  const renderedCollapsedRoots = useMemo(() => {
+    let changed = false;
+    const next = { ...collapsedRoots };
+    for (const uri of Object.keys(closingContainers)) {
+      if (closingContainers[uri] === true && next[uri] === true) {
+        next[uri] = false;
+        changed = true;
+      }
+    }
+    return changed ? next : collapsedRoots;
+  }, [closingContainers, collapsedRoots]);
+
+  const rows = useMemo(
+    () =>
+      flattenWorkspaceTreeForList({
+        folders: rootFolders,
+        entriesByDir,
+        expandedDirs: renderedExpandedDirs,
+        collapsedRoots: renderedCollapsedRoots,
+        loadingDirs,
+        errorByDir,
+      }),
+    [
+      renderedExpandedDirs,
+      renderedCollapsedRoots,
+      entriesByDir,
+      errorByDir,
+      loadingDirs,
+      rootFolders,
+    ],
+  );
+
+  const rowLayouts = useMemo(() => {
+    let offset = 0;
+    const layouts: { length: number; offset: number; index: number }[] = [];
+    for (let index = 0; index < rows.length; index += 1) {
+      const length = rows[index].height;
+      layouts.push({ length, offset, index });
+      offset += length;
+    }
+    return layouts;
+  }, [rows]);
+
+  const getItemLayout = useCallback(
+    (_data: ArrayLike<VirtualizedWorkspaceTreeRow> | null | undefined, index: number) =>
+      rowLayouts[index] ?? { length: 0, offset: 0, index },
+    [rowLayouts],
+  );
+
+  const keyExtractor = useCallback(
+    (item: VirtualizedWorkspaceTreeRow) => item.key,
+    [],
+  );
+
+  const getGroupProgress = useCallback(
+    (uri: string, initialValue = 1): SharedValue<number> => {
+      const progressMap = progressMapRef.current;
+      const existing = progressMap.get(uri);
+      if (existing) return existing;
+      const progress = makeMutable(initialValue);
+      progressMap.set(uri, progress);
+      return progress;
+    },
+    [],
+  );
+
+  const removeClosingContainer = useCallback((uri: string) => {
+    setClosingContainers((previous) => {
+      if (previous[uri] !== true) return previous;
+      const next = { ...previous };
+      delete next[uri];
+      return next;
+    });
+  }, []);
+
+  const nextAnimationToken = useCallback((uri: string) => {
+    const tokens = animationTokensRef.current;
+    const token = (tokens.get(uri) ?? 0) + 1;
+    tokens.set(uri, token);
+    return token;
+  }, []);
+
+  const handleCollapseFinished = useCallback(
+    (uri: string, token: number) => {
+      if (animationTokensRef.current.get(uri) !== token) return;
+      removeClosingContainer(uri);
+      progressMapRef.current.delete(uri);
+    },
+    [removeClosingContainer],
+  );
+
+  const startExpandAnimation = useCallback(
+    (uri: string) => {
+      nextAnimationToken(uri);
+      removeClosingContainer(uri);
+      const progress = getGroupProgress(uri, 0);
+      if (reducedMotion) {
+        progress.set(1);
+        return;
+      }
+      if (progress.value >= 1) progress.set(0);
+      progress.set(
+        withTiming(1, {
+          duration: TREE_SLIDE_DURATION,
+          easing: TREE_SLIDE_EASING,
+        }),
+      );
+    },
+    [getGroupProgress, nextAnimationToken, reducedMotion, removeClosingContainer],
+  );
+
+  const startCollapseAnimation = useCallback(
+    (uri: string) => {
+      const progress = getGroupProgress(uri, 1);
+      const token = nextAnimationToken(uri);
+      if (reducedMotion) {
+        progress.set(0);
+        progressMapRef.current.delete(uri);
+        removeClosingContainer(uri);
+        return;
+      }
+      setClosingContainers((previous) =>
+        previous[uri] === true ? previous : { ...previous, [uri]: true },
+      );
+      progress.set(
+        withTiming(
+          0,
+          { duration: TREE_SLIDE_DURATION, easing: TREE_SLIDE_EASING },
+          (finished) => {
+            if (finished) runOnJS(handleCollapseFinished)(uri, token);
+          },
+        ),
+      );
+    },
+    [
+      getGroupProgress,
+      handleCollapseFinished,
+      nextAnimationToken,
+      reducedMotion,
+      removeClosingContainer,
+    ],
+  );
+
   const handleChooseFolder = useCallback(() => {
     setOpenError(null);
     void workspaceExplorerStore.getState().chooseFolder();
@@ -421,13 +648,32 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     workspaceExplorerStore.getState().removeFolder(uri);
   }, []);
 
-  const handleToggleRoot = useCallback((uri: string) => {
-    workspaceExplorerStore.getState().toggleRoot(uri);
-  }, []);
+  const handleToggleRoot = useCallback(
+    (uri: string) => {
+      const explorer = workspaceExplorerStore.getState();
+      if (explorer.collapsedRoots[uri] === true) {
+        startExpandAnimation(uri);
+      } else {
+        startCollapseAnimation(uri);
+      }
+      explorer.toggleRoot(uri);
+    },
+    [startCollapseAnimation, startExpandAnimation],
+  );
 
-  const handleToggleDirectory = useCallback((uri: string) => {
-    void workspaceExplorerStore.getState().toggleDirectory(uri);
-  }, []);
+  const handleToggleDirectory = useCallback(
+    (uri: string) => {
+      const explorer = workspaceExplorerStore.getState();
+      if (explorer.loadingDirs[uri] === true) return;
+      if (explorer.expandedDirs[uri] === true) {
+        startCollapseAnimation(uri);
+      } else {
+        startExpandAnimation(uri);
+      }
+      void explorer.toggleDirectory(uri);
+    },
+    [startCollapseAnimation, startExpandAnimation],
+  );
 
   const handleRetryDirectory = useCallback((uri: string) => {
     void workspaceExplorerStore.getState().reloadDirectory(uri);
@@ -465,6 +711,13 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
       }
     },
     [navigation, openingUri],
+  );
+
+  const handleOpenFilePress = useCallback(
+    (entry: WorkspaceEntry) => {
+      void handleOpenFile(entry);
+    },
+    [handleOpenFile],
   );
 
   const dismissError = useCallback(() => {
@@ -556,197 +809,45 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     );
   }, []);
 
-  const renderErrorRow = (uri: string, message: string, depth: number) => (
-    <Pressable
-      key={`error:${uri}`}
-      style={({ pressed }) => [
-        styles.row,
-        { paddingLeft: ROW_BASE_PADDING + depth * TREE_INDENT },
-        pressed && styles.rowPressed,
-      ]}
-      onPress={() => handleRetryDirectory(uri)}
-      disabled={busy}
-      accessibilityRole="button"
-      accessibilityState={{ disabled: busy }}
-      accessibilityLabel={`${message} Tap to retry`}
-    >
-      <Text style={styles.treeErrorText} numberOfLines={2}>
-        {`${message} Tap to retry.`}
-      </Text>
-    </Pressable>
+  const renderTreeRow = useCallback(
+    ({ item }: ListRenderItemInfo<VirtualizedWorkspaceTreeRow>) => (
+      <WorkspaceTreeRowItem
+        row={item}
+        getGroupProgress={getGroupProgress}
+        expandedDirs={expandedDirs}
+        collapsedRoots={collapsedRoots}
+        loadingDirs={loadingDirs}
+        appDocumentsUri={appDocumentsFolder?.uri}
+        docsByUri={docsByUri}
+        activeId={activeId}
+        openingUri={openingUri}
+        busy={busy}
+        onToggleDirectory={handleToggleDirectory}
+        onToggleRoot={handleToggleRoot}
+        onRetryDirectory={handleRetryDirectory}
+        onOpenFile={handleOpenFilePress}
+        onEntryLongPress={openEntryMenu}
+        onFolderLongPress={openFolderMenu}
+      />
+    ),
+    [
+      activeId,
+      appDocumentsFolder?.uri,
+      busy,
+      collapsedRoots,
+      docsByUri,
+      expandedDirs,
+      getGroupProgress,
+      handleOpenFilePress,
+      handleRetryDirectory,
+      handleToggleDirectory,
+      handleToggleRoot,
+      loadingDirs,
+      openEntryMenu,
+      openFolderMenu,
+      openingUri,
+    ],
   );
-
-  const renderEmptyRow = (uri: string, depth: number) => (
-    <View
-      key={`empty:${uri}`}
-      style={[styles.row, { paddingLeft: ROW_BASE_PADDING + depth * TREE_INDENT }]}
-    >
-      <Text style={styles.emptyFolderText}>Empty folder</Text>
-    </View>
-  );
-
-  const renderDirectoryContent = (
-    rootUri: string,
-    entry: WorkspaceEntry,
-    depth: number,
-  ): ReactNode => {
-    if (loadingDirs[entry.uri] === true) {
-      return (
-        <FolderLoadingRow
-          key={`${rootUri}:loading:${entry.uri}`}
-          paddingLeft={ROW_BASE_PADDING + (depth + 1) * TREE_INDENT}
-        />
-      );
-    }
-    const error = errorByDir[entry.uri];
-    if (error) return renderErrorRow(entry.uri, error, depth + 1);
-    const children = entriesByDir[entry.uri];
-    if (!children) return null;
-    if (children.length === 0) return renderEmptyRow(entry.uri, depth + 1);
-    return children.map((child) => renderEntry(rootUri, child, depth + 1));
-  };
-
-  const renderEntry = (
-    rootUri: string,
-    entry: WorkspaceEntry,
-    depth: number,
-  ): ReactNode => {
-    const paddingLeft = ROW_BASE_PADDING + depth * TREE_INDENT;
-
-    if (entry.isDirectory) {
-      const expanded = expandedDirs[entry.uri] === true;
-      const loading = loadingDirs[entry.uri] === true;
-      return (
-        <View key={`${rootUri}:entry:${entry.uri}`}>
-          <Pressable
-            style={({ pressed }) => [
-              styles.row,
-              { paddingLeft },
-              pressed && styles.rowPressed,
-            ]}
-            onPress={() => handleToggleDirectory(entry.uri)}
-            onLongPress={() => openEntryMenu(entry)}
-            delayLongPress={LONG_PRESS_DELAY}
-            disabled={busy}
-            accessibilityRole="button"
-            accessibilityState={{ expanded, disabled: busy }}
-            accessibilityHint="Long press for folder options"
-            accessibilityLabel={`Folder ${entry.name}, ${expanded ? "expanded" : "collapsed"}`}
-          >
-            <View style={styles.chevronSlot}>
-              {loading ? (
-                <ActivityIndicator size="small" color="#9A9A9A" />
-              ) : (
-                <Text style={styles.chevron}>{expanded ? "▾" : "▸"}</Text>
-              )}
-            </View>
-            <Text style={styles.treeFolderName} numberOfLines={1} ellipsizeMode="middle">
-              {entry.name}
-            </Text>
-          </Pressable>
-          <CollapsibleRegion expanded={expanded}>
-            {() => renderDirectoryContent(rootUri, entry, depth)}
-          </CollapsibleRegion>
-        </View>
-      );
-    }
-
-    const doc = docsByUri.get(entry.uri);
-    const active = doc !== undefined && doc.id === activeId;
-    const opening = openingUri === entry.uri;
-    const badge = fileBadge(entry.name);
-
-    return (
-      <Pressable
-        key={`${rootUri}:entry:${entry.uri}`}
-        style={({ pressed }) => [
-          styles.row,
-          { paddingLeft },
-          active && styles.rowActive,
-          pressed && styles.rowPressed,
-        ]}
-        onPress={() => void handleOpenFile(entry)}
-        onLongPress={() => openEntryMenu(entry)}
-        delayLongPress={LONG_PRESS_DELAY}
-        disabled={openingUri !== null || busy}
-        accessibilityRole="button"
-        accessibilityState={{ selected: active, disabled: openingUri !== null || busy }}
-        accessibilityHint="Long press for file options"
-        accessibilityLabel={`${entry.name}${doc ? ", open" : ""}${
-          doc?.isDirty ? ", unsaved changes" : ""
-        }`}
-      >
-        <View style={styles.chevronSlot} />
-        <Text style={[styles.fileBadge, { color: badge.color }]}>{badge.label}</Text>
-        <Text
-          style={[
-            styles.fileName,
-            doc !== undefined && !active && styles.openFileName,
-            active && styles.activeFileName,
-          ]}
-          numberOfLines={1}
-          ellipsizeMode="middle"
-        >
-          {entry.name}
-        </Text>
-        {opening ? (
-          <ActivityIndicator size="small" color="#CCCCCC" />
-        ) : doc?.isDirty ? (
-          <View style={styles.dirtyDot} />
-        ) : null}
-      </Pressable>
-    );
-  };
-
-  const renderRootBranch = (folder: WorkspaceFolder) => {
-    const expanded = collapsedRoots[folder.uri] !== true;
-    const isAppRoot = appDocumentsFolder?.uri === folder.uri;
-    const rootError = errorByDir[folder.uri];
-
-    const renderRootContent = (): ReactNode => {
-      if (rootError) return renderErrorRow(folder.uri, rootError, 1);
-      const entries = entriesByDir[folder.uri];
-      if (!entries) return null;
-      if (entries.length === 0) return renderEmptyRow(folder.uri, 1);
-      return entries.map((entry) => renderEntry(folder.uri, entry, 1));
-    };
-
-    return (
-      <View key={`root:${folder.uri}`}>
-        <Pressable
-          style={({ pressed }) => [
-            styles.row,
-            styles.rootRow,
-            { paddingLeft: ROW_BASE_PADDING },
-            pressed && styles.rowPressed,
-          ]}
-          onPress={() => handleToggleRoot(folder.uri)}
-          onLongPress={() => openFolderMenu(folder)}
-          delayLongPress={LONG_PRESS_DELAY}
-          disabled={busy}
-          accessibilityRole="button"
-          accessibilityState={{ expanded, disabled: busy }}
-          accessibilityHint="Long press for folder options"
-          accessibilityLabel={`${isAppRoot ? "App Documents folder" : "Folder"} ${
-            folder.name
-          }, ${expanded ? "expanded" : "collapsed"}`}
-        >
-          <Text style={styles.rootChevron}>{expanded ? "▾" : "▸"}</Text>
-          <Text
-            style={[styles.rootName, isAppRoot && styles.appRootName]}
-            numberOfLines={1}
-            ellipsizeMode="middle"
-          >
-            {folder.name}
-          </Text>
-          {isAppRoot ? <Text style={styles.appRootBadge}>LOCAL</Text> : null}
-        </Pressable>
-        <CollapsibleRegion expanded={expanded}>
-          {renderRootContent}
-        </CollapsibleRegion>
-      </View>
-    );
-  };
 
   const initializingFolder = !initialized || initializing;
   const choosingFolder = busy && busyTask?.kind === "choose-folder";
@@ -1069,15 +1170,20 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
             </View>
           ) : null}
 
-          <ScrollView
+          <FlatList
             style={styles.list}
             contentContainerStyle={styles.listContent}
+            data={rows}
+            keyExtractor={keyExtractor}
+            renderItem={renderTreeRow}
+            getItemLayout={getItemLayout}
+            initialNumToRender={24}
+            maxToRenderPerBatch={24}
+            windowSize={9}
             keyboardShouldPersistTaps="handled"
             keyboardDismissMode="on-drag"
             showsVerticalScrollIndicator={false}
-          >
-            {rootFolders.map((folder) => renderRootBranch(folder))}
-          </ScrollView>
+          />
         </>
       )}
 
@@ -1326,7 +1432,7 @@ const styles = StyleSheet.create({
   },
   rootRow: {
     backgroundColor: "#2A2D2E",
-    minHeight: 32,
+    height: WORKSPACE_TREE_ROW_HEIGHTS.root,
     paddingRight: 10,
   },
   rootChevron: {
@@ -1379,20 +1485,20 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     paddingBottom: 24,
   },
-  collapsibleRegion: {
+  virtualRow: {
     overflow: "hidden",
   },
-  collapsibleMeasure: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-  },
   row: {
-    minHeight: 34,
+    height: WORKSPACE_TREE_ROW_HEIGHTS.entry,
     flexDirection: "row",
     alignItems: "center",
     paddingRight: 10,
+  },
+  errorRow: {
+    height: WORKSPACE_TREE_ROW_HEIGHTS.error,
+  },
+  emptyRow: {
+    height: WORKSPACE_TREE_ROW_HEIGHTS.empty,
   },
   rowPressed: {
     backgroundColor: "#2A2D2E",
@@ -1443,7 +1549,7 @@ const styles = StyleSheet.create({
     marginLeft: 6,
   },
   loadingRow: {
-    minHeight: 30,
+    height: WORKSPACE_TREE_ROW_HEIGHTS.loading,
   },
   loadingSkeleton: {
     width: 112,

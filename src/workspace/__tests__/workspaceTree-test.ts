@@ -1,4 +1,9 @@
-import { flattenWorkspaceTree, type WorkspaceTreeInput } from "../workspaceTree";
+import {
+  flattenWorkspaceTree,
+  flattenWorkspaceTreeForList,
+  WORKSPACE_TREE_ROW_HEIGHTS,
+  type WorkspaceTreeInput,
+} from "../workspaceTree";
 import type { WorkspaceEntry, WorkspaceFolder } from "../workspaceFiles";
 
 const ROOT_URI = "content://tree/primary%3AProject";
@@ -254,5 +259,130 @@ describe("flattenWorkspaceTree", () => {
         message: "Permission denied",
       },
     ]);
+  });
+});
+
+describe("flattenWorkspaceTreeForList", () => {
+  test("records fixed row heights and ancestor group spans", () => {
+    const src = dir("src", ROOT_URI, "src");
+    const utils = dir("utils", src.uri, "src/utils");
+    const math = file("math.ts", utils.uri);
+    const index = file("index.ts", src.uri);
+    const readme = file("README.md");
+    const rows = flattenWorkspaceTreeForList(
+      makeInput({
+        entriesByDir: {
+          [ROOT_URI]: [src, readme],
+          [src.uri]: [utils, index],
+          [utils.uri]: [math],
+        },
+        expandedDirs: { [src.uri]: true, [utils.uri]: true },
+      }),
+    );
+
+    expect(rows.map((row) => row.height)).toEqual([
+      WORKSPACE_TREE_ROW_HEIGHTS.root,
+      WORKSPACE_TREE_ROW_HEIGHTS.entry,
+      WORKSPACE_TREE_ROW_HEIGHTS.entry,
+      WORKSPACE_TREE_ROW_HEIGHTS.entry,
+      WORKSPACE_TREE_ROW_HEIGHTS.entry,
+      WORKSPACE_TREE_ROW_HEIGHTS.entry,
+    ]);
+
+    expect(rows[0].groups).toEqual([]);
+    expect(rows[1].groups).toEqual([
+      { uri: ROOT_URI, offset: 0, totalHeight: 170 },
+    ]);
+    expect(rows[2].groups).toEqual([
+      { uri: ROOT_URI, offset: 34, totalHeight: 170 },
+      { uri: src.uri, offset: 0, totalHeight: 102 },
+    ]);
+    expect(rows[3].groups).toEqual([
+      { uri: ROOT_URI, offset: 68, totalHeight: 170 },
+      { uri: src.uri, offset: 34, totalHeight: 102 },
+      { uri: utils.uri, offset: 0, totalHeight: 34 },
+    ]);
+    expect(rows[4].groups).toEqual([
+      { uri: ROOT_URI, offset: 102, totalHeight: 170 },
+      { uri: src.uri, offset: 68, totalHeight: 102 },
+    ]);
+    expect(rows[5].groups).toEqual([
+      { uri: ROOT_URI, offset: 136, totalHeight: 170 },
+    ]);
+  });
+
+  test("includes loading, error, and empty rows in their container height", () => {
+    const emptyDir = dir("empty", ROOT_URI, "empty");
+    const brokenDir = dir("broken", ROOT_URI, "broken");
+    const loadingDir = dir("loading", ROOT_URI, "loading");
+    const pendingDir = dir("pending", ROOT_URI, "pending");
+    const readme = file("README.md");
+
+    const rows = flattenWorkspaceTreeForList(
+      makeInput({
+        entriesByDir: {
+          [ROOT_URI]: [emptyDir, brokenDir, loadingDir, pendingDir, readme],
+          [emptyDir.uri]: [],
+          [brokenDir.uri]: [file("hidden.ts", brokenDir.uri)],
+        },
+        expandedDirs: {
+          [emptyDir.uri]: true,
+          [brokenDir.uri]: true,
+          [loadingDir.uri]: true,
+          [pendingDir.uri]: true,
+        },
+        loadingDirs: { [loadingDir.uri]: true },
+        errorByDir: { [brokenDir.uri]: "Permission denied" },
+      }),
+    );
+
+    expect(rows.map((row) => row.kind)).toEqual([
+      "root",
+      "entry",
+      "empty",
+      "entry",
+      "error",
+      "entry",
+      "loading",
+      "entry",
+      "entry",
+    ]);
+    expect(rows.map((row) => row.height)).toEqual([
+      32, 34, 34, 34, 44, 34, 30, 34, 34,
+    ]);
+
+    expect(rows[2].groups).toEqual([
+      { uri: ROOT_URI, offset: 34, totalHeight: 278 },
+      { uri: emptyDir.uri, offset: 0, totalHeight: 34 },
+    ]);
+    expect(rows[4].groups).toEqual([
+      { uri: ROOT_URI, offset: 102, totalHeight: 278 },
+      { uri: brokenDir.uri, offset: 0, totalHeight: 44 },
+    ]);
+    expect(rows[6].groups).toEqual([
+      { uri: ROOT_URI, offset: 180, totalHeight: 278 },
+      { uri: loadingDir.uri, offset: 0, totalHeight: 30 },
+    ]);
+    expect(rows[7].groups).toEqual([
+      { uri: ROOT_URI, offset: 210, totalHeight: 278 },
+    ]);
+    expect(rows[8].groups).toEqual([
+      { uri: ROOT_URI, offset: 244, totalHeight: 278 },
+    ]);
+  });
+
+  test("omits hidden descendants for collapsed roots", () => {
+    const readme = file("README.md");
+    const rows = flattenWorkspaceTreeForList(
+      makeInput({
+        entriesByDir: { [ROOT_URI]: [readme] },
+        collapsedRoots: { [ROOT_URI]: true },
+      }),
+    );
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0].key).toBe(`root:${ROOT_URI}`);
+    expect(rows[0].height).toBe(WORKSPACE_TREE_ROW_HEIGHTS.root);
+    expect(rows[0].groups).toEqual([]);
   });
 });
