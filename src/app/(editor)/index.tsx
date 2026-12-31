@@ -628,7 +628,7 @@ export default function EditorScreen() {
           </View>
         ) : activeDoc ? (
           <View style={styles.editorContainer}>
-            <EditorCanvas key={activeDoc.id} stateManager={activeDoc.stateManager} />
+            <EditorCanvas stateManager={activeDoc.stateManager} />
           </View>
         ) : (
           <WelcomeScreen

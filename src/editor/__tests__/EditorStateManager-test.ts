@@ -601,6 +601,21 @@ describe("EditorStateManager syntax cache and polling", () => {
     scrollY.value = 999;
     expect(manager.scrollOffset).toEqual({ x: 30, y: 70 });
   });
+
+  test("notifies view state changes for cursor moves and JS scrolls", () => {
+    const { manager } = setup("abc\ndef");
+    manager.setViewport(400, 300);
+    manager.setCharWidth(8);
+    const listener = jest.fn();
+    manager.setOnViewStateChange(listener);
+
+    manager.setCursor(2, 1);
+    expect(listener).toHaveBeenCalled();
+
+    listener.mockClear();
+    manager.scrollTo(10);
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("EditorStateManager engine visibility", () => {

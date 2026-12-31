@@ -23,6 +23,7 @@ class FakeManager {
   disposeRequested = false;
   onChange: (() => void) | null = null;
   onContentChange: (() => void) | null = null;
+  onViewStateChange: (() => void) | null = null;
   markSavedCalls = 0;
 
   loadContent(content: string) {
@@ -63,6 +64,10 @@ class FakeManager {
 
   setOnContentChange(callback: (() => void) | null) {
     this.onContentChange = callback;
+  }
+
+  setOnViewStateChange(callback: (() => void) | null) {
+    this.onViewStateChange = callback;
   }
 
   dispose() {

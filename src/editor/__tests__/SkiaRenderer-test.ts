@@ -336,6 +336,53 @@ describe("SkiaRenderer caching", () => {
     expect(engine.syntaxRequests.length).toBe(syntaxRequests);
   });
 
+  test("keeps separate warm caches per document when switching documents", () => {
+    const secondEngine = new FakeEditorEngine();
+    secondEngine.loadContent("const c = 3;\nconst d = 4;");
+    mockedCreateEditorEngine.mockReturnValueOnce(secondEngine as unknown as EditorEngine);
+    const second = new EditorStateManager();
+    managers.push(second);
+    second.setViewport(400, 300);
+    second.setCharWidth(resources.charWidth);
+    second.loadContent("const c = 3;\nconst d = 4;");
+
+    const first = render();
+    const secondRender = createEditorPictures(second, resources, 400, 300, 1, 2, 0);
+    expect(secondRender.contentChanged).toBe(true);
+    expect(secondRender.contentPicture).not.toBe(first.contentPicture);
+
+    const lengthRequests = engine.lineLengthsRequests;
+    const lineRequests = engine.linesRequests;
+    const syntaxRequests = engine.syntaxRequests.length;
+
+    const firstAgain = render();
+    expect(firstAgain.contentPicture).toBe(first.contentPicture);
+    expect(firstAgain.selectionPicture).toBe(first.selectionPicture);
+    expect(firstAgain.overlayPicture).toBe(first.overlayPicture);
+    expect(firstAgain.gutterPicture).toBe(first.gutterPicture);
+    expect(
+      firstAgain.contentChanged ||
+        firstAgain.selectionChanged ||
+        firstAgain.overlayChanged ||
+        firstAgain.gutterChanged,
+    ).toBe(false);
+    expect(engine.lineLengthsRequests).toBe(lengthRequests);
+    expect(engine.linesRequests).toBe(lineRequests);
+    expect(engine.syntaxRequests.length).toBe(syntaxRequests);
+
+    const secondAgain = createEditorPictures(second, resources, 400, 300, 1, 2, 0);
+    expect(secondAgain.contentPicture).toBe(secondRender.contentPicture);
+    expect(secondAgain.selectionPicture).toBe(secondRender.selectionPicture);
+    expect(secondAgain.overlayPicture).toBe(secondRender.overlayPicture);
+    expect(secondAgain.gutterPicture).toBe(secondRender.gutterPicture);
+    expect(
+      secondAgain.contentChanged ||
+        secondAgain.selectionChanged ||
+        secondAgain.overlayChanged ||
+        secondAgain.gutterChanged,
+    ).toBe(false);
+  });
+
   test("rebuilds the text layer and refetches lines after a content edit", () => {
     const first = render();
     const lengthRequests = engine.lineLengthsRequests;

@@ -48,6 +48,7 @@ class FakeManager {
   scrollOffset = { x: 0, y: 0 };
   onChange: (() => void) | null = null;
   onContentChange: (() => void) | null = null;
+  onViewStateChange: (() => void) | null = null;
 
   loadContent(content: string) {
     this.content = content;
@@ -86,6 +87,14 @@ class FakeManager {
 
   setOnContentChange(callback: (() => void) | null) {
     this.onContentChange = callback;
+  }
+
+  setOnViewStateChange(callback: (() => void) | null) {
+    this.onViewStateChange = callback;
+  }
+
+  notifyViewStateChange() {
+    this.onViewStateChange?.();
   }
 
   setCursor(line: number, column: number) {
@@ -671,6 +680,38 @@ describe("workspace autosave and recovery", () => {
     expect(harness.getMetadata()?.documents[0]).toMatchObject({
       isDirty: false,
       hasDraft: false,
+    });
+  });
+
+  test("persists cursor and scroll view state changes without document store updates", async () => {
+    const harness = createHarness();
+    await harness.session.restore();
+    const id = harness.store.getState().createDocument({
+      title: "notes.ts",
+      content: "one\ntwo",
+      saved: true,
+    });
+    await jest.advanceTimersByTimeAsync(800);
+    jest.mocked(harness.metadata.write).mockClear();
+
+    const manager = harness.managers[0];
+    manager.cursorLine = 2;
+    manager.cursorColumn = 1;
+    manager.scrollOffset = { x: 6, y: 140 };
+    manager.notifyViewStateChange();
+
+    expect(harness.metadata.write).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(799);
+    expect(harness.metadata.write).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+
+    expect(harness.metadata.write).toHaveBeenCalledTimes(1);
+    expect(harness.getMetadata()?.documents[0]).toMatchObject({
+      id,
+      cursorLine: 2,
+      cursorColumn: 1,
+      scrollX: 6,
+      scrollY: 140,
     });
   });
 

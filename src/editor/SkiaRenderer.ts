@@ -166,15 +166,7 @@ const WATER_DROP_PATH: SkPath = parsedWaterDropPath;
 
 // ── Renderer Resources ──────────────────────────────────────────────────────
 
-export interface SkiaRendererResources {
-  fontProvider: SkTypefaceFontProvider;
-  charWidth: number;
-  baselineOffset: number;
-  gutterFont: SkFont | null;
-  gutterFontInitialized: boolean;
-  lineParagraphCache: Map<string, SkParagraph>;
-  lineNumberCache: Map<string, SkParagraph>;
-  cachedState: EditorStateManager | null;
+export interface DocumentRenderCache {
   cachedContentPicture: SkPicture | null;
   cachedContentKey: string;
   cachedSelectionPicture: SkPicture | null;
@@ -190,6 +182,37 @@ export interface SkiaRendererResources {
   cachedTokensFirstLine: number;
   cachedTokensLastLine: number;
   cachedTokensByRow: (SyntaxToken[] | undefined)[];
+}
+
+export interface SkiaRendererResources {
+  fontProvider: SkTypefaceFontProvider;
+  charWidth: number;
+  baselineOffset: number;
+  gutterFont: SkFont | null;
+  gutterFontInitialized: boolean;
+  lineParagraphCache: Map<string, SkParagraph>;
+  lineNumberCache: Map<string, SkParagraph>;
+  documentCaches: WeakMap<EditorStateManager, DocumentRenderCache>;
+}
+
+function createDocumentRenderCache(): DocumentRenderCache {
+  return {
+    cachedContentPicture: null,
+    cachedContentKey: "",
+    cachedSelectionPicture: null,
+    cachedSelectionKey: "",
+    cachedOverlayPicture: null,
+    cachedOverlayKey: "",
+    cachedGutterPicture: null,
+    cachedGutterKey: "",
+    cachedWindowLines: [],
+    cachedWindowLinesKey: "",
+    cachedTokensSource: null,
+    cachedTokensRevision: -1,
+    cachedTokensFirstLine: 0,
+    cachedTokensLastLine: 0,
+    cachedTokensByRow: [],
+  };
 }
 
 function createGutterFont(fontProvider: SkTypefaceFontProvider): SkFont | null {
@@ -261,22 +284,7 @@ export function createRendererResources(
     gutterFontInitialized: true,
     lineParagraphCache: new Map(),
     lineNumberCache: new Map(),
-    cachedState: null,
-    cachedContentPicture: null,
-    cachedContentKey: "",
-    cachedSelectionPicture: null,
-    cachedSelectionKey: "",
-    cachedOverlayPicture: null,
-    cachedOverlayKey: "",
-    cachedGutterPicture: null,
-    cachedGutterKey: "",
-    cachedWindowLines: [],
-    cachedWindowLinesKey: "",
-    cachedTokensSource: null,
-    cachedTokensRevision: -1,
-    cachedTokensFirstLine: 0,
-    cachedTokensLastLine: 0,
-    cachedTokensByRow: [],
+    documentCaches: new WeakMap(),
   };
 }
 
@@ -294,20 +302,7 @@ export function disposeRendererResources(resources: SkiaRendererResources | null
 
   // Never manually dispose cached pictures here: Reanimated SharedValues on the UI
   // thread may still hold references to them; dropping JS refs lets JSI GC release safely.
-  resources.cachedState = null;
-  resources.cachedContentPicture = null;
-  resources.cachedContentKey = "";
-  resources.cachedSelectionPicture = null;
-  resources.cachedSelectionKey = "";
-  resources.cachedOverlayPicture = null;
-  resources.cachedOverlayKey = "";
-  resources.cachedGutterPicture = null;
-  resources.cachedGutterKey = "";
-  resources.cachedWindowLines = [];
-  resources.cachedWindowLinesKey = "";
-  resources.cachedTokensSource = null;
-  resources.cachedTokensRevision = -1;
-  resources.cachedTokensByRow = [];
+  resources.documentCaches = new WeakMap();
 
   if (resources.gutterFont) {
     (resources.gutterFont as { dispose?: () => void }).dispose?.();
@@ -513,7 +508,7 @@ function colToCellsForEntry(
 }
 
 function getTokensByRow(
-  resources: SkiaRendererResources,
+  cache: DocumentRenderCache,
   state: EditorStateManager,
   firstLine: number,
   lastLine: number,
@@ -521,12 +516,12 @@ function getTokensByRow(
   const lineCountInWin = Math.max(0, lastLine - firstLine + 1);
   const renderRevision = state.renderRevision;
   const syntaxTokens = state.getSyntaxTokens(firstLine, lastLine);
-  let tokensByRow = resources.cachedTokensByRow;
+  let tokensByRow = cache.cachedTokensByRow;
   if (
-    resources.cachedTokensSource !== syntaxTokens ||
-    resources.cachedTokensRevision !== renderRevision ||
-    resources.cachedTokensFirstLine !== firstLine ||
-    resources.cachedTokensLastLine !== lastLine ||
+    cache.cachedTokensSource !== syntaxTokens ||
+    cache.cachedTokensRevision !== renderRevision ||
+    cache.cachedTokensFirstLine !== firstLine ||
+    cache.cachedTokensLastLine !== lastLine ||
     tokensByRow.length !== lineCountInWin
   ) {
     tokensByRow = new Array(lineCountInWin);
@@ -542,11 +537,11 @@ function getTokensByRow(
         bucket.push(token);
       }
     }
-    resources.cachedTokensSource = syntaxTokens;
-    resources.cachedTokensRevision = renderRevision;
-    resources.cachedTokensFirstLine = firstLine;
-    resources.cachedTokensLastLine = lastLine;
-    resources.cachedTokensByRow = tokensByRow;
+    cache.cachedTokensSource = syntaxTokens;
+    cache.cachedTokensRevision = renderRevision;
+    cache.cachedTokensFirstLine = firstLine;
+    cache.cachedTokensLastLine = lastLine;
+    cache.cachedTokensByRow = tokensByRow;
   }
   return tokensByRow;
 }
@@ -873,21 +868,10 @@ export function createEditorPictures(
     gutterWidth + EDITOR_THEME.contentPaddingLeft + (windowColCount + 40) * Math.max(charWidth, 8),
   );
 
-  if (resources.cachedState !== state) {
-    resources.cachedState = state;
-    resources.cachedContentPicture = null;
-    resources.cachedContentKey = "";
-    resources.cachedSelectionPicture = null;
-    resources.cachedSelectionKey = "";
-    resources.cachedOverlayPicture = null;
-    resources.cachedOverlayKey = "";
-    resources.cachedGutterPicture = null;
-    resources.cachedGutterKey = "";
-    resources.cachedWindowLines = [];
-    resources.cachedWindowLinesKey = "";
-    resources.cachedTokensSource = null;
-    resources.cachedTokensRevision = -1;
-    resources.cachedTokensByRow = [];
+  let cache = resources.documentCaches.get(state);
+  if (!cache) {
+    cache = createDocumentRenderCache();
+    resources.documentCaches.set(state, cache);
   }
 
   const lineCountInWin = Math.max(0, lastLine - firstLine + 1);
@@ -910,12 +894,12 @@ export function createEditorPictures(
   ].join(":");
   const contentKey = `${state.renderRevision}:${layoutKey}`;
 
-  let fetchedLines = resources.cachedWindowLines;
+  let fetchedLines = cache.cachedWindowLines;
   const linesCacheMatches =
-    resources.cachedWindowLinesKey === windowLinesKey && fetchedLines.length === lineCountInWin;
+    cache.cachedWindowLinesKey === windowLinesKey && fetchedLines.length === lineCountInWin;
   const contentCacheMatches =
-    resources.cachedContentPicture !== null &&
-    resources.cachedContentKey === contentKey &&
+    cache.cachedContentPicture !== null &&
+    cache.cachedContentKey === contentKey &&
     linesCacheMatches;
 
   let contentChanged = false;
@@ -928,11 +912,11 @@ export function createEditorPictures(
         windowStartCol,
         windowColCount,
       );
-      resources.cachedWindowLines = fetchedLines;
-      resources.cachedWindowLinesKey = windowLinesKey;
+      cache.cachedWindowLines = fetchedLines;
+      cache.cachedWindowLinesKey = windowLinesKey;
     }
-    const tokensByRow = getTokensByRow(resources, state, firstLine, lastLine);
-    resources.cachedContentPicture = createPicture(
+    const tokensByRow = getTokensByRow(cache, state, firstLine, lastLine);
+    cache.cachedContentPicture = createPicture(
       (canvas) => {
         drawEditorTextToCanvas(
           canvas,
@@ -951,10 +935,10 @@ export function createEditorPictures(
       },
       { width: windowWidth, height: windowHeight },
     );
-    resources.cachedContentKey = contentKey;
+    cache.cachedContentKey = contentKey;
     contentChanged = true;
   }
-  const contentPicture = resources.cachedContentPicture!;
+  const contentPicture = cache.cachedContentPicture!;
 
   if (state.cursorLine >= firstLine && state.cursorLine <= lastLine) {
     const cursorEntry = getFetchedLine(fetchedLines, firstLine, state.cursorLine);
@@ -969,8 +953,8 @@ export function createEditorPictures(
     : "none";
   const selectionKey = `${layoutKey}|line:${state.cursorLine}|sel:${selectionPart}`;
   let selectionChanged = false;
-  if (!resources.cachedSelectionPicture || resources.cachedSelectionKey !== selectionKey) {
-    resources.cachedSelectionPicture = createPicture(
+  if (!cache.cachedSelectionPicture || cache.cachedSelectionKey !== selectionKey) {
+    cache.cachedSelectionPicture = createPicture(
       (canvas) => {
         drawEditorDecorationsToCanvas(
           canvas,
@@ -988,17 +972,17 @@ export function createEditorPictures(
       },
       { width: windowWidth, height: windowHeight },
     );
-    resources.cachedSelectionKey = selectionKey;
+    cache.cachedSelectionKey = selectionKey;
     selectionChanged = true;
   }
-  const selectionPicture = resources.cachedSelectionPicture!;
+  const selectionPicture = cache.cachedSelectionPicture!;
 
   const overlayKey = selection
     ? `${layoutKey}|cur:${state.cursorLine}:${state.cursorColumn}|sel:${selectionPart}`
     : `${layoutKey}|none`;
   let overlayChanged = false;
-  if (!resources.cachedOverlayPicture || resources.cachedOverlayKey !== overlayKey) {
-    resources.cachedOverlayPicture = createPicture(
+  if (!cache.cachedOverlayPicture || cache.cachedOverlayKey !== overlayKey) {
+    cache.cachedOverlayPicture = createPicture(
       (canvas) => {
         drawEditorHandlesToCanvas(
           canvas,
@@ -1015,18 +999,18 @@ export function createEditorPictures(
       },
       { width: windowWidth, height: windowHeight },
     );
-    resources.cachedOverlayKey = overlayKey;
+    cache.cachedOverlayKey = overlayKey;
     overlayChanged = true;
   }
-  const overlayPicture = resources.cachedOverlayPicture!;
+  const overlayPicture = cache.cachedOverlayPicture!;
 
   const gutterKey = `${firstLine}:${lastLine}:${state.cursorLine}:${windowHeight}:${gutterWidth}`;
   let gutterChanged = false;
-  if (!resources.cachedGutterPicture || resources.cachedGutterKey !== gutterKey) {
+  if (!cache.cachedGutterPicture || cache.cachedGutterKey !== gutterKey) {
     // Do not call dispose() on the replaced SkPicture while the UI thread may still read it
     // from gutterPictureSV; let JSI/Hermes GC release it once UI swaps to the new picture.
-    resources.cachedGutterKey = gutterKey;
-    resources.cachedGutterPicture = createPicture(
+    cache.cachedGutterKey = gutterKey;
+    cache.cachedGutterPicture = createPicture(
       (canvas) => {
         drawEditorGutterToCanvas(
           canvas,
@@ -1047,7 +1031,7 @@ export function createEditorPictures(
     contentPicture,
     selectionPicture,
     overlayPicture,
-    gutterPicture: resources.cachedGutterPicture!,
+    gutterPicture: cache.cachedGutterPicture!,
     windowTopY,
     windowLeftX,
     gutterWidth,

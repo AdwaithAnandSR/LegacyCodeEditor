@@ -104,6 +104,8 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
   const canvasSizeRef = useRef({ width: 0, height: 0 });
   const [canvasLayout, setCanvasLayout] = useState({ width: 0, height: 0 });
   const layoutTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasLaidOutRef = useRef(false);
+  const forceApplyPicturesRef = useRef(true);
 
   const handleLayout = (e: LayoutChangeEvent) => {
     const { width, height } = e.nativeEvent.layout;
@@ -111,11 +113,18 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
     const heightChanged = canvasSizeRef.current.height !== height;
     if (!widthChanged && !heightChanged) return;
 
+    const isFirstLayout = !hasLaidOutRef.current;
+    if (width > 0 && height > 0) hasLaidOutRef.current = true;
+
     canvasSizeRef.current = { width, height };
     setCanvasLayout({ width, height });
     stateManager.setViewport(width, height);
 
-    if (widthChanged) {
+    if (isFirstLayout) {
+      // Preserve a restored scroll position instead of snapping to the cursor.
+      stateManager.clampScrollOffsetY();
+      stateManager.invalidate();
+    } else if (widthChanged) {
       if (layoutTimeoutRef.current) clearTimeout(layoutTimeoutRef.current);
       stateManager.scrollToCursor(false);
       stateManager.invalidate();
@@ -249,7 +258,9 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
         const recFirstCol =
           resources.charWidth > 0 ? Math.max(0, Math.floor(targetScrollX / resources.charWidth)) : 0;
 
+        const forceApply = forceApplyPicturesRef.current;
         if (
+          !forceApply &&
           !pictures.contentChanged &&
           !pictures.selectionChanged &&
           !pictures.overlayChanged &&
@@ -257,6 +268,7 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
         ) {
           return;
         }
+        forceApplyPicturesRef.current = false;
 
         runOnUI(
           (
@@ -273,15 +285,16 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
             selectionChanged: boolean,
             overlayChanged: boolean,
             gutterChanged: boolean,
+            applyAll: boolean,
           ) => {
             "worklet";
             windowTopYSV.value = topY;
             windowLeftXSV.value = leftX;
             gutterWidthSV.value = gWidth;
-            if (contentChanged) contentPictureSV.value = cPic;
-            if (selectionChanged) selectionPictureSV.value = sPic;
-            if (overlayChanged) overlayPictureSV.value = oPic;
-            if (gutterChanged) gutterPictureSV.value = gPic;
+            if (applyAll || contentChanged) contentPictureSV.value = cPic;
+            if (applyAll || selectionChanged) selectionPictureSV.value = sPic;
+            if (applyAll || overlayChanged) overlayPictureSV.value = oPic;
+            if (applyAll || gutterChanged) gutterPictureSV.value = gPic;
             lastRecordedFirstLine.value = firstLine;
             lastRecordedFirstCol.value = firstCol;
           },
@@ -299,6 +312,7 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
           pictures.selectionChanged,
           pictures.overlayChanged,
           pictures.gutterChanged,
+          forceApply,
         );
       });
     },
@@ -345,6 +359,7 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
 
   const notifyUIOnJS = useCallback(() => {
     stateManager.notifyUI();
+    stateManager.notifyViewStateChanged();
   }, [stateManager]);
 
   useAnimatedReaction(
@@ -359,12 +374,6 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
   );
 
   useEffect(() => {
-    // Restore this document's scroll position before attaching shared values.
-    const savedScroll = stateManager.scrollOffset;
-    scrollX.set(savedScroll.x);
-    scrollY.set(savedScroll.y);
-    stateManager.setScrollSharedValues(scrollX, scrollY, maxScrollX, maxScrollY, isScrolling);
-
     if (resources) {
       stateManager.setCharWidth(resources.charWidth);
     }
@@ -372,6 +381,16 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
     if (size.width > 0 && size.height > 0) {
       stateManager.setViewport(size.width, size.height);
     }
+
+    // Restore this document's scroll position before attaching shared values.
+    stateManager.clampScrollOffsetY();
+    const restoredScroll = stateManager.scrollOffset;
+    scrollX.set(restoredScroll.x);
+    scrollY.set(restoredScroll.y);
+    stateManager.setScrollSharedValues(scrollX, scrollY, maxScrollX, maxScrollY, isScrolling);
+
+    // A document switch reuses cached pictures; force installing them on the UI thread.
+    forceApplyPicturesRef.current = true;
 
     const syncOverlays = () => {
       const pos = stateManager.getCursorDocPosition();

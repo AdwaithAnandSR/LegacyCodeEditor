@@ -278,6 +278,12 @@ export function createWorkspaceSession(
     armAutosave();
   };
 
+  const handleViewStateChange = (id: string) => {
+    if (!ready || restoring) return;
+    if (!store.getState().documents.some((candidate) => candidate.id === id)) return;
+    scheduleMetadataWrite();
+  };
+
   const handleStoreChange = (
     state: ReturnType<DocumentStore["getState"]>,
     previousState: ReturnType<DocumentStore["getState"]>,
@@ -515,6 +521,7 @@ export function createWorkspaceSession(
     if (started) return;
     started = true;
     store.setContentChangeHandler(handleContentChange);
+    store.setViewStateChangeHandler(handleViewStateChange);
     unsubscribeStore = store.subscribe((state, previousState) => {
       handleStoreChange(state, previousState);
     });
@@ -530,6 +537,7 @@ export function createWorkspaceSession(
       clearMetadataTimer();
     }
     store.setContentChangeHandler(null);
+    store.setViewStateChangeHandler(null);
     unsubscribeStore?.();
     unsubscribeStore = null;
     appStateSubscription?.remove();

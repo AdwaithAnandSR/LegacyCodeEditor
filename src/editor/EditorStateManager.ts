@@ -675,6 +675,7 @@ export class EditorStateManager {
   private _onCursorActivity: (() => void) | null = null;
   private _onProgrammaticScrollEnd: (() => void) | null = null;
   private _onResetScroll: (() => void) | null = null;
+  private _onViewStateChange: (() => void) | null = null;
   private _onDocumentChange: (() => void) | null = null;
   private _onContentChange: (() => void) | null = null;
   private _lastModified = false;
@@ -728,6 +729,16 @@ export class EditorStateManager {
 
   setOnDocumentChange(cb: (() => void) | null) {
     this._onDocumentChange = cb;
+  }
+
+  /** Called when cursor/scroll view state changes and should be persisted. */
+  setOnViewStateChange(cb: (() => void) | null) {
+    this._onViewStateChange = cb;
+  }
+
+  notifyViewStateChanged() {
+    if (this._disposed) return;
+    this._onViewStateChange?.();
   }
 
   /** Called after every edit operation (typing, deletion, paste, undo/redo, indent). */
@@ -1633,6 +1644,15 @@ export class EditorStateManager {
     this.updateMaxScrollShared();
   }
 
+  /** Pull the vertical scroll offset inside the current viewport bounds. */
+  clampScrollOffsetY() {
+    const current = this.scrollOffset;
+    const y = Math.max(0, Math.min(this.maxScrollY, current.y));
+    if (y !== current.y) {
+      this.scrollOffset = { x: current.x, y };
+    }
+  }
+
   setKeyboardMetrics(visible: boolean, height: number = 0) {
     this.isKeyboardVisible = visible;
     this.keyboardHeight = visible ? height : 0;
@@ -1763,6 +1783,7 @@ export class EditorStateManager {
       y: Math.max(0, Math.min(this.maxScrollY, this.scrollOffset.y + dy)),
     };
     this.invalidate();
+    this.notifyViewStateChanged();
   }
 
   scrollTo(y: number) {
@@ -1771,6 +1792,7 @@ export class EditorStateManager {
       y: Math.max(0, Math.min(this.maxScrollY, y)),
     };
     this.invalidate();
+    this.notifyViewStateChanged();
   }
 
   // ── Viewport / Virtualisation helpers ────────────────────────────────────
@@ -2251,6 +2273,7 @@ export class EditorStateManager {
   /** Reset blink to visible (called on every keystroke/movement). */
   private resetBlink() {
     this._onCursorActivity?.();
+    this.notifyViewStateChanged();
   }
 
   // ── Ensure cursor is in viewport ─────────────────────────────────────────
@@ -2341,6 +2364,7 @@ export class EditorStateManager {
     this._onCursorActivity = null;
     this._onProgrammaticScrollEnd = null;
     this._onResetScroll = null;
+    this._onViewStateChange = null;
     this._onDocumentChange = null;
     this._onContentChange = null;
     this._uiListeners.clear();

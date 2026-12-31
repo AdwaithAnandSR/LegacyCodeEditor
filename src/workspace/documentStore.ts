@@ -109,6 +109,7 @@ function isDocumentUriWithin(uri: string, parent: string): boolean {
 
 export interface DocumentStore extends StoreApi<DocumentStoreState> {
   setContentChangeHandler: (handler: ((id: string) => void) | null) => void;
+  setViewStateChangeHandler: (handler: ((id: string) => void) | null) => void;
 }
 
 export function untitledTitle(language: SyntaxLanguage, sequence: number): string {
@@ -124,6 +125,7 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
   let idCounter = 0;
   const createId = deps.createId ?? (() => `doc-${++idCounter}`);
   let contentChangeHandler: ((id: string) => void) | null = null;
+  let viewStateChangeHandler: ((id: string) => void) | null = null;
 
   const store = createStore<DocumentStoreState>((set, get) => {
     const nextUniqueId = () => {
@@ -201,6 +203,7 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
 
         manager.setOnDocumentChange(() => syncDirty(id));
         manager.setOnContentChange(() => contentChangeHandler?.(id));
+        manager.setOnViewStateChange(() => viewStateChangeHandler?.(id));
         return id;
       },
 
@@ -236,6 +239,7 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
         const closing = state.documents[index];
         closing.stateManager.setOnDocumentChange(null);
         closing.stateManager.setOnContentChange(null);
+        closing.stateManager.setOnViewStateChange(null);
 
         const documents = state.documents.filter((doc) => doc.id !== id);
         let activeId = state.activeId;
@@ -348,6 +352,7 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
         for (const doc of documents) {
           doc.stateManager.setOnDocumentChange(null);
           doc.stateManager.setOnContentChange(null);
+          doc.stateManager.setOnViewStateChange(null);
           doc.stateManager.requestDispose();
         }
       },
@@ -357,6 +362,9 @@ export function createDocumentStore(deps: DocumentStoreDependencies = defaultDep
   return Object.assign(store, {
     setContentChangeHandler(handler: ((id: string) => void) | null) {
       contentChangeHandler = handler;
+    },
+    setViewStateChangeHandler(handler: ((id: string) => void) | null) {
+      viewStateChangeHandler = handler;
     },
   });
 }
