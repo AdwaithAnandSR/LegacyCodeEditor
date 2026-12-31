@@ -354,7 +354,6 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
         runOnJS(triggerWindowShift)(curr.sx, curr.sy);
       }
     },
-    [triggerWindowShift],
   );
 
   const notifyUIOnJS = useCallback(() => {
@@ -370,7 +369,6 @@ function EditorCanvasInner({ stateManager }: { stateManager: EditorStateManager 
         runOnJS(notifyUIOnJS)();
       }
     },
-    [notifyUIOnJS],
   );
 
   useEffect(() => {

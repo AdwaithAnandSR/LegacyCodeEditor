@@ -187,6 +187,8 @@ interface GroupShift {
 
 interface ShiftContribution extends GroupShift {
   end: number;
+  uri: string;
+  token: number;
 }
 
 interface OmittedRange {
@@ -199,6 +201,7 @@ interface ActiveSlide {
   trimTargetHeight: number;
   ancestorUris: string[];
   progress: SharedValue<number>;
+  token: number;
 }
 
 interface WorkspaceTreeRowItemProps {
@@ -264,7 +267,7 @@ function WorkspaceTreeRowItem({
       if (visibleHeight < height) height = visibleHeight;
     }
     return { height };
-  }, [row.height, rowGroups]);
+  });
 
   const animatedShiftStyle = useAnimatedStyle(() => {
     let translateY = 0;
@@ -275,7 +278,7 @@ function WorkspaceTreeRowItem({
       }
     }
     return { transform: [{ translateY }] };
-  }, [shiftGroups]);
+  });
 
   const paddingLeft = ROW_BASE_PADDING + row.depth * TREE_INDENT;
   let content;
@@ -603,10 +606,30 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
       progress: slide.progress,
       totalHeight,
       prefixHeight,
+      uri: slideUri,
+      token: slide.token,
     });
   }
 
-  let displayRows = rows;
+  // Shifting rows change their animated worklet inputs when a folder starts or
+  // finishes animating. Including those inputs in the FlashList key forces a
+  // fresh cell so the initial transform is correct before the first paint.
+  const withAnimationKey = (
+    row: VirtualizedWorkspaceTreeRow,
+    originalIndex: number,
+  ): VirtualizedWorkspaceTreeRow => {
+    if (shiftContributions.length === 0) return row;
+    let signature = "";
+    for (let index = 0; index < shiftContributions.length; index += 1) {
+      const shift = shiftContributions[index];
+      if (originalIndex < shift.end) continue;
+      signature += `|${shift.uri}:${shift.token}:${shift.totalHeight}:${shift.prefixHeight}`;
+    }
+    if (!signature) return row;
+    return { ...row, key: `${row.key}${signature}` };
+  };
+
+  let displayRows: VirtualizedWorkspaceTreeRow[] = rows;
   let displayOriginalIndices: number[] | null = null;
   if (omittedRanges.length > 0) {
     omittedRanges.sort((first, second) => first.start - second.start);
@@ -622,12 +645,24 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
       }
       const range = omittedRanges[rangeIndex];
       if (range && index >= range.start && index < range.end) continue;
-      nextRows.push(rows[index]);
+      nextRows.push(withAnimationKey(rows[index], index));
       nextIndices.push(index);
     }
     displayRows = nextRows;
     displayOriginalIndices = nextIndices;
+  } else if (shiftContributions.length > 0) {
+    displayRows = rows.map((row, index) => withAnimationKey(row, index));
   }
+
+  const prepareTreeLayoutChange = () => {
+    try {
+      // Prevent FlashList from recycling cells into new keys during the
+      // folder slide, which would briefly paint a recycled animated style.
+      listRef.current?.prepareForLayoutAnimationRender();
+    } catch {
+      // The native list may not be ready yet; the next render is still safe.
+    }
+  };
 
   const updateActiveSlides = (next: Record<string, ActiveSlide>) => {
     activeSlidesRef.current = next;
@@ -727,6 +762,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     if (animationTokensRef.current.get(uri) !== token) return;
     const current = activeSlidesRef.current;
     if (current[uri]?.mode !== "expand") return;
+    prepareTreeLayoutChange();
     const next = { ...current };
     delete next[uri];
     updateActiveSlides(next);
@@ -734,6 +770,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
 
   const handleCollapseFinished = (uri: string, token: number) => {
     if (animationTokensRef.current.get(uri) !== token) return;
+    prepareTreeLayoutChange();
     removeClosingContainer(uri);
     progressMapRef.current.delete(uri);
     const current = activeSlidesRef.current;
@@ -744,6 +781,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
   };
 
   const startExpandAnimation = (uri: string) => {
+    prepareTreeLayoutChange();
     const { ancestorUris, trimTargetHeight } = getSlideStart(uri);
     finalizeConflictingSlides(uri, ancestorUris, reducedMotion);
     const token = nextAnimationToken(uri);
@@ -756,7 +794,13 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     if (progress.value >= 1) progress.set(0);
     updateActiveSlides({
       ...activeSlidesRef.current,
-      [uri]: { mode: "expand", trimTargetHeight, ancestorUris, progress },
+      [uri]: {
+        mode: "expand",
+        trimTargetHeight,
+        ancestorUris,
+        progress,
+        token,
+      },
     });
     progress.set(
       withTiming(
@@ -770,6 +814,7 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
   };
 
   const startCollapseAnimation = (uri: string) => {
+    prepareTreeLayoutChange();
     const { ancestorUris, trimTargetHeight } = getSlideStart(uri);
     finalizeConflictingSlides(uri, ancestorUris, reducedMotion);
     const progress = getGroupProgress(uri, 1);
@@ -785,7 +830,13 @@ export function WorkspaceExplorer({ navigation }: DrawerContentComponentProps) {
     );
     updateActiveSlides({
       ...activeSlidesRef.current,
-      [uri]: { mode: "collapse", trimTargetHeight, ancestorUris, progress },
+      [uri]: {
+        mode: "collapse",
+        trimTargetHeight,
+        ancestorUris,
+        progress,
+        token,
+      },
     });
     progress.set(
       withTiming(
